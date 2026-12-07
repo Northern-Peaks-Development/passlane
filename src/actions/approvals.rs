@@ -36,6 +36,21 @@ enum Subcommand {
     Remove { label: String },
 }
 
+/// One line of `approvals list`: the label, when it was pinned and —
+/// for the approval page only — where its passkey lives. The app has
+/// no passkey, and its line ends at the date.
+fn pinned_line(peer: &PeerPin) -> String {
+    let paired = chrono::DateTime::from_timestamp(i64::try_from(peer.paired_at).unwrap_or(0), 0)
+        .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
+        .unwrap_or_else(|| peer.paired_at.to_string());
+    let passkey = peer
+        .webauthn
+        .as_ref()
+        .map(|w| format!(", passkey on {}", w.rp_id))
+        .unwrap_or_default();
+    format!("  {} (paired {paired}{passkey})", peer.label)
+}
+
 impl ApprovalsAction {
     pub fn new(matches: &ArgMatches) -> Self {
         let subcommand = match matches.subcommand() {
@@ -99,16 +114,8 @@ impl ApprovalsAction {
         }
         let mut out = String::from("Pinned approvers:\n");
         for peer in &peers {
-            let webauthn = peer
-                .webauthn
-                .as_ref()
-                .map(|w| format!(" passkey on {}", w.rp_id))
-                .unwrap_or_default();
-            let paired =
-                chrono::DateTime::from_timestamp(i64::try_from(peer.paired_at).unwrap_or(0), 0)
-                    .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
-                    .unwrap_or_else(|| peer.paired_at.to_string());
-            out.push_str(&format!("  {} (paired {paired},{webauthn})\n", peer.label));
+            out.push_str(&pinned_line(peer));
+            out.push('\n');
         }
         Ok(out.trim_end().to_string())
     }
@@ -419,5 +426,46 @@ impl Action for ApprovalsAction {
             Subcommand::Link { rid } => Self::run_link(rid),
             Subcommand::Remove { label } => Self::run_remove(label),
         }
+    }
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::*;
+
+    fn pin(label: &str, webauthn: Option<WebauthnPin>) -> PeerPin {
+        PeerPin {
+            label: label.to_string(),
+            enc_pub: String::new(),
+            sig_pub: String::new(),
+            // 2026-12-07 08:17:00 UTC
+            paired_at: 1_796_631_420,
+            webauthn,
+        }
+    }
+
+    /// The paired app has no passkey: its line ends at the date, with
+    /// no separator left dangling ("…UTC,)", found on a real list).
+    #[test]
+    fn an_app_approver_s_line_ends_at_the_date() {
+        assert_eq!(
+            pinned_line(&pin("iPhone", None)),
+            "  iPhone (paired 2026-12-07 08:17 UTC)"
+        );
+    }
+
+    #[test]
+    fn the_approval_page_s_line_names_where_its_passkey_lives() {
+        let page = pin(
+            "approve.northernpeaks.dev",
+            Some(WebauthnPin {
+                rp_id: "approve.northernpeaks.dev".to_string(),
+                origin: "https://approve.northernpeaks.dev".to_string(),
+            }),
+        );
+        assert_eq!(
+            pinned_line(&page),
+            "  approve.northernpeaks.dev (paired 2026-12-07 08:17 UTC, passkey on approve.northernpeaks.dev)"
+        );
     }
 }
