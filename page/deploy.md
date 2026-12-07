@@ -123,6 +123,7 @@ domain: the same steps, with `--domain`.
 | Universal links: an approval link and a pairing link tapped in Notes, with a build from passlane-ios `main` | Each opens the app at the right step. They worked straight away — no wait for Apple's CDN and no developer-mode bypass was needed |
 | `passlane approvals enroll` end to end on the default domain, including the hidden blob prompt (passlane#100) | Passed: the page was pinned, the paste stayed hidden and left nothing on screen |
 | Pairing the app and enrolling a phone-held key from `passlane init` | Passed |
+| The CLI's default links open the deployed page in a browser | Partly recorded. The `enroll.html` link did, in the enrollment above. An `approve.html` link (an approval request, `hwkey add --phone`) opened in a desktop browser was **not recorded**: the approval links of this run were tapped on the phone, where they open the app |
 
 A link has to be **tapped** for this check — from Notes or Messages. A
 link typed into Safari's address bar never opens an app. If a later
