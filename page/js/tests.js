@@ -1032,19 +1032,32 @@ test("handoff: copy tries the clipboard API, then selection copy, then gives up"
   });
   // The pages call this with no `doc`: the browser document is the
   // default, so the execCommand fallback actually runs in production
-  // (passlane#76, Copilot review) — proved by installing one.
+  // (passlane#76, Copilot review) — proved by installing one. In a
+  // browser `document` is a getter-only property of the window and
+  // cannot be replaced (assigning it throws — what failed test.html on
+  // the deployed page, passlane#103), so there the real document's
+  // `execCommand` is shadowed instead; node has no document, and gets
+  // a stand-in.
   const failingApi = { clipboard: { writeText: async () => { throw new Error("nope"); } } };
-  const savedDoc = globalThis.document;
-  globalThis.document = { execCommand: () => true };
+  const realDoc = globalThis.document;
+  let execCalls = 0;
+  const execCommand = (command) => {
+    execCalls++;
+    return command === "copy";
+  };
+  if (realDoc === undefined) globalThis.document = { execCommand };
+  else Object.defineProperty(realDoc, "execCommand", { value: execCommand, configurable: true });
   try {
     eq(
       await copyWithFallback("the-blob", textarea, failingApi),
       { ok: true, how: "selection-copy" },
       "the default document's execCommand is used",
     );
+    eq(execCalls, 1, "the installed execCommand is the one that ran");
   } finally {
-    if (savedDoc === undefined) delete globalThis.document;
-    else globalThis.document = savedDoc;
+    // Deleting the own property uncovers the prototype's method again.
+    if (realDoc === undefined) delete globalThis.document;
+    else delete realDoc.execCommand;
   }
 });
 
@@ -1114,7 +1127,10 @@ test("handoff: the Copy button shows what happened and falls back", async () => 
 test("handoff: Share offers the sheet and hides where there is none", async () => {
   eq(canShare({ share: async () => {} }), true);
   eq(canShare({}), false);
-  eq(canShare(undefined), false);
+  // `null`, not `undefined`: an omitted argument defaults to the real
+  // navigator, which has a share sheet in Safari and Chrome — the
+  // verdict would then be the browser's, not this test's.
+  eq(canShare(null), false);
 
   // No navigator.share: the button is hidden, clicking does nothing.
   const hidden = stubElement();
