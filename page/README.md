@@ -114,8 +114,8 @@ again). The canonical domain is `https://approve.northernpeaks.dev`
 (passlane#84) — the CLI's default and the app's accept list agree on it;
 the first deployment lives on at `approve.anssipiirainen.com`, where
 page enrollment keeps working — overridable per enrollment with `--page`
-or `$PASSLANE_APPROVAL_PAGE`. See `deploy.md` for the provisioning
-runbook of the new zone.
+or `$PASSLANE_APPROVAL_PAGE`. See `deploy.md` for how the canonical
+domain was provisioned and verified.
 
 ## Testing
 

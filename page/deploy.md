@@ -3,10 +3,11 @@
 The canonical home of this page is
 `https://approve.northernpeaks.dev` (passlane#84) — the domain the CLI
 defaults to and the iOS app accepts by default, so they agree with no
-overrides. The first deployment lives on at
-`https://approve.anssipiirainen.com`: page enrollment against it keeps
-working (`--page` / `$PASSLANE_APPROVAL_PAGE`), and it stays deployed
-until the canonical domain is live and users have re-enrolled.
+overrides. It has been live since 2026-12-07 (passlane#103). The first
+deployment lives on at `https://approve.anssipiirainen.com`: page
+enrollment against it keeps working (`--page` /
+`$PASSLANE_APPROVAL_PAGE`), and it stays deployed for now — see "The
+first deployment" below.
 
 Both are S3 for the bytes, CloudFront for HTTPS and the domain, and an
 ACM certificate (us-east-1) validated through Route 53, where the
@@ -14,7 +15,7 @@ zone lives. The same script deploys either domain.
 
 | Deployment | Command | State |
 | ---------- | ------- | ----- |
-| `approve.northernpeaks.dev` (canonical) | `AWS_PROFILE=anssi-admin ./deploy.sh` | **Runbook, not yet provisioned** — the content is ready (the association file carries the real app ID, passlane#103); see below |
+| `approve.northernpeaks.dev` (canonical) | `./deploy.sh` | **Live** since 2026-12-07; provisioned with `AWS_PROFILE=anssi-admin` — see "How it was provisioned" below |
 | `approve.anssipiirainen.com` (first) | `./deploy.sh --domain approve.anssipiirainen.com` | Live; repeat deploys work with the default profile |
 
 ## One-time / every deploy
@@ -82,73 +83,74 @@ The script:
 The two `r53-*.json` and `cloudfront-config.json` files are generated at
 run time — do not commit them.
 
-## Provisioning `approve.northernpeaks.dev` — runbook state
+## How `approve.northernpeaks.dev` was provisioned
 
-The domain was purchased (Northern Peaks Development); everything below
-is what stands between that and the canonical domain serving the page.
-The infra/DNS run itself is manual — with the capable profile, from
-inside `page/`:
+Done on 2026-12-07 (passlane#103). It is also the recipe for a new
+domain: the same steps, with `--domain`.
 
-```sh
-AWS_PROFILE=anssi-admin ./deploy.sh
-```
+1. **The DNS zone.** A public Route 53 hosted zone for
+   `northernpeaks.dev`, in the AWS account the script deploys to. The
+   zone's own NS and SOA records are left as Route 53 created them; the
+   four nameservers of its NS record were entered at the registrar
+   (iwantmyname) in place of the registrar's own. Records served by the
+   registrar's DNS stop being served at that point, so anything still
+   needed is recreated in the zone first. Without the zone the script
+   still provisions bucket, certificate and distribution, and degrades
+   the DNS records to the manual `r53-*.json` batches.
+2. **The first run**, with the capable profile, from inside `page/`:
 
-In order, that run expects:
+   ```sh
+   aws login --profile anssi-admin      # the session expires
+   AWS_PROFILE=anssi-admin ./deploy.sh
+   ```
 
-1. **The `northernpeaks.dev` Route 53 zone to exist** (a public hosted
-   zone in the same AWS account), with the registrar pointing at its
-   nameservers. Without the zone the script still provisions bucket,
-   certificate and distribution, and degrades the DNS records to the
-   manual `r53-*.json` batches — applied with whichever credentials
-   manage the domain.
-2. First provisioning, per the two-profile callout above: ACM
-   certificate `approve.northernpeaks.dev` (DNS-validated through the
-   zone), the S3 bucket, the CloudFront distribution and its alias
-   records.
-3. Verify `https://approve.northernpeaks.dev/test.html` (desktop and
-   iOS Safari), and the `apple-app-site-association` content type —
-   stage 5 checks it, and universal links (the app's `pair.html` /
-   `approve.html` entry points) depend on it.
-4. Verify the universal links on an iPhone, with a build from current
-   passlane-ios `main` installed: tap a pairing link and an approval
-   link from Notes or Messages (a link typed into Safari's address bar
-   never opens an app) — each opens the app at the right step. The
-   association file is already the real one
-   (`V5838KQK7K.com.anssip.passlane`, `/approve.html` and `/pair.html`;
-   see the README), so the first deploy ships it. Apple's CDN caches the
-   file: allow for a delay, or bypass the CDN on a development build
-   (Settings → Developer → Associated Domains Development, with
-   `?mode=developer` on the entitlement's domain), and record here what
-   was needed.
-5. Verify the browser side, which is separate from the app-link check
-   in step 4. Two links have one, and each is opened in a desktop
-   browser, where the deployed page answers:
-   - the `enroll.html` link `passlane approvals enroll` prints — run
-     the enrollment end to end against the default domain;
-   - the `approve.html` link of an approval request made afterwards,
-     with that approver pinned (`hwkey add --phone`, or any request
-     that asks for approval).
+   It requested the ACM certificate (DNS-validated through the zone),
+   created the S3 bucket and the CloudFront distribution, and wrote the
+   alias records. Both profiles must be the same AWS account
+   (`aws --profile <name> sts get-caller-identity`).
+3. **Repeat content deploys** are `./deploy.sh`, as for the first
+   deployment — provided the default profile's user can write the new
+   bucket. That was not recorded for this domain; if the upload is
+   refused, run it with the capable profile and note here which it
+   takes.
 
-   On a phone with the app installed an `approve.html` link opens the
-   app instead, by design; the page is still reachable there with
-   long-press → Open in Safari. A `pair.html` link has no browser
-   side: no page is served at that path, so in a browser it is an
-   error page, and step 4 is its only check. That covers `passlane
-   approvals pair`, and `hwkey add --phone` on a machine with no
-   approver pinned, which pairs first.
-6. After that, repeat content deploys are `./deploy.sh` with the default
-   profile — the same one-command flow as the first deployment has
-   today.
+### What was verified
 
-What remains after the run (passlane#103): this section and the table
-above become a record of what was done; the passlane-ios docs stop
-saying that links do not open the app (`docs/device-testing.md`, its
-`AGENTS.md`); and the fate of `approve.anssipiirainen.com` is decided
-and written down here. The CLI already defaults to the domain and the
-app already accepts it (passlane-ios#13). Until the run happens,
-default links (`pair.html`, `approve.html`) point at a domain that does
-not answer yet; the deployed page stays reachable at
-`approve.anssipiirainen.com` via `--page`.
+| Check | Result |
+| ----- | ------ |
+| Stage 5 of the script: 200 with no redirect, `apple-app-site-association` as `application/json` | Passed |
+| `https://approve.northernpeaks.dev/test.html` | Green, after a content redeploy: two of its tests only held in node and failed in a browser (fixed in passlane#105) |
+| Universal links: an approval link and a pairing link tapped in Notes, with a build from passlane-ios `main` | Each opens the app at the right step. They worked straight away — no wait for Apple's CDN and no developer-mode bypass was needed |
+| `passlane approvals enroll` end to end on the default domain, including the hidden blob prompt (passlane#100) | Passed: the page was pinned, the paste stayed hidden and left nothing on screen |
+| Pairing the app and enrolling a phone-held key from `passlane init` | Passed |
+
+A link has to be **tapped** for this check — from Notes or Messages. A
+link typed into Safari's address bar never opens an app. If a later
+change to the association file does not seem to take, Apple's CDN is
+caching it: wait, or bypass the CDN on a development build (Settings →
+Developer → Associated Domains Development, with `?mode=developer` on
+the entitlement's domain).
+
+Only two kinds of link have a browser side: the `enroll.html` link of
+`passlane approvals enroll`, and the `approve.html` link of an approval
+request. On a phone with the app installed an `approve.html` link opens
+the app instead, by design; the page is still reachable there with
+long-press → Open in Safari. A `pair.html` link has none: no page is
+served at that path, so in a browser it is an error page.
+
+Found on the way, and tracked in the app's repo, not here: an approval
+QR scanned with the iPhone's Camera opens the app without showing the
+request (passlane-ios#79 — the same link tapped works), and a phone key
+enrolled from the computer is not tried on the first open when the CLI
+vault name differs from the file name (passlane-ios#78).
+
+### The first deployment
+
+`approve.anssipiirainen.com` stays deployed for now (decided
+2026-12-07): enrollments made against it keep working, and nothing
+depends on taking it down. No retirement date is set. When one is, an
+approver pinned there has to be enrolled again on the canonical domain
+first — the domain is part of the enrollment.
 
 ## After deploying
 
@@ -157,7 +159,8 @@ not answer yet; the deployed page stays reachable at
 - enroll from the Mac:
 
   ```sh
-  passlane approvals enroll --page https://approve.anssipiirainen.com
+  passlane approvals enroll                                          # the canonical domain
+  passlane approvals enroll --page https://approve.anssipiirainen.com   # the first deployment
   ```
 
   (or export `PASSLANE_APPROVAL_PAGE`) — the domain is pinned into the
