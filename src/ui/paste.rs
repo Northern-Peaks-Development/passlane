@@ -260,6 +260,9 @@ trait Input: std::io::Read {
     /// The next byte, if one is waiting at this very instant — no
     /// grace: the second byte of a line break arrives with the first.
     fn next_if_waiting(&mut self) -> Option<u8>;
+
+    /// Throw away, unread, the input that is waiting at this instant.
+    fn discard_waiting(&mut self);
 }
 
 /// A byte slice, for the tests: what is left of it is what is waiting.
@@ -273,6 +276,10 @@ impl Input for &[u8] {
         let (first, rest) = self.split_first()?;
         *self = rest;
         Some(*first)
+    }
+
+    fn discard_waiting(&mut self) {
+        *self = &[];
     }
 }
 
@@ -342,7 +349,20 @@ fn read_line_from(input: &mut impl Input, unfinished: &dyn Fn(&str) -> bool) -> 
                         return line.finish();
                     }
                 }
-                Step::Cancelled => return None,
+                Step::Cancelled => {
+                    // Ctrl+C discards what is waiting, as the terminal
+                    // itself does for an interrupt: with signals off
+                    // for the read, that is left to the reader. What
+                    // waits behind a Ctrl+C is the rest of a paste —
+                    // secret material — and it must not be there, to
+                    // be echoed or run, when the shell gets the
+                    // terminal back. Ctrl+D on an empty line is an
+                    // end of input, not an interrupt: nothing is lost.
+                    if byte[0] == 0x03 {
+                        input.discard_waiting();
+                    }
+                    return None;
+                }
             },
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => return None,
@@ -461,6 +481,14 @@ mod terminal {
             // nothing waiting: the line ends.
             let ready = unsafe { libc::poll(&mut poll, 1, PASTE_GRACE_MS) };
             ready > 0 && poll.revents & libc::POLLIN != 0
+        }
+
+        fn discard_waiting(&mut self) {
+            // SAFETY: the process's own stdin; a failure leaves the
+            // input where it was.
+            unsafe {
+                libc::tcflush(self.fd, libc::TCIFLUSH);
+            }
         }
 
         fn next_if_waiting(&mut self) -> Option<u8> {
@@ -767,6 +795,23 @@ mod tests {
             Some("abcd")
         );
         assert_eq!(rest, b"password\n");
+    }
+
+    #[test]
+    fn ctrl_c_discards_what_is_waiting_behind_it() {
+        // The rest of the paste does not stay queued for whatever reads
+        // the terminal next — marked or not.
+        let mut rest: &[u8] = b"half a sec\x03ret\nmore\n";
+        assert_eq!(read_line_from(&mut rest, &never_unfinished), None);
+        assert!(rest.is_empty(), "left waiting: {rest:?}");
+        let mut rest: &[u8] = b"\x1b[200~half\na sec\x03ret\x1b[201~\n";
+        assert_eq!(read_line_from(&mut rest, &never_unfinished), None);
+        assert!(rest.is_empty(), "left waiting: {rest:?}");
+        // Ctrl+D on an empty line ends the input without an interrupt:
+        // what follows it is kept.
+        let mut rest: &[u8] = b"\x04next\n";
+        assert_eq!(read_line_from(&mut rest, &never_unfinished), None);
+        assert_eq!(rest, b"next\n");
     }
 
     #[test]
