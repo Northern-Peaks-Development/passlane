@@ -7,7 +7,7 @@ use keepass_ng::ChallengeResponseKey;
 use passlane_core::challenge::ChallengeFactor;
 use passlane_core::hwkey::{HwKeyConfig, friendly_device_error};
 
-use crate::ui::input::{ask_password, ask_with_options};
+use crate::ui::input::ask_with_options;
 use passlane_core::vault::entities::Error;
 use zeroize::Zeroizing;
 
@@ -56,22 +56,68 @@ fn ask_slot() -> Result<u8, Error> {
 /// recovery sheet. It becomes the virtual challenge factor, which answers
 /// challenges with the same key material the lost key or phone holds. See
 /// [`recovery_factor`] for what is accepted.
+///
+/// The secret is read by the hidden paste reader (passlane#109), not a
+/// one-line password prompt: a secret copied from a sheet that lays it
+/// out on two lines arrives with a line break in the middle, and a
+/// one-line prompt took the first half for the secret and let the rest
+/// spill into the master-password prompt. Here the whole paste belongs to
+/// this prompt — line breaks inside it are dropped — and nothing of it is
+/// echoed.
 pub fn recovery_key_from_prompt() -> Result<ChallengeFactor, Error> {
-    // The typed secret is scrubbed once this scope ends, whatever happens:
-    // the constructors each own (and zeroize) only their normalized copy.
-    let secret = Zeroizing::new(ask_password(
+    eprintln!(
+        "A hardware key: the 40 hex characters its slot was programmed with. A phone-held key: \
+         the secret printed on its recovery sheet — bare hex, or the 'passlane-vkey:…' value a \
+         scan of its QR gives. Pasted or typed; spaces and line breaks are ignored."
+    );
+    // The secret is scrubbed once this scope ends, whatever happens: the
+    // reader hands it over zeroizing, and the constructors each own (and
+    // zeroize) only their normalized copy.
+    let Some(secret): Option<Zeroizing<String>> = crate::ui::paste::read_pasted_secret(
         "Enter the backed-up HMAC-SHA1 secret (hex) of the enrolled factor",
-        Some(
-            "A hardware key: the 40 hex characters its slot was programmed with. A phone-held \
-             key: the secret printed on its recovery sheet — bare hex, or the 'passlane-vkey:…' \
-             value a scan of its QR gives.",
-        ),
-    ));
+        &crate::phone_key::sheet::is_unfinished_sheet_secret,
+    ) else {
+        return Err(Error::new(
+            "Recovery cancelled: no secret was entered. Nothing was changed.",
+        ));
+    };
     let (factor, note) = recovery_factor(&secret)?;
     if let Some(note) = note {
         println!("{note}");
     }
     Ok(factor)
+}
+
+/// How many characters a recovery secret of the usual kind has: the
+/// 20-byte HMAC-SHA1 key in hex.
+const USUAL_SECRET_LEN: usize = 40;
+
+/// The length of `factor`'s secret when it is not the usual one — the
+/// secret that [`recovery_factor`] uses with a note. `None` for a secret
+/// of the usual length and for a factor that is no secret at all.
+pub fn unusual_secret_length(factor: &ChallengeFactor) -> Option<usize> {
+    match factor {
+        ChallengeFactor::Virtual { secret_hex } if secret_hex.len() != USUAL_SECRET_LEN => {
+            Some(secret_hex.len())
+        }
+        _ => None,
+    }
+}
+
+/// What to say when a vault did not open on a recovery secret of an
+/// unusual length (passlane#109): the cause is far more likely the secret
+/// — cut short, or pasted in part — than the master password, and the
+/// bare "Incorrect key" says neither. `cause` is the failure as the vault
+/// reported it. Describes the secret by its length only: it is key
+/// material.
+pub fn unusual_secret_failure(length: usize, cause: &Error) -> Error {
+    Error::new(&format!(
+        "The vault did not open with this secret, which has {length} characters where a \
+         recovery secret has {USUAL_SECRET_LEN}: most likely the secret is incomplete, not the \
+         master password wrong. Enter all of it — pasted as it is on the sheet, line breaks and \
+         spaces included, or typed in full — and try again. Nothing was changed. ({})",
+        cause.message
+    ))
 }
 
 /// The recovery factor for a secret as entered, plus a note to show when
@@ -95,9 +141,10 @@ fn recovery_factor(secret: &str) -> Result<(ChallengeFactor, Option<String>), Er
             Ok(factor) => {
                 let note = match &factor {
                     ChallengeFactor::Virtual { secret_hex } => Some(format!(
-                        "Note: the secret has {} characters, not the 40 of a hardware key's slot \
-                         secret. It is used anyway: a vault protected by another tool may have a \
-                         secret of another length.",
+                        "Note: the secret has {} characters; {USUAL_SECRET_LEN} are expected \
+                         (a hardware key's slot secret, a recovery sheet's secret). If part of \
+                         it is missing, cancel and enter all of it. It is used anyway: a vault \
+                         protected by another tool may have a secret of another length.",
                         secret_hex.len()
                     )),
                     // Cannot happen today; keeps working if it ever could.
@@ -192,6 +239,57 @@ mod tests {
         let (_, note) = recovery_factor(&SECRET[..39]).unwrap();
         let note = note.expect("the unusual length is reported");
         assert!(note.contains("39 characters"), "{note}");
+    }
+
+    #[test]
+    fn a_secret_pasted_over_two_lines_recovers_like_one_line() {
+        // What the paste reader hands over for a two-line sheet
+        // (passlane#109): grouped or not, the breaks dropped or kept.
+        for pasted in [
+            format!("{}\n{}\n", &SECRET[..20], &SECRET[20..]),
+            format!("{}\r\n{}", &SECRET[..20], &SECRET[20..]),
+            "0102 0304 0506 0708 090a\n0b0c 0d0e 0f10 1112 1314\n".to_string(),
+            "0102 0304 0506 0708 090a0b0c 0d0e 0f10 1112 1314".to_string(),
+        ] {
+            let (factor, note) = recovery_factor(&pasted).unwrap();
+            assert!(note.is_none(), "{note:?}");
+            assert_eq!(
+                answers_with(&factor),
+                keepass_ng::ChallengeResponseKey::LocalChallenge(SECRET.to_string())
+            );
+            assert_eq!(unusual_secret_length(&factor), None);
+        }
+    }
+
+    #[test]
+    fn half_a_secret_is_named_as_such_when_the_vault_refuses_it() {
+        // The first line alone: used with the note that says how many
+        // characters are expected, and when the vault then refuses it,
+        // the failure names the secret — not a bare "Incorrect key".
+        let (factor, note) = recovery_factor(&SECRET[..20]).unwrap();
+        let note = note.expect("the unusual length is reported");
+        assert!(note.contains("20 characters; 40 are expected"), "{note}");
+        let length = unusual_secret_length(&factor).expect("an unusual length");
+        let failure = unusual_secret_failure(length, &Error::new("Incorrect key"));
+        assert!(
+            failure
+                .message
+                .contains("has 20 characters where a recovery secret has 40"),
+            "{}",
+            failure.message
+        );
+        assert!(
+            failure.message.contains("incomplete"),
+            "{}",
+            failure.message
+        );
+        // The vault's own report is kept, and the secret never shown.
+        assert!(
+            failure.message.contains("(Incorrect key)"),
+            "{}",
+            failure.message
+        );
+        assert!(!failure.message.contains(&SECRET[..20]));
     }
 
     #[test]

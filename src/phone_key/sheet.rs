@@ -41,6 +41,60 @@ pub(crate) fn looks_like_sheet_secret(paste: &str) -> bool {
     }
 }
 
+/// Whether what has been read so far is the beginning of a
+/// recovery-sheet secret and not yet all of it (passlane#109): hex
+/// digits, fewer than the secret has — bare, or inside the versioned
+/// payload, which may itself be cut anywhere. Whitespace is ignored.
+///
+/// This is what lets a prompt read a secret pasted over two lines on a
+/// terminal that does not mark its pastes: after such a beginning, a
+/// line break with more input already waiting is a break inside the
+/// paste, not Enter. Nothing but a beginning qualifies — not a finished
+/// secret, not an empty line, not anything with a character a secret
+/// cannot hold — so input meant for a later prompt is never drawn in
+/// behind a finished or a hopeless answer. An approval response never
+/// qualifies either: a response is hundreds of base64url characters,
+/// never fewer than forty hex digits.
+pub(crate) fn is_unfinished_sheet_secret(so_far: &str) -> bool {
+    let mut compact = zeroize::Zeroizing::new(String::with_capacity(so_far.len()));
+    compact.extend(so_far.chars().filter(|c| !c.is_whitespace()));
+    if compact.is_empty() {
+        return false;
+    }
+    let hex = match compact.strip_prefix(PAYLOAD_PREFIX) {
+        Some(payload) => match unfinished_payload_hex(payload) {
+            Some(hex) => hex,
+            None => return false,
+        },
+        // Cut inside the prefix itself.
+        None if PAYLOAD_PREFIX.starts_with(compact.as_str()) => return true,
+        None => compact.as_str(),
+    };
+    hex.len() < SECRET_HEX_LEN && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The hex read so far of a versioned payload that may be cut anywhere:
+/// empty while the cut is before the secret, `None` when what is there
+/// cannot become `v=<digits>;k=<hex>`.
+fn unfinished_payload_hex(payload: &str) -> Option<&str> {
+    let Some((version, rest)) = payload.split_once(';') else {
+        // Still inside `v=<digits>`.
+        let ok = "v=".starts_with(payload)
+            || payload
+                .strip_prefix("v=")
+                .is_some_and(|digits| digits.bytes().all(|b| b.is_ascii_digit()));
+        return ok.then_some("");
+    };
+    let digits = version.strip_prefix("v=")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if "k=".starts_with(rest) {
+        return Some("");
+    }
+    rest.strip_prefix("k=")
+}
+
 /// The secret a pasted or scanned sheet value carries, with the
 /// versioned payload wrapper removed when present: the hex secret
 /// itself, borrowed from the input, so unwrapping copies nothing of the
@@ -151,6 +205,56 @@ mod tests {
             format!("not{PAYLOAD_PREFIX}v=1;k={SHEET}"),
         ] {
             assert!(!looks_like_sheet_secret(&broken), "recognized: {broken:?}");
+        }
+    }
+
+    #[test]
+    fn the_beginning_of_a_secret_is_unfinished() {
+        // The first line of a two-line sheet (passlane#109), grouped or
+        // not, in either case ...
+        assert!(is_unfinished_sheet_secret(&SHEET[..20]));
+        assert!(is_unfinished_sheet_secret("7241 754c 592f 2bce e9ce"));
+        assert!(is_unfinished_sheet_secret(&SHEET[..39].to_uppercase()));
+        assert!(is_unfinished_sheet_secret("a"));
+        // ... and a versioned payload cut anywhere: inside the prefix,
+        // the version, the field name or the secret.
+        let payload = wrapped(SHEET);
+        for cut in 1..payload.len() {
+            assert!(
+                is_unfinished_sheet_secret(&payload[..cut]),
+                "not unfinished: {:?}",
+                &payload[..cut]
+            );
+        }
+    }
+
+    #[test]
+    fn a_finished_or_hopeless_answer_is_not_unfinished() {
+        // Finished: nothing more belongs to it.
+        assert!(!is_unfinished_sheet_secret(SHEET));
+        assert!(!is_unfinished_sheet_secret(&format!("{SHEET}\n")));
+        assert!(!is_unfinished_sheet_secret(&wrapped(SHEET)));
+        // Too long already, empty, or holding what no secret holds: more
+        // input would not make a secret of it.
+        assert!(!is_unfinished_sheet_secret(&format!("{SHEET}0")));
+        assert!(!is_unfinished_sheet_secret(""));
+        assert!(!is_unfinished_sheet_secret(" \n"));
+        assert!(!is_unfinished_sheet_secret("7241 754z"));
+        assert!(!is_unfinished_sheet_secret("master password"));
+        assert!(!is_unfinished_sheet_secret("https://approve.example/#r"));
+        for broken in [
+            format!("{PAYLOAD_PREFIX}x"),
+            format!("{PAYLOAD_PREFIX}v=x"),
+            format!("{PAYLOAD_PREFIX}v=1;j"),
+            format!("{PAYLOAD_PREFIX};k="),
+            format!("{PAYLOAD_PREFIX}v=1;k=72zz"),
+            format!("{PAYLOAD_PREFIX}v=1;k={SHEET}0"),
+            format!("not{PAYLOAD_PREFIX}"),
+        ] {
+            assert!(
+                !is_unfinished_sheet_secret(&broken),
+                "unfinished: {broken:?}"
+            );
         }
     }
 

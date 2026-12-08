@@ -233,7 +233,7 @@ impl HwKeyAction {
         // in (a prompt, so a terminal); the enrolled factor otherwise —
         // the key on its device, or the holder over the link transport,
         // with a live session's held answer used first by the chain.
-        let recovery_key;
+        let mut recovery_key = None;
         let key = match (&enrolled, secret) {
             (Enrolled::Phone(_), true) | (Enrolled::Hwkey(_), true) => {
                 if !at_a_terminal() {
@@ -243,8 +243,9 @@ impl HwKeyAction {
                         config.name
                     )));
                 }
-                recovery_key = hwkey::recovery_key_from_prompt()?;
-                ChallengeKey::Given(Some(&recovery_key))
+                ChallengeKey::Given(Some(
+                    recovery_key.insert(hwkey::recovery_key_from_prompt()?),
+                ))
             }
             (Enrolled::Hwkey(hwkey_config), false) => match session_factors(&config.name)? {
                 // A live session holds the vault's key factor: the key
@@ -259,16 +260,32 @@ impl HwKeyAction {
                             held == SessionFactors::PasswordOnly,
                         ));
                     }
-                    recovery_key =
-                        ChallengeFactor::yubikey(hwkey_config.slot, hwkey_config.serial)?;
-                    ChallengeKey::Given(Some(&recovery_key))
+                    ChallengeKey::Given(Some(recovery_key.insert(ChallengeFactor::yubikey(
+                        hwkey_config.slot,
+                        hwkey_config.serial,
+                    )?)))
                 }
             },
             // A phone-gated vault: the chain holds the session's answer or
             // asks the holder, exactly as for any command.
             (Enrolled::Phone(_), false) => ChallengeKey::Enrolled,
         };
-        let mut vault = unlock_keepass(key)?.vault;
+        let mut vault = match unlock_keepass(key) {
+            Ok(unlocked) => unlocked.vault,
+            // A recovery secret of an unusual length that the vault
+            // refused: say that the secret is the likely cause
+            // (passlane#109), not just that a key was incorrect.
+            Err(e) => {
+                let unusual = recovery_key
+                    .as_ref()
+                    .filter(|_| secret)
+                    .and_then(hwkey::unusual_secret_length);
+                return Err(match unusual {
+                    Some(length) => hwkey::unusual_secret_failure(length, &e),
+                    None => e,
+                });
+            }
+        };
         // Delete the config before touching the vault: if deletion
         // fails, abort with the vault still protected by the factor,
         // rather than stripping the factor first and leaving passlane

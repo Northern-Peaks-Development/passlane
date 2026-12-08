@@ -201,7 +201,18 @@ impl Terminal for RealTerminal {
         // Read without echo (passlane#100): a response wraps over
         // several terminal rows, and a redrawing line editor left a
         // partial copy of it behind per pasted character.
-        crate::ui::paste::read_pasted_line(prompt)
+        //
+        // A recovery-sheet secret pasted here by mistake may come from a
+        // sheet that lays it out on two lines (passlane#109): its first
+        // line alone would not be recognized as a sheet secret, and its
+        // second would be read as the next paste. Reading on while the
+        // paste is the beginning of a secret keeps it whole, so the
+        // guidance for a sheet secret is what the person gets. A
+        // response is never such a beginning.
+        crate::ui::paste::read_pasted_line_while(
+            prompt,
+            &super::sheet::is_unfinished_sheet_secret,
+        )
     }
 
     fn note(&self, message: &str) {

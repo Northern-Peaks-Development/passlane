@@ -356,7 +356,12 @@ approve what is perceptibly one action, twice. The recorded decision:
   secret printed on it (or a backed-up YubiKey slot secret — same
   thing), opens the vault, and strips the factor. The prompt accepts
   the secret bare or as the `passlane-vkey:…` payload a scan of the
-  sheet's QR gives. A YubiKey programmed from the sheet secret opens
+  sheet's QR gives, pasted or typed. Nothing of it is echoed, and spaces
+  and line breaks are ignored: a secret copied from a sheet that lays
+  it out on two lines is pasted as it is, and all of the paste belongs
+  to the secret prompt — none of it reaches the master-password prompt
+  (passlane#109). A secret that is not all there is named as such, by
+  its length, instead of failing as an incorrect key. A YubiKey programmed from the sheet secret opens
   the vault too, without removing anything.
 - **The holder is gone** (device lost, pin dropped): `hwkey remove
   --secret` from the sheet is the way in. Re-pairing does not restore
