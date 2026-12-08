@@ -40,6 +40,12 @@ use zeroize::Zeroizing;
 #[derive(Debug, PartialEq, Eq)]
 enum Step {
     Continue,
+    /// A line break outside a bracketed paste: Enter — or, on a
+    /// terminal that does not mark its pastes, a break inside one. The
+    /// only ending the reader may take back (see [`read_line_from`]).
+    LineBreak,
+    /// The line is over for certain: a marked paste that ended with a
+    /// line break, or Ctrl+D.
     Done,
     Cancelled,
 }
@@ -72,6 +78,10 @@ struct PastedLine {
     /// The paste's last character so far was a line break — the copied
     /// trailing newline that submits the line when the paste ends.
     paste_ends_with_break: bool,
+    /// A bracketed-paste marker arrived: this terminal marks its
+    /// pastes, so a line break outside the marks is Enter and nothing
+    /// else.
+    pastes_are_marked: bool,
 }
 
 /// The parameter bytes of a CSI sequence, as far as they matter here:
@@ -105,6 +115,7 @@ impl PastedLine {
             csi: CsiParams::default(),
             in_paste: false,
             paste_ends_with_break: false,
+            pastes_are_marked: false,
         }
     }
 
@@ -116,6 +127,7 @@ impl PastedLine {
             return Step::Continue;
         }
         if params.is(b"200") {
+            self.pastes_are_marked = true;
             self.in_paste = true;
             self.paste_ends_with_break = false;
         } else if params.is(b"201") && self.in_paste {
@@ -178,7 +190,10 @@ impl PastedLine {
                 self.paste_ends_with_break = true;
                 Step::Continue
             }
-            b'\n' | b'\r' => Step::Done,
+            // This terminal marks its pastes, and this break is outside
+            // the marks: it is Enter.
+            b'\n' | b'\r' if self.pastes_are_marked => Step::Done,
+            b'\n' | b'\r' => Step::LineBreak,
             // Ctrl+C: echo and signals are off, so it arrives as a byte.
             0x03 => Step::Cancelled,
             // Ctrl+D: end of input — a cancel on an empty line.
@@ -268,6 +283,12 @@ fn never_unfinished(_: &str) -> bool {
 /// and more input is already waiting, the line break was inside a paste
 /// — it is dropped and the read goes on. An answer that is finished, or
 /// that nothing follows, ends the line as ever.
+///
+/// Only a line break on a terminal that has sent no paste marker is
+/// second-guessed this way. Where pastes are marked the boundary is
+/// known: a marked paste that submits, an Enter after one, Ctrl+D and
+/// the end of input all end the line whatever is waiting, so input
+/// queued for the next prompt is never drawn in behind them.
 fn read_line_from(input: &mut impl Input, unfinished: &dyn Fn(&str) -> bool) -> Option<String> {
     let mut line = PastedLine::new();
     let mut byte = [0u8; 1];
@@ -277,7 +298,8 @@ fn read_line_from(input: &mut impl Input, unfinished: &dyn Fn(&str) -> bool) -> 
             Ok(0) => return line.finish(),
             Ok(_) => match line.feed(byte[0]) {
                 Step::Continue => {}
-                Step::Done => {
+                Step::Done => return line.finish(),
+                Step::LineBreak => {
                     // The line break was not kept, so going on needs
                     // nothing undone.
                     if !(unfinished(line.so_far()) && input.more_is_waiting()) {
@@ -489,7 +511,8 @@ pub fn read_pasted_line_while(prompt: &str, _unfinished: &dyn Fn(&str) -> bool) 
     }
 }
 
-/// Without termios the password editor is all there is.
+/// Without termios the password editor is all there is, and it reads
+/// one line: off Unix a secret has to be pasted as a single line.
 #[cfg(not(unix))]
 pub fn read_pasted_secret(
     prompt: &str,
@@ -615,7 +638,7 @@ mod tests {
         // The sequence is over: what follows the next line is not eaten.
         let mut line = PastedLine::new();
         assert_eq!(line.feed(0x1b), Step::Continue);
-        assert_eq!(line.feed(b'\r'), Step::Done);
+        assert_eq!(line.feed(b'\r'), Step::LineBreak);
         assert_eq!(line.escape, Escape::None);
     }
 
@@ -665,6 +688,34 @@ mod tests {
         assert_eq!(line.feed(b'!'), Step::Continue);
         assert_eq!(line.feed(b'\r'), Step::Done);
         assert_eq!(line.finish().as_deref(), Some("firstsecond!"));
+    }
+
+    #[test]
+    fn a_marked_paste_never_draws_in_what_is_queued_behind_it() {
+        // The terminal marks its pastes, so the boundary is known: an
+        // unfinished answer ends where the paste or the Enter ends it,
+        // and input queued for the next prompt stays there.
+        // A marked paste that submits by its own trailing line break:
+        let mut rest: &[u8] = b"\x1b[200~abcd\n\x1b[201~password\n";
+        assert_eq!(
+            read_line_from(&mut rest, &shorter_than_eight).as_deref(),
+            Some("abcd")
+        );
+        assert_eq!(rest, b"password\n");
+        // A marked paste, then Enter:
+        let mut rest: &[u8] = b"\x1b[200~ab\ncd\x1b[201~\rpassword\n";
+        assert_eq!(
+            read_line_from(&mut rest, &shorter_than_eight).as_deref(),
+            Some("abcd")
+        );
+        assert_eq!(rest, b"password\n");
+        // Ctrl+D:
+        let mut rest: &[u8] = b"abcd\x04password\n";
+        assert_eq!(
+            read_line_from(&mut rest, &shorter_than_eight).as_deref(),
+            Some("abcd")
+        );
+        assert_eq!(rest, b"password\n");
     }
 
     #[test]

@@ -105,17 +105,20 @@ pub fn unusual_secret_length(factor: &ChallengeFactor) -> Option<usize> {
 }
 
 /// What to say when a vault did not open on a recovery secret of an
-/// unusual length (passlane#109): the cause is far more likely the secret
-/// — cut short, or pasted in part — than the master password, and the
-/// bare "Incorrect key" says neither. `cause` is the failure as the vault
+/// unusual length (passlane#109): the secret — cut short, or pasted in
+/// part — is a likely cause, which the bare "Incorrect key" does not
+/// say. The master password is not ruled out: the vault reports one
+/// failure for either, and a vault protected by another tool may really
+/// have a secret of this length. `cause` is the failure as the vault
 /// reported it. Describes the secret by its length only: it is key
 /// material.
 pub fn unusual_secret_failure(length: usize, cause: &Error) -> Error {
     Error::new(&format!(
-        "The vault did not open with this secret, which has {length} characters where a \
-         recovery secret has {USUAL_SECRET_LEN}: most likely the secret is incomplete, not the \
-         master password wrong. Enter all of it — pasted as it is on the sheet, line breaks and \
-         spaces included, or typed in full — and try again. Nothing was changed. ({})",
+        "The vault did not open. The secret entered has {length} characters where a recovery \
+         secret has {USUAL_SECRET_LEN}, so it may be incomplete: enter all of it — pasted as it \
+         is on the sheet, line breaks and spaces included, or typed in full — and try again. If \
+         the secret is complete as entered, check the master password. Nothing was changed. \
+         ({})",
         cause.message
     ))
 }
@@ -279,7 +282,13 @@ mod tests {
             failure.message
         );
         assert!(
-            failure.message.contains("incomplete"),
+            failure.message.contains("may be incomplete"),
+            "{}",
+            failure.message
+        );
+        // The master password is not ruled out: the vault cannot tell.
+        assert!(
+            failure.message.contains("check the master password"),
             "{}",
             failure.message
         );

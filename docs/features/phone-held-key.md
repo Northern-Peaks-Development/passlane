@@ -361,7 +361,9 @@ approve what is perceptibly one action, twice. The recorded decision:
   it out on two lines is pasted as it is, and all of the paste belongs
   to the secret prompt — none of it reaches the master-password prompt
   (passlane#109). A secret that is not all there is named as such, by
-  its length, instead of failing as an incorrect key. A YubiKey programmed from the sheet secret opens
+  its length, instead of failing as an incorrect key. (The multi-line
+  paste is read on macOS and Linux; on Windows the prompt reads one
+  line, so the secret is pasted as one.) A YubiKey programmed from the sheet secret opens
   the vault too, without removing anything.
 - **The holder is gone** (device lost, pin dropped): `hwkey remove
   --secret` from the sheet is the way in. Re-pairing does not restore

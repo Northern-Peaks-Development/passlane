@@ -234,7 +234,7 @@ passlane hwkey remove --secret
 ```
 
 The secret is pasted or typed at a prompt that does not show it; spaces and line breaks in it are ignored, so a secret
-copied as two lines is pasted as it is.
+copied as two lines is pasted as it is (macOS and Linux; on Windows, paste it as one line).
 
 The vault remains usable in other Keepass compatible applications: register the same challenge-response slot in e.g.
 KeepassXC's database security settings. On Linux, USB access to the key requires libusb to be installed.
