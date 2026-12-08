@@ -92,10 +92,27 @@ pub fn recovery_key_from_prompt() -> Result<ChallengeFactor, Error> {
 /// 20-byte HMAC-SHA1 key in hex.
 const USUAL_SECRET_LEN: usize = 40;
 
+/// The failure to report when a vault did not open for a recovery with
+/// `recovery_secret` (`None` when the vault was opened another way). Only
+/// the vault refusing its key, with a secret of an unusual length, gets
+/// the incomplete-secret guidance of [`unusual_secret_failure`]: a vault
+/// file that is missing or unreadable, a cancelled prompt or any other
+/// failure on the way there says nothing about the secret, and is
+/// reported as it is.
+pub fn recovery_open_failure(recovery_secret: Option<&ChallengeFactor>, cause: Error) -> Error {
+    let unusual = recovery_secret
+        .filter(|_| passlane_core::vault::keepass_vault::is_key_refusal(&cause))
+        .and_then(unusual_secret_length);
+    match unusual {
+        Some(length) => unusual_secret_failure(length, &cause),
+        None => cause,
+    }
+}
+
 /// The length of `factor`'s secret when it is not the usual one — the
 /// secret that [`recovery_factor`] uses with a note. `None` for a secret
 /// of the usual length and for a factor that is no secret at all.
-pub fn unusual_secret_length(factor: &ChallengeFactor) -> Option<usize> {
+fn unusual_secret_length(factor: &ChallengeFactor) -> Option<usize> {
     match factor {
         ChallengeFactor::Virtual { secret_hex } if secret_hex.len() != USUAL_SECRET_LEN => {
             Some(secret_hex.len())
@@ -112,7 +129,7 @@ pub fn unusual_secret_length(factor: &ChallengeFactor) -> Option<usize> {
 /// have a secret of this length. `cause` is the failure as the vault
 /// reported it. Describes the secret by its length only: it is key
 /// material.
-pub fn unusual_secret_failure(length: usize, cause: &Error) -> Error {
+fn unusual_secret_failure(length: usize, cause: &Error) -> Error {
     Error::new(&format!(
         "The vault did not open. The secret entered has {length} characters where a recovery \
          secret has {USUAL_SECRET_LEN}, so it may be incomplete: enter all of it — pasted as it \
@@ -299,6 +316,36 @@ mod tests {
             failure.message
         );
         assert!(!failure.message.contains(&SECRET[..20]));
+    }
+
+    #[test]
+    fn only_a_refused_key_is_put_down_to_the_secret() {
+        let (half, _) = recovery_factor(&SECRET[..20]).unwrap();
+        let (whole, _) = recovery_factor(SECRET).unwrap();
+        // The vault refused the key, and the secret is of an unusual
+        // length: the guidance.
+        let failure = recovery_open_failure(Some(&half), Error::new("Incorrect key"));
+        assert!(
+            failure.message.contains("may be incomplete"),
+            "{}",
+            failure.message
+        );
+        // Anything else that kept the vault from opening says nothing
+        // about the secret, and is reported as it is.
+        for cause in [
+            "No such file or directory (os error 2)",
+            "Failed to open keyfile",
+            "cancelled at the terminal",
+        ] {
+            let failure = recovery_open_failure(Some(&half), Error::new(cause));
+            assert_eq!(failure.message, cause);
+        }
+        // So is a refusal of a secret of the usual length, and one of a
+        // vault that was not opened with a recovery secret at all.
+        let failure = recovery_open_failure(Some(&whole), Error::new("Incorrect key"));
+        assert_eq!(failure.message, "Incorrect key");
+        let failure = recovery_open_failure(None, Error::new("Incorrect key"));
+        assert_eq!(failure.message, "Incorrect key");
     }
 
     #[test]

@@ -273,17 +273,14 @@ impl HwKeyAction {
         let mut vault = match unlock_keepass(key) {
             Ok(unlocked) => unlocked.vault,
             // A recovery secret of an unusual length that the vault
-            // refused: say that the secret is the likely cause
-            // (passlane#109), not just that a key was incorrect.
+            // refused: say that the secret may be the cause
+            // (passlane#109), not just that a key was incorrect. Any
+            // other failure is reported as it is.
             Err(e) => {
-                let unusual = recovery_key
-                    .as_ref()
-                    .filter(|_| secret)
-                    .and_then(hwkey::unusual_secret_length);
-                return Err(match unusual {
-                    Some(length) => hwkey::unusual_secret_failure(length, &e),
-                    None => e,
-                });
+                return Err(hwkey::recovery_open_failure(
+                    recovery_key.as_ref().filter(|_| secret),
+                    e,
+                ));
             }
         };
         // Delete the config before touching the vault: if deletion

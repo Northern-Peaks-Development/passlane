@@ -46,6 +46,16 @@ impl From<DatabaseOpenError> for Error {
     }
 }
 
+/// Whether `error` is the vault refusing the key it was opened with — a
+/// wrong master password, keyfile or challenge-response secret, which the
+/// file format cannot tell apart — and not a failure to get as far as
+/// trying it: a missing or unreadable file, a device that did not answer,
+/// a damaged database. For callers that have something to say about the
+/// credentials they supplied (passlane#109).
+pub fn is_key_refusal(error: &Error) -> bool {
+    error.message == keepass_ng::DatabaseKeyError::IncorrectKey.to_string()
+}
+
 /// Map keepass-ng's open errors to user-facing messages. "Wrong CRC" from
 /// the challenge-response exchange is what a *missed* YubiKey touch looks
 /// like: the key times out and answers with an error status, which fails
@@ -2883,6 +2893,30 @@ mod tests {
             "unexpected message: {}",
             err.message
         );
+        // That one is the vault refusing the key; the secret that could
+        // not be decoded, and a file that is not there, are not.
+        assert!(is_key_refusal(&err));
+        let undecodable = ChallengeFactor::Virtual {
+            secret_hex: "zz".to_string(),
+        };
+        let err = KeepassVault::open_with_challenge_factor(
+            "master-pw",
+            path_str,
+            None,
+            Some(&undecodable),
+        )
+        .err()
+        .expect("a malformed secret must not open the vault");
+        assert!(!is_key_refusal(&err), "{}", err.message);
+        let err = KeepassVault::open_with_challenge_factor(
+            "master-pw",
+            &format!("{path_str}.missing"),
+            None,
+            Some(&factor),
+        )
+        .err()
+        .expect("a missing file does not open");
+        assert!(!is_key_refusal(&err), "{}", err.message);
         // The failed attempts left the vault intact.
         KeepassVault::open_with_challenge_factor("master-pw", path_str, None, Some(&factor))
             .unwrap();

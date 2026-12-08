@@ -256,6 +256,9 @@ trait Input: std::io::Read {
     /// Whether more input is waiting to be read, or arrives within the
     /// moment a paste takes to be delivered.
     fn more_is_waiting(&mut self) -> bool;
+
+    /// Throw away the input that is waiting at this instant, unread.
+    fn discard_waiting(&mut self);
 }
 
 /// A byte slice, for the tests: what is left of it is what is waiting.
@@ -263,6 +266,14 @@ trait Input: std::io::Read {
 impl Input for &[u8] {
     fn more_is_waiting(&mut self) -> bool {
         !self.is_empty()
+    }
+
+    /// What a terminal has waiting is what one paste delivered: here,
+    /// the line breaks that follow, up to the next thing typed.
+    fn discard_waiting(&mut self) {
+        while let [b'\n' | b'\r', rest @ ..] = *self {
+            *self = rest;
+        }
     }
 }
 
@@ -284,6 +295,15 @@ fn never_unfinished(_: &str) -> bool {
 /// — it is dropped and the read goes on. An answer that is finished, or
 /// that nothing follows, ends the line as ever.
 ///
+/// Once a line break has been read through this way, the input is known
+/// to be an unmarked paste of several lines, and all of it belongs to
+/// this prompt: when the answer then ends, what the paste still has
+/// waiting is discarded with it — the second byte of a CR LF line
+/// break, typically, which would otherwise be an empty answer to the
+/// next prompt. A terminal cannot be peeked at, so this is all or
+/// nothing; it is done only behind a paste already seen to span lines,
+/// never behind a line that simply ended.
+///
 /// Only a line break on a terminal that has sent no paste marker is
 /// second-guessed this way. Where pastes are marked the boundary is
 /// known: a marked paste that submits, an Enter after one, Ctrl+D and
@@ -292,6 +312,8 @@ fn never_unfinished(_: &str) -> bool {
 fn read_line_from(input: &mut impl Input, unfinished: &dyn Fn(&str) -> bool) -> Option<String> {
     let mut line = PastedLine::new();
     let mut byte = [0u8; 1];
+    // A line break was read through: an unmarked paste of several lines.
+    let mut spans_lines = false;
     loop {
         match input.read(&mut byte) {
             // End of input ends the line like Ctrl+D does.
@@ -302,7 +324,12 @@ fn read_line_from(input: &mut impl Input, unfinished: &dyn Fn(&str) -> bool) -> 
                 Step::LineBreak => {
                     // The line break was not kept, so going on needs
                     // nothing undone.
-                    if !(unfinished(line.so_far()) && input.more_is_waiting()) {
+                    if unfinished(line.so_far()) && input.more_is_waiting() {
+                        spans_lines = true;
+                    } else {
+                        if spans_lines {
+                            input.discard_waiting();
+                        }
                         return line.finish();
                     }
                 }
@@ -425,6 +452,14 @@ mod terminal {
             // nothing waiting: the line ends.
             let ready = unsafe { libc::poll(&mut poll, 1, PASTE_GRACE_MS) };
             ready > 0 && poll.revents & libc::POLLIN != 0
+        }
+
+        fn discard_waiting(&mut self) {
+            // SAFETY: the process's own stdin; a failure leaves the
+            // input where it was.
+            unsafe {
+                libc::tcflush(self.fd, libc::TCIFLUSH);
+            }
         }
     }
 
@@ -750,13 +785,35 @@ mod tests {
             read_line_from(&mut rest, &shorter_than_eight).as_deref(),
             Some("abcdefgh")
         );
-        // The finished answer ends the line: what follows is not its.
+        // The finished answer ends the line: what is typed next is not
+        // its.
         assert_eq!(rest, b"next prompt\n");
         // Three lines, CR LF breaks, no trailing newline.
         assert_eq!(
             read_line_from(&mut &b"abc\r\ndef\r\ngh"[..], &shorter_than_eight).as_deref(),
             Some("abcdefgh")
         );
+    }
+
+    #[test]
+    fn the_second_byte_of_a_cr_lf_break_does_not_reach_the_next_prompt() {
+        // An unmarked paste of two lines with CR LF breaks: the answer
+        // is finished at the last CR, and the LF that follows it is the
+        // paste's, not an empty answer to the next prompt.
+        let mut rest: &[u8] = b"abcd\r\nefgh\r\nnext prompt\n";
+        assert_eq!(
+            read_line_from(&mut rest, &shorter_than_eight).as_deref(),
+            Some("abcdefgh")
+        );
+        assert_eq!(rest, b"next prompt\n");
+        // Behind a line that simply ended — no line break was read
+        // through — nothing is discarded: it may be typed ahead.
+        let mut rest: &[u8] = b"abcdefgh\r\nnext prompt\n";
+        assert_eq!(
+            read_line_from(&mut rest, &shorter_than_eight).as_deref(),
+            Some("abcdefgh")
+        );
+        assert_eq!(rest, b"\nnext prompt\n");
     }
 
     #[test]
