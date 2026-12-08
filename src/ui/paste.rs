@@ -257,8 +257,9 @@ trait Input: std::io::Read {
     /// moment a paste takes to be delivered.
     fn more_is_waiting(&mut self) -> bool;
 
-    /// Throw away the input that is waiting at this instant, unread.
-    fn discard_waiting(&mut self);
+    /// The next byte, if one is waiting at this very instant — no
+    /// grace: the second byte of a line break arrives with the first.
+    fn next_if_waiting(&mut self) -> Option<u8>;
 }
 
 /// A byte slice, for the tests: what is left of it is what is waiting.
@@ -268,12 +269,10 @@ impl Input for &[u8] {
         !self.is_empty()
     }
 
-    /// What a terminal has waiting is what one paste delivered: here,
-    /// the line breaks that follow, up to the next thing typed.
-    fn discard_waiting(&mut self) {
-        while let [b'\n' | b'\r', rest @ ..] = *self {
-            *self = rest;
-        }
+    fn next_if_waiting(&mut self) -> Option<u8> {
+        let (first, rest) = self.split_first()?;
+        *self = rest;
+        Some(*first)
     }
 }
 
@@ -295,14 +294,17 @@ fn never_unfinished(_: &str) -> bool {
 /// — it is dropped and the read goes on. An answer that is finished, or
 /// that nothing follows, ends the line as ever.
 ///
-/// Once a line break has been read through this way, the input is known
-/// to be an unmarked paste of several lines, and all of it belongs to
-/// this prompt: when the answer then ends, what the paste still has
-/// waiting is discarded with it — the second byte of a CR LF line
-/// break, typically, which would otherwise be an empty answer to the
-/// next prompt. A terminal cannot be peeked at, so this is all or
-/// nothing; it is done only behind a paste already seen to span lines,
-/// never behind a line that simply ended.
+/// A paste whose line breaks are two bytes each (CR LF; the terminal
+/// hands both over as line feeds) ends with such a pair too, and the
+/// answer is finished at its first byte. The second would be an empty
+/// answer to the next prompt, so it is taken with the first — but a
+/// terminal cannot be peeked at, and a byte once read cannot be put
+/// back, so that byte is read only on evidence: the read went through a
+/// two-byte break earlier in this same paste, and a byte is waiting at
+/// that very instant. Nothing else is ever read past the end of the
+/// answer: behind a one-line answer, or a paste with one-byte breaks,
+/// what is waiting stays for the next prompt — a password sent ahead by
+/// a script included.
 ///
 /// Only a line break on a terminal that has sent no paste marker is
 /// second-guessed this way. Where pastes are marked the boundary is
@@ -312,23 +314,30 @@ fn never_unfinished(_: &str) -> bool {
 fn read_line_from(input: &mut impl Input, unfinished: &dyn Fn(&str) -> bool) -> Option<String> {
     let mut line = PastedLine::new();
     let mut byte = [0u8; 1];
-    // A line break was read through: an unmarked paste of several lines.
-    let mut spans_lines = false;
+    // The step before this one was a line break that was read through,
+    // and — once that has been followed by another at once — the paste
+    // is known to break its lines with two bytes.
+    let mut after_break = false;
+    let mut two_byte_breaks = false;
     loop {
         match input.read(&mut byte) {
             // End of input ends the line like Ctrl+D does.
             Ok(0) => return line.finish(),
             Ok(_) => match line.feed(byte[0]) {
-                Step::Continue => {}
+                Step::Continue => after_break = false,
                 Step::Done => return line.finish(),
                 Step::LineBreak => {
                     // The line break was not kept, so going on needs
                     // nothing undone.
                     if unfinished(line.so_far()) && input.more_is_waiting() {
-                        spans_lines = true;
+                        two_byte_breaks |= after_break;
+                        after_break = true;
                     } else {
-                        if spans_lines {
-                            input.discard_waiting();
+                        // The other half of this last line break, on
+                        // the evidence above. Whatever the byte is, it
+                        // is not kept.
+                        if two_byte_breaks && !after_break {
+                            let _ = input.next_if_waiting();
                         }
                         return line.finish();
                     }
@@ -454,12 +463,19 @@ mod terminal {
             ready > 0 && poll.revents & libc::POLLIN != 0
         }
 
-        fn discard_waiting(&mut self) {
-            // SAFETY: the process's own stdin; a failure leaves the
-            // input where it was.
-            unsafe {
-                libc::tcflush(self.fd, libc::TCIFLUSH);
+        fn next_if_waiting(&mut self) -> Option<u8> {
+            let mut poll = libc::pollfd {
+                fd: self.fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd, and no waiting.
+            let ready = unsafe { libc::poll(&mut poll, 1, 0) };
+            if ready <= 0 || poll.revents & libc::POLLIN == 0 {
+                return None;
             }
+            let mut byte = [0u8; 1];
+            matches!(self.read(&mut byte), Ok(1)).then_some(byte[0])
         }
     }
 
@@ -806,8 +822,37 @@ mod tests {
             Some("abcdefgh")
         );
         assert_eq!(rest, b"next prompt\n");
+        // Three lines, the answer finished at the last pair.
+        let mut rest: &[u8] = b"abc\r\ndef\r\ngh\r\npassword\n";
+        assert_eq!(
+            read_line_from(&mut rest, &shorter_than_eight).as_deref(),
+            Some("abcdefgh")
+        );
+        assert_eq!(rest, b"password\n");
+    }
+
+    #[test]
+    fn what_is_queued_for_the_next_prompt_stays_there() {
+        // A two-line secret with one-byte breaks, Enter, and the next
+        // prompt's answer already queued behind it (a script sends it
+        // all at once): the paste showed no two-byte break, so nothing
+        // is read past the end of the answer.
+        for line_break in [b'\r', b'\n'] {
+            let mut input = b"abcd".to_vec();
+            input.push(line_break);
+            input.extend_from_slice(b"efgh");
+            input.push(line_break);
+            input.extend_from_slice(b"password\n");
+            let mut rest: &[u8] = &input;
+            assert_eq!(
+                read_line_from(&mut rest, &shorter_than_eight).as_deref(),
+                Some("abcdefgh")
+            );
+            assert_eq!(rest, b"password\n");
+        }
         // Behind a line that simply ended — no line break was read
-        // through — nothing is discarded: it may be typed ahead.
+        // through — nothing is read either, a second line break
+        // included: it may be an answer typed ahead.
         let mut rest: &[u8] = b"abcdefgh\r\nnext prompt\n";
         assert_eq!(
             read_line_from(&mut rest, &shorter_than_eight).as_deref(),
