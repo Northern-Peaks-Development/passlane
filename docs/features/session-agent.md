@@ -249,8 +249,7 @@ asked for it, an enrollment's completes the enrollment, and neither is
 offered), the CLI asks once:
 
 ```
-Hold this approval in the session agent for 60 minutes, so commands
-until then do not ask the phone again? (y/N)
+Skip the phone for vault 'work' for 60 minutes, or until the next save? (y/N)
 ```
 
 - **The default is No**: extending an approval's reach past the command

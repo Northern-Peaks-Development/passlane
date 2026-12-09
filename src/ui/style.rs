@@ -109,13 +109,11 @@ pub fn heading(stream: Stream, text: &str) -> String {
 }
 
 /// The line the user has to act on, for `stream`.
-#[allow(dead_code)] // first used by the approval block (design section 3)
 pub fn emphasis(stream: Stream, text: &str) -> String {
     paint(Role::Emphasis, text, enabled(stream))
 }
 
 /// Secondary text for `stream`.
-#[allow(dead_code)] // first used by the approval block (design section 3)
 pub fn dim(stream: Stream, text: &str) -> String {
     paint(Role::Dim, text, enabled(stream))
 }

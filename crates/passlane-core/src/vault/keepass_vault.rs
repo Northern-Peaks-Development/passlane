@@ -13,7 +13,6 @@ use keepass_ng::db::{
 use keepass_ng::{
     ChallengeResponseKey, DatabaseConfig, DatabaseKey, DatabaseOpenError, DatabaseVersion,
 };
-#[cfg(feature = "usb")]
 use keepass_ng::{ChallengeResponseKeyError, DatabaseKeyError};
 
 use log::debug;
@@ -63,6 +62,11 @@ pub fn is_key_refusal(error: &Error) -> bool {
 /// protocol error. The string match is on the inner error's Display
 /// because the challenge_response crate is not a direct dependency.
 fn explain_open_error(e: &DatabaseOpenError) -> String {
+    if let DatabaseOpenError::Key(key_error) = e
+        && let Some(message) = external_responder_message(key_error)
+    {
+        return message.to_string();
+    }
     // The Api variant (and thus the "Wrong CRC" string match) only exists
     // with the `usb` feature; without hardware keys there is no touch to
     // miss, so the raw error message is already the right answer.
@@ -81,8 +85,27 @@ fn explain_open_error(e: &DatabaseOpenError) -> String {
     e.to_string()
 }
 
+/// The message of an external responder that did not answer (a
+/// [`ChallengeFactor::External`], the phone-held key): the responder wrote
+/// it for the person at the terminal, so it is reported as it is, without
+/// keepass-ng's `External challenge-response failed:` in front of it.
+fn external_responder_message(e: &DatabaseKeyError) -> Option<&str> {
+    // `if let`, not a match: keepass-ng's error enum gains variants with
+    // its USB feature, which another crate in the build may enable.
+    if let DatabaseKeyError::ChallengeResponse(ChallengeResponseKeyError::External(message)) = e {
+        Some(message)
+    } else {
+        None
+    }
+}
+
 impl From<DatabaseSaveError> for Error {
     fn from(e: DatabaseSaveError) -> Self {
+        if let DatabaseSaveError::Key(key_error) = &e
+            && let Some(message) = external_responder_message(key_error)
+        {
+            return Error::new(message);
+        }
         Error {
             message: e.to_string(),
         }
@@ -1818,6 +1841,39 @@ impl Vault for KeepassVault {}
 mod tests {
     use super::*;
     use crate::vault::entities::AgentPolicy;
+
+    /// An external responder (the phone-held key) words its own refusal
+    /// for the person at the terminal: it is the whole message, on an
+    /// open and on a save, without keepass-ng's prefix.
+    #[test]
+    fn an_external_responders_message_is_reported_without_a_prefix() {
+        let refused = || {
+            DatabaseKeyError::ChallengeResponse(ChallengeResponseKeyError::External(
+                "The approval was cancelled: nothing was pasted.".into(),
+            ))
+        };
+        assert!(
+            refused()
+                .to_string()
+                .starts_with("External challenge-response failed:"),
+            "keepass-ng's own wording still carries the prefix"
+        );
+        let opening: Error = DatabaseOpenError::Key(refused()).into();
+        assert_eq!(
+            opening.message,
+            "The approval was cancelled: nothing was pasted."
+        );
+        let saving: Error = DatabaseSaveError::Key(refused()).into();
+        assert_eq!(
+            saving.message,
+            "The approval was cancelled: nothing was pasted."
+        );
+        // Every other key error keeps keepass-ng's message.
+        let wrong: Error = DatabaseOpenError::Key(DatabaseKeyError::IncorrectKey).into();
+        assert_eq!(wrong.message, DatabaseKeyError::IncorrectKey.to_string());
+        let wrong: Error = DatabaseSaveError::Key(DatabaseKeyError::IncorrectKey).into();
+        assert_eq!(wrong.message, DatabaseKeyError::IncorrectKey.to_string());
+    }
 
     #[test]
     fn default_database_config_is_kdbx4_with_argon2_kdf() {

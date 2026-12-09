@@ -30,10 +30,26 @@ This enrollment needs one approval from that device: create the key on it
 (print or save the recovery sheet, then scan it back) — answering that
 request also re-keys the vault with the key. Paste only the response the
 terminal is waiting for; a response from an earlier request is refused.
-Approval needed to creating a phone-held key for vault 'work' (request 4f2a…):
-https://approve.northernpeaks.dev/approve.html#UExBUA…  ← link (stdout)
-█████▀▀█▀ …                                           ← QR (stderr)
+
+Approve on your phone: create the key for vault 'work'
+https://approve.northernpeaks.dev/approve.html#UExBUA…
+Link copied to the clipboard.
+
+█████▀▀█▀ …                                           ← QR
+
+Scan the code with the Passlane app, or open the link. The app creates the key and shows a
+recovery sheet: save or print the sheet, then scan it back in the app. Paste the response here.
+Expires 08:13 (15 min).
+> Paste the approval response (empty to cancel) [input is not shown]:
 ```
+
+That block — a heading that says what the approval is for, the QR code,
+one instruction and the expiry — is the same for the three approvals a
+phone-held key gives: **open**, **save** and **create the key**. A vault
+whose key is held by the approval page instead of the app gets the same
+block naming the page (`Approve on the approval page: …`). The block
+goes to stderr; without a terminal on stdin the link is printed on
+stdout instead, with the request id, for an agent to relay.
 
 On the phone (or the approval page in its browser): the request appears,
 the key is created, and the recovery sheet is shown. **The sheet is
@@ -86,14 +102,19 @@ needs it:
   keeps waiting for the response the phone app copies after approving:
   - the recovery sheet's **secret** — 40 hex characters, bare or as the
     versioned `passlane-vkey:v=1;k=…` payload a scan of the sheet's QR
-    gives — refused with guidance naming the phone as the secret's
-    destination: the enrollment's type-the-secret-back step, or a
-    recovery re-import (#88);
-  - a **request link** — this command's own link pasted back at the
+    gives — refused with guidance naming the holder (the phone, or the
+    approval page) as the secret's destination: where it asks for the
+    sheet back, or a restore of the key from the sheet (#88);
+  - the **approval link** — this command's own link pasted back at the
     prompt, in scheme form (`https://…/approve.html#…`) or the domain
     form a stripped-scheme hand-off leaves — refused with guidance
-    naming the app as the link's destination and the bare base64url
-    blob this prompt wants instead (#92).
+    naming the holder as the link's destination and the approval
+    response this prompt wants instead (#92).
+
+  An empty paste cancels: `The approval was cancelled: nothing was
+  pasted.` An approval that can no longer be given ends the command with
+  `The approval for open vault 'work' expired at 08:03. Run the command
+  again.`
 
   **The paste is never shown** (#100). A response is several hundred
   characters — more than one terminal row at any width — and a line
@@ -164,19 +185,22 @@ the normal mode for unattended work ([passlane-ios PLAN
 trade-off, recorded where the cap lives: for the window's duration, a
 held answer opens the vault without re-asking.
 
-The CLI teaches this where it hurts, and only there (#94):
+The CLI says this in one place, where it can be acted on (#94, #115):
+when a command's **second approval arrives** — the save after the open
+— the save's block carries it as its second line:
 
-- when an approval completes and **no session is held**, one line
-  suggests the bridge — once per run, never while a session covers
-  what comes next (a timed window was granted, a hold landed, or
-  `unlock --session` is on its way). The wording follows the
-  approver's screen: the app's users are told to use its once/timed
-  choice; the Phase 0 approval page, which answers once only, is told
-  about `unlock --session` instead — never an option their screen
-  does not offer.
-- when a run's **second approval arrives** — the save after the unlock
-  — a note says what would have bridged the unlock, and how far the
-  bridge reaches: until it expires or a save rotates the vault's seed.
+```
+Approve on your phone: save vault 'work'
+This command needs two approvals: one to open, one to save. A save always asks;
+to skip the open in later commands, choose a time limit when you approve it.
+```
+
+The wording follows the approver's screen: the app's users are told to
+use its choice of a time limit; the approval page, which answers once
+only, is told to run `passlane unlock --session` first instead — never
+an option their screen does not offer. The line stays away when the
+approver already granted a time limit in this run, or when the run
+landed a hold of its own. No separate tip line follows an approval.
 
 The approver's chosen window is the bound on every hold of their
 answer, measured as the verifier's own deadline: a hold landing later

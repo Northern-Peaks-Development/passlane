@@ -88,8 +88,8 @@ Received 1007 characters.
 
 ```
 Approve on your phone: save vault 'work'
-This command needs two approvals: one to open, one to save. To cover both with one,
-choose a time limit when you approve the open.
+This command needs two approvals: one to open, one to save. A save always asks;
+to skip the open in later commands, choose a time limit when you approve it.
 
     (QR code)
 …
@@ -147,7 +147,13 @@ No new `--verbose` option is introduced for the grace period or the request id.
 
 The hold offer after an open (`Hold this approval in the session agent for 60 minutes, so commands
 until then do not ask the phone again?`) keeps its place and default. Its text becomes
-`Keep vault 'work' open for 60 minutes, so commands until then do not ask your phone?`
+`Skip the phone for vault 'work' for 60 minutes, or until the next save?`
+
+Both texts were corrected while implementing #115 (2026-12-09): a save always needs its own
+approval, because it rotates the seed, so no time limit covers the open and the save with one; and
+the hold keeps the phone's answer, not the master password, and ends at the next save. The first
+wording said "To cover both with one, choose a time limit when you approve the open" and "Keep
+vault 'work' open for 60 minutes, so commands until then do not ask your phone?".
 
 A cancelled paste ends the command with `The approval was cancelled: nothing was pasted.` Today it reads
 `External challenge-response failed: cancelled at the terminal: no response was given`; the
@@ -969,8 +975,8 @@ Expires 08:03 (5 min).
 Received 1007 characters.
 
 Approve on your phone: save vault 'work'
-This command needs two approvals: one to open, one to save. To cover both with one,
-choose a time limit when you approve the open.
+This command needs two approvals: one to open, one to save. A save always asks;
+to skip the open in later commands, choose a time limit when you approve it.
 
     (QR code)
 
