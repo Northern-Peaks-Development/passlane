@@ -15,6 +15,7 @@ use passlane_core::vault::entities::{
 };
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
+use super::cancel::{self, OrCancel, Stop};
 use super::path_input::{self, PathContext};
 
 #[derive(Helper)]
@@ -88,10 +89,9 @@ pub fn ask_multiline_with_initial(question: &str, default_answer: Option<&str>) 
                 full_input.push_str(&line.replace("\\\\n", "\n"));
                 is_first_line = false;
             }
-            Err(ReadlineError::Interrupted) => {
-                println!("Interrupted");
-                return String::new();
-            }
+            // Ctrl+C ends the command: an empty answer here would be saved
+            // as the note's content.
+            Err(ReadlineError::Interrupted) => cancel::stop(Stop::Interrupted),
             Err(ReadlineError::Eof) => {
                 if !full_input.trim().is_empty() {
                     break;
@@ -101,17 +101,16 @@ pub fn ask_multiline_with_initial(question: &str, default_answer: Option<&str>) 
                     return String::new();
                 }
             }
-            Err(err) => {
-                println!("Error: {:?}", err);
-                return String::new();
-            }
+            // Any other failure ends the command too: an empty answer
+            // would be saved as the note's content.
+            Err(err) => cancel::stop(Stop::Failed(err.to_string())),
         }
     }
     full_input.trim_end().to_string()
 }
 
 pub fn ask(question: &str) -> String {
-    Text::new(question).prompt().unwrap()
+    Text::new(question).prompt().or_cancel()
 }
 
 pub fn ask_with_initial(
@@ -126,7 +125,7 @@ pub fn ask_with_initial(
     if let Some(message) = help_message {
         prompt = prompt.with_help_message(message);
     }
-    prompt.prompt().unwrap()
+    prompt.prompt().or_cancel()
 }
 
 pub fn ask_with_initial_optional(
@@ -142,7 +141,7 @@ pub fn ask_with_initial_optional(
     if let Some(message) = help_message {
         prompt = prompt.with_help_message(message);
     }
-    let result = prompt.prompt().unwrap();
+    let result = prompt.prompt().or_cancel();
     if !optional && result.is_empty() {
         ask_with_initial_optional(question, default_answer, help_message, optional)
     } else {
@@ -155,7 +154,7 @@ pub fn ask_password(question: &str, help_message: Option<&str>) -> String {
     if let Some(message) = help_message {
         prompt = prompt.with_help_message(message);
     }
-    prompt.prompt().unwrap()
+    prompt.prompt().or_cancel()
 }
 
 pub fn ask_new_password(question: &str) -> Option<String> {
@@ -163,14 +162,14 @@ pub fn ask_new_password(question: &str) -> Option<String> {
         return None;
     }
     let prompt = Password::new(question);
-    Some(prompt.prompt().unwrap())
+    Some(prompt.prompt().or_cancel())
 }
 
 pub fn ask_number(question: &str) -> u64 {
     CustomType::<u64>::new(question)
         .with_error_message("Please enter a valid number")
         .prompt()
-        .unwrap()
+        .or_cancel()
 }
 
 pub fn ask_credentials(password: &str) -> Credential {
@@ -254,7 +253,7 @@ fn ask_advanced_fields(credential: Credential) -> Credential {
         Confirm::new("Configure advanced fields (tags, expiry date, custom attributes)?")
             .with_default(false)
             .prompt()
-            .unwrap_or(false);
+            .or_cancel();
     if !configure {
         return credential;
     }
@@ -289,7 +288,7 @@ fn ask_expiry(
     let expires = Confirm::new("Does this credential expire?")
         .with_default(current_expires)
         .prompt()
-        .unwrap_or(false);
+        .or_cancel();
     if !expires {
         return (false, None);
     }
@@ -337,7 +336,11 @@ fn ask_custom_attributes(current: Option<&[(String, String)]>) -> Vec<(String, S
                 let keys: Vec<String> = attributes.iter().map(|(key, _)| key.clone()).collect();
                 match Select::new("Which attribute should be removed?", keys).prompt() {
                     Ok(key) => attributes.retain(|(k, _)| k != &key),
-                    Err(_) => println!("No attribute removed"),
+                    // Esc steps back to the menu; Ctrl+C ends the command.
+                    Err(inquire::InquireError::OperationCanceled) => {
+                        println!("No attribute removed")
+                    }
+                    Err(other) => cancel::stop(other.into()),
                 }
             }
             _ => return attributes,
@@ -739,7 +742,7 @@ fn ask_path_until_valid<T: 'static>(
         if let Some(message) = help_message {
             prompt = prompt.with_help_message(message);
         }
-        match resolve(&prompt.prompt().unwrap()) {
+        match resolve(&prompt.prompt().or_cancel()) {
             Ok(value) => return value,
             Err(message) => eprintln!("{}", message),
         }
@@ -807,7 +810,7 @@ pub fn ask_store_master_password() -> bool {
     )
     .with_default(true)
     .prompt()
-    .unwrap()
+    .or_cancel()
 }
 
 pub fn ask_vault_name() -> String {
@@ -866,7 +869,7 @@ pub fn ask_second_factor() -> SecondFactor {
          connected and touched on every open and save.",
     )
     .prompt()
-    .unwrap();
+    .or_cancel();
     second_factor_from(choice).expect("a listed choice names a factor")
 }
 
@@ -885,7 +888,7 @@ pub fn ask_existing_vault_second_factor() -> SecondFactor {
          open and save afterwards; the hardware key must be connected now to verify it.",
     )
     .prompt()
-    .unwrap();
+    .or_cancel();
     second_factor_from(choice).expect("a listed choice names a factor")
 }
 
@@ -905,7 +908,7 @@ pub fn ask_make_vault_active(name: &str) -> bool {
     Confirm::new(&format!("Make '{}' the active vault?", name))
         .with_default(true)
         .prompt()
-        .unwrap()
+        .or_cancel()
 }
 
 pub fn ask_remove_vault(name: &str) -> bool {
@@ -915,7 +918,7 @@ pub fn ask_remove_vault(name: &str) -> bool {
     ))
     .with_default(false)
     .prompt()
-    .unwrap()
+    .or_cancel()
 }
 
 pub fn ask_open_existing_vault() -> bool {
@@ -924,12 +927,15 @@ pub fn ask_open_existing_vault() -> bool {
         vec!["New", "Existing"],
     )
     .prompt()
-    .unwrap()
+    .or_cancel()
         == "Existing"
 }
 
 pub fn ask_with_options(question: &str, options: Vec<&str>) -> String {
-    Select::new(question, options).prompt().unwrap().to_string()
+    Select::new(question, options)
+        .prompt()
+        .or_cancel()
+        .to_string()
 }
 
 #[cfg(test)]

@@ -492,17 +492,33 @@ pub fn setup_vault(name_arg: Option<String>) -> Result<String, Error> {
         println!("{}", phone_key_notice(&name, &holder));
     }
 
-    if ask_make_vault_active(&name) {
-        vault_registry::set_active(&name)?;
-    }
-    if ask_store_master_password() {
-        keychain::save_master_password(&name, &password)?;
-    }
+    // The vault exists and is registered from here on: a cancel at the
+    // closing questions says so ("Cancelled." alone would read as nothing
+    // having been added).
+    crate::ui::cancel::noting(&added_before_cancel_note(&name), || {
+        if ask_make_vault_active(&name) {
+            vault_registry::set_active(&name)?;
+        }
+        if ask_store_master_password() {
+            keychain::save_master_password(&name, &password)?;
+        }
+        Ok::<(), Error>(())
+    })?;
     newline();
     Ok(format!(
         "Vault '{}' added. Use 'passlane --vault {} <command>' or 'passlane vault use {}' to work with it.",
         name, name, name
     ))
+}
+
+/// What a cancel at the closing questions of a setup adds to
+/// "Cancelled.": the vault is complete, only the questions were skipped.
+fn added_before_cancel_note(name: &str) -> String {
+    format!(
+        "Vault '{name}' is already added; only the remaining setup questions were skipped. \
+         'passlane vault use {name}' makes it the active vault, 'passlane --vault {name} unlock' \
+         stores its master password in the keychain."
+    )
 }
 
 /// The link transport for a vault's holder — the one piece both setup
@@ -1130,6 +1146,14 @@ mod tests {
             "the replacement's entry is there"
         );
         assert!(after.grep(None)[0].title() == "Kept");
+    }
+
+    #[test]
+    fn a_cancel_at_the_closing_questions_says_the_vault_is_added() {
+        let note = added_before_cancel_note("work");
+        assert!(note.starts_with("Vault 'work' is already added"), "{note}");
+        assert!(note.contains("'passlane vault use work'"), "{note}");
+        assert!(note.contains("'passlane --vault work unlock'"), "{note}");
     }
 
     #[test]

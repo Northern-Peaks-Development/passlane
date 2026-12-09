@@ -71,9 +71,12 @@ pub fn start_repl() {
     if vaults.is_empty() {
         println!("Welcome to Passlane! No vault configured — let's set one up.\n");
         let init = InitAction {};
-        match init.run() {
-            Ok(msg) => println!("{}", msg),
-            Err(e) => eprintln!("Init error: {}", e),
+        // A prompt cancelled during the setup ends the setup, not the
+        // REPL — like a setup that fails.
+        match crate::ui::cancel::catch(|| init.run()) {
+            Ok(Ok(msg)) => println!("{}", msg),
+            Ok(Err(e)) => eprintln!("Init error: {}", e),
+            Err(stop) => eprintln!("{}", stop.message()),
         }
         // The session was resolved before the first vault existed; pick up
         // the vault init just created so the following commands work on it.
@@ -111,7 +114,11 @@ pub fn start_repl() {
                     ReplCommand::Empty => continue,
                     _ => {
                         let should_refresh = is_vault_modifying(&command);
-                        if let Err(e) = dispatch(command) {
+                        // A prompt cancelled inside the command ends the
+                        // command, not the REPL.
+                        let outcome = crate::ui::cancel::catch(|| dispatch(command))
+                            .unwrap_or_else(|stop| Err(stop.message()));
+                        if let Err(e) = outcome {
                             eprintln!("{}", e);
                         } else if should_refresh {
                             refresh_entry_names(&entry_names);
