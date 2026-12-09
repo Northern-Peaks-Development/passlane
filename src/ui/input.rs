@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use rustyline::completion::{Completer, Pair};
 use rustyline::error::ReadlineError;
 use rustyline::highlight::Highlighter;
@@ -9,12 +7,15 @@ use rustyline::{Config, Editor, Result as RustylineResult};
 use rustyline_derive::Helper;
 
 use chrono::{DateTime, NaiveDate, Utc};
+use inquire::validator::Validation;
 use inquire::{Confirm, CustomType, Password, Select, Text};
 use passlane_core::vault::entities::{
     Address, Credential, Expiry, Note, PaymentCard, RESERVED_CUSTOM_ATTRIBUTE_KEYS, Totp,
     parse_tags,
 };
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+
+use super::path_input::{self, PathContext};
 
 #[derive(Helper)]
 struct MultilineHelper {
@@ -700,85 +701,99 @@ fn ask_algorithm() -> String {
 
 const VAULT_HELP_MESSAGE: &str = "You can specify your Dropbox folder here to make it easier to sync the vault between devices, or any other folder you want to store the vault in.";
 
-pub fn ask_vault_path(current_path: &str) -> String {
-    ask_path(
-        "Enter vault location",
-        current_path,
-        "store.kdbx",
-        Some(VAULT_HELP_MESSAGE),
-    )
-}
-
-pub fn ask_path(
+/// Ask for a path until `resolve` accepts the answer.
+///
+/// `resolve` is one of the `path_input` functions: it parses the answer
+/// (quotes, backslash escapes, `~`, relative paths) and checks it for this
+/// prompt. As inquire's validator it shows its message under the prompt
+/// and keeps what was typed for editing; as the formatter it shows the
+/// resolved path as the answer.
+///
+/// inquire lets an empty answer with a default skip the validators, so the
+/// answer is resolved once more after the prompt returns: a default that
+/// does not pass — a file already at the proposed location — is reported
+/// and asked again, never used unchecked.
+fn ask_path_until_valid<T: 'static>(
     question: &str,
-    default_answer: &str,
-    default_filename: &str,
+    default_answer: Option<&str>,
     help_message: Option<&str>,
-) -> String {
-    // Expand ~ and make the answer absolute: the registry stores absolute
-    // paths, and Path-based validation below cannot resolve a raw "~".
-    let location = crate::vault_registry::absolutize(&ask_with_initial(
-        question,
-        Some(default_answer),
-        help_message,
-    ));
-    if !parent_path_exists(&location) {
-        println!("'{}' does not exist, please try again", &location);
-        ask_path(question, default_answer, default_filename, help_message)
-    } else {
-        verify_file_path(&location, default_filename)
-    }
-}
-
-pub fn ask_existing_path() -> String {
-    let location = crate::vault_registry::absolutize(&ask_with_initial(
-        "Enter path to existing vault file",
-        None,
-        None,
-    ));
-    if !Path::new(&location).is_file() {
-        println!("File '{}' does not exist, please try again", location);
-        ask_existing_path()
-    } else {
-        location
-    }
-}
-
-fn verify_file_path(location: &str, default_filename: &str) -> String {
-    let file_path = Path::new(location);
-    if file_path.is_file() {
-        println!("File '{}' already exists, please try again", location);
-        ask_path("Enter vault location", location, default_filename, None)
-    } else {
-        let path = Path::new(location);
-        if path.is_dir() {
-            let location_with_filename = path.join(default_filename);
-            location_with_filename.to_str().unwrap().to_string()
-        } else {
-            location.to_string()
+    resolve: impl Fn(&str) -> Result<T, String> + Clone + 'static,
+    show: fn(&T) -> String,
+) -> T {
+    let validator = {
+        let resolve = resolve.clone();
+        move |answer: &str| path_validation(resolve(answer))
+    };
+    let formatter = |answer: &str| match resolve(answer) {
+        Ok(value) => show(&value),
+        Err(_) => answer.to_string(),
+    };
+    loop {
+        let mut prompt = Text::new(question)
+            .with_validator(validator.clone())
+            .with_formatter(&formatter);
+        if let Some(default) = default_answer {
+            prompt = prompt.with_default(default);
+        }
+        if let Some(message) = help_message {
+            prompt = prompt.with_help_message(message);
+        }
+        match resolve(&prompt.prompt().unwrap()) {
+            Ok(value) => return value,
+            Err(message) => eprintln!("{}", message),
         }
     }
 }
 
-fn parent_path_exists(location: &str) -> bool {
-    let file_path = Path::new(location);
-    if file_path.is_dir() {
-        return true;
-    }
-    if location.ends_with(".kdbx") {
-        return file_path.parent().unwrap().exists();
-    }
-    file_path.exists()
+/// A `path_input` result as inquire's validation: the error is the line
+/// shown under the prompt.
+fn path_validation<T>(resolved: Result<T, String>) -> Result<Validation, inquire::CustomUserError> {
+    Ok(match resolved {
+        Ok(_) => Validation::Valid,
+        Err(message) => Validation::Invalid(message.into()),
+    })
 }
 
+/// Ask where the new vault `vault_name` is created. The answer is a file
+/// that does not exist yet in a folder that does; a folder answer means
+/// `<folder>/<vault_name>.kdbx`.
+pub fn ask_vault_path(current_path: &str, vault_name: &str) -> String {
+    let context = PathContext::current();
+    let vault_name = vault_name.to_string();
+    ask_path_until_valid(
+        "Enter vault location",
+        Some(current_path),
+        Some(VAULT_HELP_MESSAGE),
+        move |answer| path_input::new_vault_location(answer, &vault_name, &context),
+        String::clone,
+    )
+}
+
+/// Ask for the file of a vault that already exists.
+pub fn ask_existing_path() -> String {
+    let context = PathContext::current();
+    ask_path_until_valid(
+        "Enter path to existing vault file",
+        None,
+        None,
+        move |answer| path_input::existing_vault_location(answer, &context),
+        String::clone,
+    )
+}
+
+/// Ask for the keyfile. An empty or whitespace-only answer means no
+/// keyfile; any other answer must name an existing file.
 pub fn ask_keyfile_path(current_path: Option<&str>) -> Option<String> {
-    ask_with_initial_optional(
+    let context = PathContext::current();
+    ask_path_until_valid(
         "Enter location for the Keyfile to encrypt the vaults with, or leave empty to not use a keyfile",
         current_path,
-        Some("The keyfile should be created with KeepassXC. To learn more about keyfiles, visit: https://keepass.info/help/base/keys.html#keyfiles"),
-        true,
+        Some(
+            "The keyfile should be created with KeepassXC. To learn more about keyfiles, visit: https://keepass.info/help/base/keys.html#keyfiles",
+        ),
+        move |answer| path_input::keyfile_location(answer, &context),
+        |keyfile| keyfile.clone().unwrap_or_default(),
     )
-    .map(|path| crate::vault_registry::absolutize(&path))
 }
 
 pub fn newline() {
@@ -920,6 +935,22 @@ pub fn ask_with_options(question: &str, options: Vec<&str>) -> String {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn a_path_error_is_the_line_shown_under_the_prompt() {
+        use inquire::validator::ErrorMessage;
+
+        assert!(matches!(
+            path_validation(Ok::<_, String>("/vaults/a.kdbx")),
+            Ok(Validation::Valid)
+        ));
+        match path_validation(Err::<String, _>("There is no file at '/x'.".to_string())) {
+            Ok(Validation::Invalid(ErrorMessage::Custom(message))) => {
+                assert_eq!(message, "There is no file at '/x'.")
+            }
+            other => panic!("expected an invalid answer, got {other:?}"),
+        }
+    }
 
     #[test]
     fn totp_url_preserves_algorithm() {

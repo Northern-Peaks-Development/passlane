@@ -305,7 +305,7 @@ pub fn setup_vault(name_arg: Option<String>) -> Result<String, Error> {
     let path = if open_existing {
         ask_existing_path()
     } else {
-        ask_vault_path(&default_path)
+        ask_vault_path(&default_path, &name)
     };
     let keyfile = ask_keyfile_path(None).filter(|k| !k.is_empty());
 
