@@ -104,7 +104,6 @@ pub fn paint(role: Role, text: &str, enabled: bool) -> String {
 }
 
 /// A section heading for `stream`.
-#[allow(dead_code)] // first used by the phone-first flow texts (design section 5)
 pub fn heading(stream: Stream, text: &str) -> String {
     paint(Role::Heading, text, enabled(stream))
 }

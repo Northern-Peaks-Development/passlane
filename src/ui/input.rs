@@ -482,19 +482,51 @@ pub fn ask_master_password(question: Option<&str>) -> String {
     ask_master_password_with(question, |q| ask_password(q, None))
 }
 
-fn ask_new_master_password_with<F: FnMut(&str) -> String>(mut reader: F) -> String {
-    let pwd1 = reader("Please enter new master password");
-    let pwd2 = reader("Retype new master password");
+/// The two questions a new master password is asked with: the password,
+/// then the same again.
+type NewPasswordQuestions = (&'static str, &'static str);
+
+/// Changing the master password of a vault that exists ('passwd').
+const CHANGED_PASSWORD_QUESTIONS: NewPasswordQuestions = (
+    "Please enter new master password",
+    "Retype new master password",
+);
+
+/// Setting the master password of a vault being created ('vault add',
+/// 'init'): there is no old password to tell it from, so it is not "new".
+const VAULT_SETUP_PASSWORD_QUESTIONS: NewPasswordQuestions =
+    (VAULT_SETUP_PASSWORD_QUESTION, "Repeat master password:");
+
+/// The master-password question of 'vault add' and 'init', the same for a
+/// vault being created and one being added.
+const VAULT_SETUP_PASSWORD_QUESTION: &str = "Master password:";
+
+fn ask_new_master_password_with<F: FnMut(&str) -> String>(
+    questions: NewPasswordQuestions,
+    mut reader: F,
+) -> String {
+    let pwd1 = reader(questions.0);
+    let pwd2 = reader(questions.1);
     if pwd1 != pwd2 {
         println!("Passwords do not match, please try again");
-        ask_new_master_password_with(reader)
+        ask_new_master_password_with(questions, reader)
     } else {
         pwd1
     }
 }
 
 pub fn ask_new_master_password() -> String {
-    ask_new_master_password_with(|q| ask_password(q, None))
+    ask_new_master_password_with(CHANGED_PASSWORD_QUESTIONS, |q| ask_password(q, None))
+}
+
+/// Ask for the master password of a vault being created, twice.
+pub fn ask_new_vault_master_password() -> String {
+    ask_new_master_password_with(VAULT_SETUP_PASSWORD_QUESTIONS, |q| ask_password(q, None))
+}
+
+/// Ask for the master password of an existing vault being added.
+pub fn ask_vault_master_password() -> String {
+    ask_master_password(Some(VAULT_SETUP_PASSWORD_QUESTION))
 }
 
 pub fn ask_index(
@@ -699,7 +731,17 @@ fn ask_algorithm() -> String {
     algo
 }
 
-const VAULT_HELP_MESSAGE: &str = "You can specify your Dropbox folder here to make it easier to sync the vault between devices, or any other folder you want to store the vault in.";
+/// The question both location prompts of 'vault add' and 'init' ask: where
+/// the new vault goes, or where the existing one is.
+const LOCATION_QUESTION: &str = "Location:";
+
+/// The help line under the location prompt of a new vault named `vault_name`.
+fn new_location_help(vault_name: &str) -> String {
+    format!(
+        "A file path, or a folder to put {vault_name}.kdbx in. A synced folder (iCloud Drive, \
+         Dropbox) makes the vault available on your phone."
+    )
+}
 
 /// Ask for a path until `resolve` accepts the answer.
 ///
@@ -761,10 +803,11 @@ fn path_validation<T>(resolved: Result<T, String>) -> Result<Validation, inquire
 pub fn ask_vault_path(current_path: &str, vault_name: &str) -> String {
     let context = PathContext::current();
     let vault_name = vault_name.to_string();
+    let help = new_location_help(&vault_name);
     ask_path_until_valid(
-        "Enter vault location",
+        LOCATION_QUESTION,
         Some(current_path),
-        Some(VAULT_HELP_MESSAGE),
+        Some(&help),
         move |answer| path_input::new_vault_location(answer, &vault_name, &context),
         String::clone,
     )
@@ -774,9 +817,9 @@ pub fn ask_vault_path(current_path: &str, vault_name: &str) -> String {
 pub fn ask_existing_path() -> String {
     let context = PathContext::current();
     ask_path_until_valid(
-        "Enter path to existing vault file",
+        LOCATION_QUESTION,
         None,
-        None,
+        Some("The .kdbx file to add."),
         move |answer| path_input::existing_vault_location(answer, &context),
         String::clone,
     )
@@ -787,10 +830,10 @@ pub fn ask_existing_path() -> String {
 pub fn ask_keyfile_path(current_path: Option<&str>) -> Option<String> {
     let context = PathContext::current();
     ask_path_until_valid(
-        "Enter location for the Keyfile to encrypt the vaults with, or leave empty to not use a keyfile",
+        "Keyfile (optional):",
         current_path,
         Some(
-            "The keyfile should be created with KeepassXC. To learn more about keyfiles, visit: https://keepass.info/help/base/keys.html#keyfiles",
+            "Leave empty for no keyfile. A keyfile is a second secret stored as a file; create one with KeePassXC.",
         ),
         move |answer| path_input::keyfile_location(answer, &context),
         |keyfile| keyfile.clone().unwrap_or_default(),
@@ -802,21 +845,18 @@ pub fn newline() {
 }
 
 pub fn ask_store_master_password() -> bool {
-    Confirm::new(
-        "Store master password in keychain? You can also save it later using the 'unlock' command.",
-    )
-    .with_default(true)
-    .prompt()
-    .unwrap()
+    Confirm::new("Store the master password in the keychain?")
+        .with_help_message("You can do this later with 'passlane unlock'.")
+        .with_default(true)
+        .prompt()
+        .unwrap()
 }
 
 pub fn ask_vault_name() -> String {
     ask_with_initial(
-        "Enter a name for the vault",
+        "Name:",
         Some("default"),
-        Some(
-            "A short name like 'personal', 'work' or 'family'. Used to pick the vault: --vault <name>.",
-        ),
+        Some("A short name like 'personal' or 'work'. You pick the vault with --vault <name>."),
     )
 }
 
@@ -830,75 +870,66 @@ pub enum SecondFactor {
     None,
 }
 
+/// The option label of a factor, the same in both second-factor questions.
+impl std::fmt::Display for SecondFactor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            SecondFactor::Phone => "Phone",
+            SecondFactor::HardwareKey => "Hardware key",
+            SecondFactor::None => "None",
+        })
+    }
+}
+
 /// The second-factor choices offered when creating a vault, phone
 /// first (a `Select` defaults to its first option, so the phone is the
 /// default answer), the hardware key as the alternative, and no second
 /// factor still available.
-const SECOND_FACTOR_CHOICES: [&str; 3] = [
-    "Phone (approve on your phone)",
-    "Hardware key (e.g. a YubiKey)",
-    "No second factor",
+///
+/// The options are the factors themselves, shown through their `Display`
+/// labels: the answer is the option at the chosen position, so no label
+/// text is matched and a reworded label cannot break the mapping.
+const NEW_VAULT_FACTORS: [SecondFactor; 3] = [
+    SecondFactor::Phone,
+    SecondFactor::HardwareKey,
+    SecondFactor::None,
 ];
 
 /// The choices for the second-factor question an existing vault is
-/// registered with: a fact about the vault, not a preference — which
+/// added with: a fact about the vault, not a preference — which
 /// factor it already requires, from wherever it was protected. `None`
-/// leads (the common vault), as the old hardware-key yes/no question
-/// defaulted to no.
-const EXISTING_VAULT_FACTOR_CHOICES: [&str; 3] = [
-    "No second factor",
-    "Phone-held key",
-    "Hardware key (e.g. a YubiKey)",
+/// leads (the common vault).
+const EXISTING_VAULT_FACTORS: [SecondFactor; 3] = [
+    SecondFactor::None,
+    SecondFactor::Phone,
+    SecondFactor::HardwareKey,
 ];
 
 /// Ask which second factor a new vault gets. The phone is offered
-/// first — the default — and enrolling it runs inline: the phone is
-/// paired when nothing is pinned, then creates the key during setup.
+/// first — the default — and adding it runs inline: the phone is
+/// paired when none is, then creates the key during setup.
 pub fn ask_second_factor() -> SecondFactor {
-    let choice = Select::new(
-        "Protect the vault with a second factor?",
-        SECOND_FACTOR_CHOICES.to_vec(),
-    )
-    .with_help_message(
-        "Phone: a key is created on your phone during setup — you pair it for this — and every \
-         open and save of the vault then asks it for an approval. Hardware key: a key with a \
-         programmed HMAC-SHA1 challenge-response slot (e.g. 'ykman otp chalresp --generate 2'), \
-         connected and touched on every open and save.",
-    )
-    .prompt()
-    .unwrap();
-    second_factor_from(choice).expect("a listed choice names a factor")
+    Select::new("Second factor:", NEW_VAULT_FACTORS.to_vec())
+        .with_help_message(
+            "Phone: your phone approves every open and save. Hardware key: a YubiKey you touch \
+             on every open and save.",
+        )
+        .prompt()
+        .unwrap()
 }
 
-/// Ask which second factor a vault being *registered* — not created —
-/// already requires: the phone twin of the old hardware-key question.
-/// Answering `Phone` records the factor, so unlocks ask the phone for
-/// approvals instead of failing with a misleading wrong-password error.
+/// Ask which second factor a vault being *added* — not created —
+/// already requires. Answering `Phone` records the factor, so unlocks
+/// ask the phone for approvals instead of failing with a misleading
+/// wrong-password error.
 pub fn ask_existing_vault_second_factor() -> SecondFactor {
-    let choice = Select::new(
-        "Does this vault require a second factor to open?",
-        EXISTING_VAULT_FACTOR_CHOICES.to_vec(),
+    Select::new(
+        "Second factor this vault opens with:",
+        EXISTING_VAULT_FACTORS.to_vec(),
     )
-    .with_help_message(
-        "Answer with the factor the vault was protected with elsewhere (e.g. on another \
-         machine). The phone is asked for an approval now to verify the unlock — and on every \
-         open and save afterwards; the hardware key must be connected now to verify it.",
-    )
+    .with_help_message("What the vault was protected with when it was created.")
     .prompt()
-    .unwrap();
-    second_factor_from(choice).expect("a listed choice names a factor")
-}
-
-/// Which factor a chosen option names. The two questions share the
-/// option texts (bar the phone's); their orders differ — creation leads
-/// with the phone, registration defaults to none.
-fn second_factor_from(choice: &str) -> Option<SecondFactor> {
-    match choice {
-        "Phone (approve on your phone)" | "Phone-held key" => Some(SecondFactor::Phone),
-        "Hardware key (e.g. a YubiKey)" => Some(SecondFactor::HardwareKey),
-        "No second factor" => Some(SecondFactor::None),
-        _ => None,
-    }
+    .unwrap()
 }
 
 pub fn ask_make_vault_active(name: &str) -> bool {
@@ -920,7 +951,7 @@ pub fn ask_remove_vault(name: &str) -> bool {
 
 pub fn ask_open_existing_vault() -> bool {
     Select::new(
-        "Do you want to create a new vault or open an existing one?",
+        "Create a new vault or add an existing one?",
         vec!["New", "Existing"],
     )
     .prompt()
@@ -1004,7 +1035,7 @@ mod tests {
     #[test]
     fn test_ask_new_master_password_prompts_twice_on_match() {
         let count = Cell::new(0u32);
-        let result = ask_new_master_password_with(|_q| {
+        let result = ask_new_master_password_with(CHANGED_PASSWORD_QUESTIONS, |_q| {
             count.set(count.get() + 1);
             "matching".to_string()
         });
@@ -1017,44 +1048,83 @@ mod tests {
         // A Select's first option is its default, so the phone being
         // first is the phone being the offered answer (passlane#85).
         assert_eq!(
-            second_factor_from(SECOND_FACTOR_CHOICES[0]),
-            Some(SecondFactor::Phone)
-        );
-        assert_eq!(
-            second_factor_from(SECOND_FACTOR_CHOICES[1]),
-            Some(SecondFactor::HardwareKey)
-        );
-        assert_eq!(
-            second_factor_from(SECOND_FACTOR_CHOICES[2]),
-            Some(SecondFactor::None)
+            NEW_VAULT_FACTORS,
+            [
+                SecondFactor::Phone,
+                SecondFactor::HardwareKey,
+                SecondFactor::None
+            ]
         );
     }
 
     #[test]
-    fn registration_defaults_to_no_factor_and_offers_the_phone() {
-        // The old hardware-key question defaulted to no; the fact
-        // question for a registered vault keeps that, with the phone
-        // and the hardware key as the answers that record a factor.
+    fn adding_an_existing_vault_defaults_to_no_factor() {
         assert_eq!(
-            second_factor_from(EXISTING_VAULT_FACTOR_CHOICES[0]),
-            Some(SecondFactor::None)
+            EXISTING_VAULT_FACTORS,
+            [
+                SecondFactor::None,
+                SecondFactor::Phone,
+                SecondFactor::HardwareKey
+            ]
         );
+    }
+
+    #[test]
+    fn both_factor_questions_show_the_same_three_labels() {
+        let labels = |factors: &[SecondFactor]| {
+            let mut labels: Vec<String> = factors.iter().map(|f| f.to_string()).collect();
+            labels.sort();
+            labels
+        };
         assert_eq!(
-            second_factor_from(EXISTING_VAULT_FACTOR_CHOICES[1]),
-            Some(SecondFactor::Phone)
+            labels(&NEW_VAULT_FACTORS),
+            ["Hardware key", "None", "Phone"]
         );
+        assert_eq!(labels(&NEW_VAULT_FACTORS), labels(&EXISTING_VAULT_FACTORS));
+    }
+
+    #[test]
+    fn a_new_vault_asks_for_its_master_password_and_a_repeat() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let password = ask_new_master_password_with(VAULT_SETUP_PASSWORD_QUESTIONS, |q| {
+            asked.borrow_mut().push(q.to_string());
+            "pw".to_string()
+        });
+        assert_eq!(password, "pw");
         assert_eq!(
-            second_factor_from(EXISTING_VAULT_FACTOR_CHOICES[2]),
-            Some(SecondFactor::HardwareKey)
+            *asked.borrow(),
+            ["Master password:", "Repeat master password:"]
         );
-        // Everything offered maps, and only what is offered.
-        assert_eq!(second_factor_from("Something else"), None);
+    }
+
+    #[test]
+    fn changing_a_password_still_asks_for_a_new_one() {
+        // 'passwd' is not part of the vault setup flow: its questions stay.
+        let asked = std::cell::RefCell::new(Vec::new());
+        ask_new_master_password_with(CHANGED_PASSWORD_QUESTIONS, |q| {
+            asked.borrow_mut().push(q.to_string());
+            "pw".to_string()
+        });
+        assert_eq!(
+            *asked.borrow(),
+            [
+                "Please enter new master password",
+                "Retype new master password"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_location_help_names_the_file_a_folder_answer_gives() {
+        let help = new_location_help("work");
+        assert!(help.contains("a folder to put work.kdbx in"), "{help}");
+        assert!(!help.contains("  "), "no run of spaces: {help}");
     }
 
     #[test]
     fn test_ask_new_master_password_retries_on_mismatch() {
         let count = Cell::new(0u32);
-        let result = ask_new_master_password_with(|_q| {
+        let result = ask_new_master_password_with(CHANGED_PASSWORD_QUESTIONS, |_q| {
             let n = count.get();
             count.set(n + 1);
             match n {

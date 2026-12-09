@@ -787,10 +787,6 @@ pub fn set_active(name: &str) -> Result<(), Error> {
     set_active_to(&store::dir_path(), name)
 }
 
-pub fn add_vault(config: VaultConfig) -> Result<(), Error> {
-    add_vault_to(&store::dir_path(), config)
-}
-
 pub fn remove_vault(name: &str) -> Result<VaultConfig, Error> {
     remove_vault_from(&store::dir_path(), name)
 }

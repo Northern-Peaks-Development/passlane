@@ -9,11 +9,14 @@ use crate::completion_cache;
 use crate::keychain;
 use crate::ui::input::{
     SecondFactor, ask_existing_path, ask_existing_vault_second_factor, ask_keyfile_path,
-    ask_make_vault_active, ask_master_password, ask_new_master_password, ask_open_existing_vault,
-    ask_remove_vault, ask_second_factor, ask_store_master_password, ask_vault_name, ask_vault_path,
-    newline,
+    ask_make_vault_active, ask_new_vault_master_password, ask_open_existing_vault,
+    ask_remove_vault, ask_second_factor, ask_store_master_password, ask_vault_master_password,
+    ask_vault_name, ask_vault_path, newline,
 };
+use crate::ui::style::{self, Role, Stream};
 use crate::vault_registry::{self, PhoneKeyConfig, VaultConfig};
+use passlane_core::challenge::ChallengeFactor;
+use passlane_core::hwkey::HwKeyConfig;
 use passlane_core::vault::entities::Error;
 use passlane_core::vault::keepass_vault::KeepassVault;
 
@@ -263,246 +266,558 @@ fn lock_state(name: &str) -> String {
     }
 }
 
-/// Interactively register and set up a vault. Shared by 'passlane init'
-/// (first vault) and 'passlane vault add'. Returns a summary message.
+/// Interactively add a vault: create a new one or add an existing file.
+/// Shared by 'passlane init' (first vault) and 'passlane vault add'.
+/// Returns the closing summary, the command's result on stdout.
 pub fn setup_vault(name_arg: Option<String>) -> Result<String, Error> {
-    let existing = vault_registry::load()?;
-    let name = match name_arg {
-        Some(name) => {
-            vault_registry::validate_name(&name)?;
-            if vault_registry::find(&existing, &name).is_some() {
-                return Err(Error::new(&format!(
-                    "A vault named '{}' already exists. Configured vaults: {}",
-                    name,
-                    vault_names(&existing)
-                )));
-            }
-            name
+    let summary = run_setup(name_arg, &TerminalSetup)?;
+    newline();
+    Ok(closing_summary(&summary, style::enabled(Stream::Stdout)))
+}
+
+/// A phone a vault setup can ask: its name, the id its key is held
+/// under, and the transport its answers arrive through.
+pub(crate) struct SetupPhone {
+    pub label: String,
+    pub holder_kid: String,
+    pub source: Arc<dyn crate::phone_key::ResponseSource>,
+}
+
+/// Everything a vault setup needs from outside itself: the prompts, the
+/// second-factor devices, the registry and the keychain. The terminal
+/// implementation is [`TerminalSetup`]; the tests script one, which is
+/// how the step order and the re-asked factor question are checked.
+pub(crate) trait SetupEnv {
+    /// A section heading: `Vault`, `Protection`, `Finish`.
+    fn section(&self, title: &str);
+    /// A line for the person at the terminal that is not a prompt.
+    fn note(&self, line: &str);
+
+    fn ask_name(&self) -> String;
+    /// `true` for an existing vault file, `false` to create one.
+    fn ask_open_existing(&self) -> bool;
+    fn ask_new_location(&self, default_path: &str, vault_name: &str) -> String;
+    fn ask_existing_location(&self) -> String;
+    /// The master password of a vault being created (asked twice).
+    fn ask_new_master_password(&self) -> String;
+    /// The master password of an existing vault.
+    fn ask_master_password(&self) -> String;
+    fn ask_keyfile(&self) -> Option<String>;
+    fn ask_new_second_factor(&self) -> SecondFactor;
+    fn ask_existing_second_factor(&self) -> SecondFactor;
+    fn ask_make_active(&self, vault_name: &str) -> bool;
+    fn ask_store_password(&self) -> bool;
+
+    /// The phone that will hold a new vault's key, paired now if none
+    /// is. An error means the phone cannot be used.
+    fn phone_for_new_vault(&self, vault_name: &str) -> Result<SetupPhone, Error>;
+    /// The paired phone that holds an existing vault's key.
+    fn phone_of_existing_vault(&self) -> Result<SetupPhone, Error>;
+    /// The connected hardware key and the slot to use.
+    fn hardware_key(&self) -> Result<(ChallengeFactor, HwKeyConfig), Error>;
+
+    /// The directory of the vault registry (`~/.passlane`).
+    fn registry_dir(&self) -> std::path::PathBuf;
+    fn store_master_password(&self, vault_name: &str, password: &str) -> Result<(), Error>;
+}
+
+/// The setup at a terminal: inquire prompts on stderr, the real devices,
+/// `~/.passlane` and the OS keychain.
+struct TerminalSetup;
+
+impl SetupEnv for TerminalSetup {
+    fn section(&self, title: &str) {
+        eprintln!("\n{}", style::heading(Stream::Stderr, title));
+    }
+
+    fn note(&self, line: &str) {
+        eprintln!("{line}");
+    }
+
+    fn ask_name(&self) -> String {
+        ask_vault_name()
+    }
+
+    fn ask_open_existing(&self) -> bool {
+        ask_open_existing_vault()
+    }
+
+    fn ask_new_location(&self, default_path: &str, vault_name: &str) -> String {
+        ask_vault_path(default_path, vault_name)
+    }
+
+    fn ask_existing_location(&self) -> String {
+        ask_existing_path()
+    }
+
+    fn ask_new_master_password(&self) -> String {
+        ask_new_vault_master_password()
+    }
+
+    fn ask_master_password(&self) -> String {
+        ask_vault_master_password()
+    }
+
+    fn ask_keyfile(&self) -> Option<String> {
+        ask_keyfile_path(None).filter(|k| !k.is_empty())
+    }
+
+    fn ask_new_second_factor(&self) -> SecondFactor {
+        ask_second_factor()
+    }
+
+    fn ask_existing_second_factor(&self) -> SecondFactor {
+        ask_existing_vault_second_factor()
+    }
+
+    fn ask_make_active(&self, vault_name: &str) -> bool {
+        ask_make_vault_active(vault_name)
+    }
+
+    fn ask_store_password(&self) -> bool {
+        ask_store_master_password()
+    }
+
+    fn phone_for_new_vault(&self, vault_name: &str) -> Result<SetupPhone, Error> {
+        let holder = crate::actions::hwkey::choose_holder(None, None)?;
+        let holder_kid = holder_kid(&holder)?;
+        // The enrollment announcements are shared with 'hwkey add --phone'
+        // and are replaced together with it (the enrollment texts, design
+        // section 6).
+        println!(
+            "Asking '{}' to create the key for vault '{}'. On that device: print or save the \
+             recovery sheet it shows, then scan or type the secret back from that copy — the \
+             key is not enrolled until you do.",
+            holder.label, vault_name
+        );
+        println!("{}", crate::actions::hwkey::enrollment_approval_notice());
+        Ok(SetupPhone {
+            label: holder.label.clone(),
+            holder_kid,
+            source: link_transport(holder),
+        })
+    }
+
+    fn phone_of_existing_vault(&self) -> Result<SetupPhone, Error> {
+        let peers = crate::approvals::load_peers_pinned(&crate::approvals::state_dir())
+            .map_err(|e| Error::new(&e))?;
+        let holder = crate::actions::hwkey::choose_registered_holder(peers)?;
+        let holder_kid = holder_kid(&holder)?;
+        Ok(SetupPhone {
+            label: holder.label.clone(),
+            holder_kid,
+            source: link_transport(holder),
+        })
+    }
+
+    fn hardware_key(&self) -> Result<(ChallengeFactor, HwKeyConfig), Error> {
+        crate::hwkey::resolve_new_key(None, None)
+    }
+
+    fn registry_dir(&self) -> std::path::PathBuf {
+        crate::store::dir_path()
+    }
+
+    fn store_master_password(&self, vault_name: &str, password: &str) -> Result<(), Error> {
+        keychain::save_master_password(vault_name, password)
+    }
+}
+
+fn holder_kid(holder: &passlane_approval::keys::PeerPin) -> Result<String, Error> {
+    holder
+        .enc_kid()
+        .map_err(|e| Error::new(&format!("the pinned approver's key is unusable: {e}")))
+}
+
+/// What a vault opens with besides its master password and keyfile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Protection {
+    None,
+    Phone { label: String },
+    HardwareKey { slot: u8 },
+}
+
+/// What a finished setup did: the facts the closing summary states.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SetupSummary {
+    pub name: String,
+    pub path: String,
+    pub keyfile: bool,
+    pub protection: Protection,
+    pub active: bool,
+    pub password_stored: bool,
+    /// The phone was chosen for a new vault but could not be used, and the
+    /// vault was created without it: the summary says how to add it later.
+    pub phone_can_be_added_later: bool,
+}
+
+/// The setup flow, in the order of the design (section 5), the same for a
+/// new and an existing vault:
+///
+/// - **Vault**: name, new or existing, location.
+/// - **Protection**: master password, keyfile, second factor.
+/// - **Finish**: active vault, keychain.
+///
+/// A new vault's file is written, opening with the master password (and
+/// keyfile) only, before the second factor is asked about, so no phone or
+/// hardware key is involved until the file exists. A chosen factor that
+/// cannot be used — pairing cancelled, no phone paired, no hardware key
+/// connected — puts the factor question again and keeps every answer
+/// given so far; a new vault can then still be finished with `None`.
+pub(crate) fn run_setup(
+    name_arg: Option<String>,
+    env: &dyn SetupEnv,
+) -> Result<SetupSummary, Error> {
+    let dir = env.registry_dir();
+    let existing = vault_registry::load_from(&dir)?;
+    let name_taken = |name: &str| {
+        format!(
+            "A vault named '{}' already exists. Configured vaults: {}",
+            name,
+            vault_names(&existing)
+        )
+    };
+    // A name given on the command line is checked before anything is
+    // shown: a wrong one is an error, not a question.
+    if let Some(name) = &name_arg {
+        vault_registry::validate_name(name)?;
+        if vault_registry::find(&existing, name).is_some() {
+            return Err(Error::new(&name_taken(name)));
         }
+    }
+
+    env.section("Vault");
+    let name = match name_arg {
+        Some(name) => name,
         None => loop {
-            let name = ask_vault_name();
+            let name = env.ask_name();
             if let Err(e) = vault_registry::validate_name(&name) {
-                println!("{}", e.message);
+                env.note(&e.message);
                 continue;
             }
             if vault_registry::find(&existing, &name).is_some() {
-                println!(
-                    "A vault named '{}' already exists. Configured vaults: {}",
-                    name,
-                    vault_names(&existing)
-                );
+                env.note(&name_taken(&name));
                 continue;
             }
             break name;
         },
     };
-
-    let open_existing = ask_open_existing_vault();
-    let default_path = crate::store::dir_path()
-        .join(format!("{}.kdbx", name))
-        .to_string_lossy()
-        .to_string();
+    let open_existing = env.ask_open_existing();
     let path = if open_existing {
-        ask_existing_path()
+        env.ask_existing_location()
     } else {
-        ask_vault_path(&default_path, &name)
+        let default_path = dir
+            .join(format!("{}.kdbx", name))
+            .to_string_lossy()
+            .to_string();
+        env.ask_new_location(&default_path, &name)
     };
-    let keyfile = ask_keyfile_path(None).filter(|k| !k.is_empty());
 
+    env.section("Protection");
     let password;
+    let keyfile;
+    let mut protection = Protection::None;
     let mut hwkey_config = None;
     let mut phone_key = None;
+    let mut phone_can_be_added_later = false;
     // Set for a vault created in this run: only then may a failed registry
-    // write need to strip an enrolled hardware-key factor again.
+    // write need to strip a hardware-key factor again.
     let mut created_vault: Option<KeepassVault> = None;
-    // Set when the phone-key enrollment wrote the registry entry itself
-    // (creating a vault with the phone does, together with the factor):
-    // the write below is then already done.
-    let mut registered_by_ceremony = false;
+    // Set when the phone's key creation wrote the registry entry itself
+    // (it does, together with the factor): the write below is then done.
+    let mut registered_with_phone = false;
 
     if open_existing {
-        password = ask_master_password(Some(&format!(
-            "Please enter master password of the vault at {}",
-            path
-        )));
-        // The vault may already be protected by a second factor (e.g.
-        // registered on another machine): record the factor and verify all
-        // unlock factors together — opening without the challenge factor
-        // would fail with a misleading wrong-password error.
-        let mut challenge_factor = None;
-        match ask_existing_vault_second_factor() {
-            SecondFactor::None => {
-                println!("Verifying that the vault opens with the given password...");
-                KeepassVault::open_with_challenge_factor(&password, &path, keyfile.clone(), None)?;
+        password = env.ask_master_password();
+        keyfile = env.ask_keyfile();
+        // The vault may already be protected by a second factor (added on
+        // another machine): the factor is recorded and all unlock factors
+        // are verified together — opening without the factor would fail
+        // with a misleading wrong-password error.
+        loop {
+            match env.ask_existing_second_factor() {
+                SecondFactor::None => {
+                    KeepassVault::open_with_challenge_factor(
+                        &password,
+                        &path,
+                        keyfile.clone(),
+                        None,
+                    )?;
+                }
+                SecondFactor::HardwareKey => {
+                    let (factor, config) = match env.hardware_key() {
+                        Ok(key) => key,
+                        Err(e) => {
+                            env.note(&e.message);
+                            env.note(EXISTING_FACTOR_AGAIN);
+                            continue;
+                        }
+                    };
+                    KeepassVault::open_with_challenge_factor(
+                        &password,
+                        &path,
+                        keyfile.clone(),
+                        Some(&factor),
+                    )?;
+                    protection = Protection::HardwareKey { slot: config.slot };
+                    hwkey_config = Some(config);
+                }
+                // The phone is asked for the approval the vault's own
+                // challenge needs, and only a vault that opens with the
+                // password and that approval is added with the factor —
+                // so later unlocks ask the phone instead of failing with
+                // a wrong-password error.
+                SecondFactor::Phone => {
+                    let phone = match env.phone_of_existing_vault() {
+                        Ok(phone) => phone,
+                        Err(e) => {
+                            env.note(&e.message);
+                            env.note(EXISTING_FACTOR_AGAIN);
+                            continue;
+                        }
+                    };
+                    phone_key = Some(register_phone_protected_vault(
+                        &name,
+                        &path,
+                        keyfile.as_deref(),
+                        &password,
+                        &phone.holder_kid,
+                        phone.source,
+                    )?);
+                    protection = Protection::Phone { label: phone.label };
+                }
             }
-            SecondFactor::HardwareKey => {
-                let (factor, config) = crate::hwkey::resolve_new_key(None, None)?;
-                challenge_factor = Some(factor);
-                hwkey_config = Some(config);
-            }
-            // The phone twin: the pinned holder is asked for the approval
-            // the vault's own challenge needs, and only a vault that
-            // opens with the password and that approval is registered
-            // with the factor — so later unlocks route through the
-            // approval flow instead of failing with a wrong-password
-            // error.
-            SecondFactor::Phone => {
-                let peers = crate::approvals::load_peers_pinned(&crate::approvals::state_dir())
-                    .map_err(|e| Error::new(&e))?;
-                let holder = crate::actions::hwkey::choose_registered_holder(peers)?;
-                let holder_kid = holder.enc_kid().map_err(|e| {
-                    Error::new(&format!("the pinned approver's key is unusable: {e}"))
-                })?;
-                let source = link_transport(holder);
-                println!(
-                    "Verifying that the vault opens with the given password and the phone-held \
-                     key (the phone is asked for an approval)..."
-                );
-                phone_key = Some(register_phone_protected_vault(
-                    &name,
-                    &path,
-                    keyfile.as_deref(),
-                    &password,
-                    &holder_kid,
-                    source,
-                )?);
-            }
+            break;
         }
-        if challenge_factor.is_some() || hwkey_config.is_some() {
-            println!("Verifying that the vault opens with the given password and factors...");
-            KeepassVault::open_with_challenge_factor(
-                &password,
-                &path,
-                keyfile.clone(),
-                challenge_factor.as_ref(),
-            )?;
-        }
+        env.note("The vault opens.");
     } else {
-        // The phone is the lead second factor (passlane#85): it is the
-        // factor nearly everyone has. Whatever the choice names is
-        // resolved BEFORE the master password is asked — the hardware
-        // key must be connected, the phone paired — so nothing is typed
-        // that a missing factor then wastes (the ask_store_hwkey ->
-        // resolve_new_key -> new_with_challenge_factor ordering, kept).
-        let second = ask_second_factor();
-        let holder = (second == SecondFactor::Phone)
-            .then(|| crate::actions::hwkey::choose_holder(None, None))
-            .transpose()?;
-        let (hwkey_factor, config) = if second == SecondFactor::HardwareKey {
-            let (factor, config) = crate::hwkey::resolve_new_key(None, None)?;
-            (Some(factor), Some(config))
-        } else {
-            (None, None)
-        };
-        hwkey_config = config;
-
-        if let Some(holder) = &holder {
-            println!(
-                "Asking '{}' to create the key for vault '{}'. On that device: print or save the \
-                 recovery sheet it shows, then scan or type the secret back from that copy — the \
-                 key is not enrolled until you do.",
-                holder.label, name
-            );
-            println!("{}", crate::actions::hwkey::enrollment_approval_notice());
-        }
-        println!("Initializing new vault '{}' at {}...", name, path);
-        password = ask_new_master_password();
-
-        match holder {
-            // The phone-held key: the vault is created password-only and
-            // the ceremony re-keys it — pair (above), then the one
-            // create-key approval (the recovery sheet and its scan-back
-            // gate its answer, and that answer re-keys the vault) — with
-            // this machine never seeing the secret, and the registry
-            // entry written only once the vault opens with the holder's
-            // answer.
-            Some(holder) => {
-                let holder_kid = holder.enc_kid().map_err(|e| {
-                    Error::new(&format!("the pinned approver's key is unusable: {e}"))
-                })?;
-                let source = link_transport(holder);
-                let ceremony_config = VaultConfig {
-                    name: name.clone(),
-                    path: path.clone(),
-                    keyfile: keyfile.clone(),
-                    hwkey: None,
-                    phone_key: None,
-                };
-                phone_key = Some(create_vault_with_phone_key(
-                    &ceremony_config,
-                    &password,
-                    holder_kid,
-                    source,
-                    &|entry| {
-                        vault_registry::add_vault(VaultConfig {
-                            name: ceremony_config.name.clone(),
-                            path: ceremony_config.path.clone(),
-                            keyfile: ceremony_config.keyfile.clone(),
-                            hwkey: None,
-                            phone_key: entry,
-                        })
-                    },
-                )?);
-                registered_by_ceremony = true;
+        password = env.ask_new_master_password();
+        keyfile = env.ask_keyfile();
+        // The file is written before any factor is involved: the answers
+        // so far are on disk, and whichever factor is chosen next is added
+        // to a vault that exists.
+        let mut vault = KeepassVault::new(&path, &password, keyfile.as_deref(), None)?;
+        loop {
+            match env.ask_new_second_factor() {
+                SecondFactor::None => {}
+                SecondFactor::HardwareKey => {
+                    let (factor, config) = match env.hardware_key() {
+                        Ok(key) => key,
+                        Err(e) => {
+                            env.note(&e.message);
+                            env.note(NEW_FACTOR_AGAIN);
+                            continue;
+                        }
+                    };
+                    // The save challenges the new factor; one that fails
+                    // leaves the vault as it was, on disk and in memory.
+                    if let Err(e) = vault.update_challenge_factor(Some(factor)) {
+                        env.note(&e.message);
+                        env.note(NEW_FACTOR_AGAIN);
+                        continue;
+                    }
+                    protection = Protection::HardwareKey { slot: config.slot };
+                    hwkey_config = Some(config);
+                }
+                // The phone creates the key in one approval (the recovery
+                // sheet and its scan-back gate the answer, and the answer
+                // re-keys the vault); this machine never sees the secret,
+                // and the registry entry is written only once the vault
+                // opens with the phone's answer.
+                SecondFactor::Phone => {
+                    let phone = match env.phone_for_new_vault(&name) {
+                        Ok(phone) => phone,
+                        Err(e) => {
+                            env.note(&e.message);
+                            env.note(NEW_FACTOR_AGAIN);
+                            phone_can_be_added_later = true;
+                            continue;
+                        }
+                    };
+                    let config = VaultConfig {
+                        name: name.clone(),
+                        path: path.clone(),
+                        keyfile: keyfile.clone(),
+                        hwkey: None,
+                        phone_key: None,
+                    };
+                    phone_key = Some(enroll_created_vault(
+                        &config,
+                        &password,
+                        &mut vault,
+                        phone.holder_kid,
+                        phone.source,
+                        &|entry| {
+                            vault_registry::add_vault_to(
+                                &dir,
+                                VaultConfig {
+                                    phone_key: entry,
+                                    ..config.clone()
+                                },
+                            )
+                        },
+                    )?);
+                    protection = Protection::Phone { label: phone.label };
+                    registered_with_phone = true;
+                }
             }
-            None => {
-                created_vault = Some(KeepassVault::new_with_challenge_factor(
-                    &path,
-                    &password,
-                    keyfile.as_deref(),
-                    hwkey_factor.as_ref(),
-                )?);
-            }
+            break;
         }
+        created_vault = Some(vault);
     }
+    // Only a vault that ended without a second factor has a phone to add.
+    phone_can_be_added_later &= protection == Protection::None;
 
-    if !registered_by_ceremony {
-        if let Err(e) = vault_registry::add_vault(VaultConfig {
-            name: name.clone(),
-            path: path.clone(),
-            keyfile: keyfile.clone(),
-            hwkey: hwkey_config.clone(),
-            phone_key: phone_key.clone(),
-        }) {
+    if !registered_with_phone {
+        if let Err(e) = vault_registry::add_vault_to(
+            &dir,
+            VaultConfig {
+                name: name.clone(),
+                path: path.clone(),
+                keyfile: keyfile.clone(),
+                hwkey: hwkey_config.clone(),
+                phone_key: phone_key.clone(),
+            },
+        ) {
             // When the just-created vault already demands the hardware key but
-            // the enrollment could not be persisted, strip the factor again —
-            // otherwise nothing would tell passlane to use the key on open and
-            // the vault would be unreachable.
+            // the factor could not be recorded, strip it again — otherwise
+            // nothing would tell passlane to use the key on open and the
+            // vault would be unreachable.
             if let Some(mut vault) = created_vault {
                 if hwkey_config.is_some() {
                     if let Err(rollback) = vault.update_challenge_factor(None) {
-                        eprintln!(
+                        env.note(&format!(
                             "Warning: failed to roll back the hardware key enrollment: {}",
                             rollback
-                        );
+                        ));
                     }
                 }
             }
             return Err(e);
         }
     }
-    if hwkey_config.is_some() {
-        crate::hwkey::print_backup_reminder();
-    }
-    if let Some(phone_key) = &phone_key {
-        let holder = crate::actions::approvals::describe_holder(
-            phone_key,
-            crate::approvals::load_peers_pinned(&crate::approvals::state_dir()),
-        );
-        println!("{}", phone_key_notice(&name, &holder));
-    }
 
-    if ask_make_vault_active(&name) {
-        vault_registry::set_active(&name)?;
+    env.section("Finish");
+    let active = env.ask_make_active(&name);
+    if active {
+        vault_registry::set_active_to(&dir, &name)?;
     }
-    if ask_store_master_password() {
-        keychain::save_master_password(&name, &password)?;
+    let password_stored = env.ask_store_password();
+    if password_stored {
+        env.store_master_password(&name, &password)?;
     }
-    newline();
-    Ok(format!(
-        "Vault '{}' added. Use 'passlane --vault {} <command>' or 'passlane vault use {}' to work with it.",
-        name, name, name
-    ))
+    Ok(SetupSummary {
+        name,
+        path,
+        keyfile: keyfile.is_some(),
+        protection,
+        active,
+        password_stored,
+        phone_can_be_added_later,
+    })
+}
+
+/// Said when the chosen factor of a new vault cannot be used, before the
+/// question is put again: the reason is the line above it.
+const NEW_FACTOR_AGAIN: &str = "That second factor cannot be used now. Choose again: 'None' \
+                                creates the vault without one, and one can be added later.";
+
+/// The same for an existing vault, whose factor is a fact, not a choice.
+const EXISTING_FACTOR_AGAIN: &str = "That second factor cannot be used now. Choose again.";
+
+/// `passlane <command>` for the vault `name`: the plain command when the
+/// vault is the active one, and with `--vault` when it is not.
+fn command_for(name: &str, active: bool, command: &str) -> String {
+    if active {
+        format!("passlane {command}")
+    } else {
+        format!("passlane --vault {name} {command}")
+    }
+}
+
+/// `items` as a phrase: `a`, `a and b`, `a, b and c`.
+fn joined_with_and(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [init @ .., last] => format!("{} and {}", init.join(", "), last),
+    }
+}
+
+/// The block a setup ends with — the command's result on stdout. Its
+/// first line keeps the words `Vault '<name>' added.`; the rows state
+/// where the vault is, what it opens with, and what the two closing
+/// questions were answered with, each with the command that changes it.
+/// A vault with a second factor ends with the one warning that matters:
+/// what to keep for the day the factor is lost.
+pub(crate) fn closing_summary(summary: &SetupSummary, styled: bool) -> String {
+    let name = &summary.name;
+    let mut opens_with = vec!["master password".to_string()];
+    if summary.keyfile {
+        opens_with.push("keyfile".to_string());
+    }
+    match &summary.protection {
+        Protection::None => {}
+        Protection::Phone { label } => opens_with.push(format!("your phone '{label}'")),
+        Protection::HardwareKey { slot } => {
+            opens_with.push(format!("your hardware key (slot {slot})"))
+        }
+    }
+    let rows = [
+        ("Location", summary.path.clone()),
+        ("Opens with", joined_with_and(&opens_with)),
+        (
+            "Active vault",
+            if summary.active {
+                "yes".to_string()
+            } else {
+                format!("no — use --vault {name}, or 'passlane vault use {name}'")
+            },
+        ),
+        (
+            "Keychain",
+            if summary.password_stored {
+                "master password stored".to_string()
+            } else {
+                format!(
+                    "master password not stored — '{}' stores it",
+                    command_for(name, summary.active, "unlock")
+                )
+            },
+        ),
+    ];
+
+    let mut lines = vec![
+        style::paint(Role::Success, &format!("Vault '{name}' added."), styled),
+        String::new(),
+    ];
+    lines.extend(
+        rows.iter()
+            .map(|(label, value)| format!("  {label:<14} {value}")),
+    );
+    let warning = match &summary.protection {
+        Protection::None => None,
+        Protection::Phone { .. } => Some(
+            "Keep the recovery sheet offline. Without your phone it is the only way into this \
+             vault\n  ('passlane hwkey remove --secret').",
+        ),
+        Protection::HardwareKey { .. } => Some(
+            "Keep a copy of the slot's secret offline. Without your hardware key it is the only \
+             way into\n  this vault ('passlane hwkey remove --secret').",
+        ),
+    };
+    if let Some(warning) = warning {
+        lines.push(String::new());
+        lines.push(style::paint(Role::Warning, warning, styled));
+    }
+    if summary.phone_can_be_added_later {
+        lines.push(String::new());
+        lines.push(format!(
+            "The vault has no second factor. To add your phone later: '{}'.",
+            command_for(name, summary.active, "hwkey add --phone")
+        ));
+    }
+    lines.join("\n")
 }
 
 /// The link transport for a vault's holder — the one piece both setup
@@ -524,10 +839,10 @@ fn link_transport(
     ))
 }
 
-/// Create a vault whose second factor is a phone-held key, in one flow
-/// (passlane#85): the vault file is written password-only, then the
-/// holder creates its key in the ceremony's one approval (gated on the
-/// recovery sheet and its scan-back) — and that approval's answer is
+/// Give a vault this run has just created its phone-held key
+/// (passlane#85): `vault` is the new file, written password-only, and
+/// the holder creates its key in the one approval of the ceremony (gated
+/// on the recovery sheet and its scan-back) — that approval's answer is
 /// the challenge response of the re-key write itself, so nothing else
 /// is asked (passlane#89) — this machine never sees the secret — and
 /// the registry entry, `record`, is written with the factor only once
@@ -535,29 +850,28 @@ fn link_transport(
 /// paired (or resolved) the holder and its `holder_kid`; `source` is
 /// the transport its answers arrive through.
 ///
-/// Failure semantics follow the hardware-key-at-creation precedent
-/// (`ask_store_hwkey` → `resolve_new_key` → `new_with_challenge_factor`):
-/// a registry write that fails rolls the re-key back, and a ceremony
-/// that is refused or expires registers nothing. The file this run
-/// created is left in place rather than deleted: whether the path still
-/// holds that untouched, empty creation cannot be proven race-free (a
-/// sync client may have written something real there in the meantime),
-/// and deleting anything but our own empty file is the worse failure.
-/// The error says what stands where, and re-running replaces nothing.
-pub(crate) fn create_vault_with_phone_key(
+/// The file is on disk before the phone is asked for anything: the
+/// re-key writes over the vault this command holds open, and the one
+/// approval that protects it is minted inside that write.
+///
+/// Failure semantics follow the hardware-key precedent: a registry write
+/// that fails rolls the re-key back, and a ceremony that is refused or
+/// expires registers nothing. The file this run created is left in place
+/// rather than deleted: whether the path still holds that untouched,
+/// empty creation cannot be proven race-free (a sync client may have
+/// written something real there in the meantime), and deleting anything
+/// but our own empty file is the worse failure. The error says what
+/// stands where, and re-running replaces nothing.
+pub(crate) fn enroll_created_vault(
     config: &VaultConfig,
     password: &str,
+    vault: &mut KeepassVault,
     holder_kid: String,
     source: Arc<dyn crate::phone_key::ResponseSource>,
     record: &dyn Fn(Option<PhoneKeyConfig>) -> Result<(), Error>,
 ) -> Result<PhoneKeyConfig, Error> {
-    // The vault lands on disk password-only first: the re-key writes
-    // over the vault this command holds open, and the one approval that
-    // protects it is minted inside that write — so the file has to
-    // exist for the ceremony to complete.
-    let mut vault = KeepassVault::new(&config.path, password, config.keyfile.as_deref(), None)?;
     match crate::actions::hwkey::enroll_and_record(
-        config, password, &mut vault, holder_kid, source, record,
+        config, password, vault, holder_kid, source, record,
     ) {
         Ok(enrolled) => Ok(enrolled),
         Err(e) => Err(Error::new(&format!(
@@ -628,20 +942,6 @@ pub(crate) fn register_phone_protected_vault(
     }
 }
 
-/// The announcement a phone-protected vault's setup ends with — the
-/// convention every enrollment states in its own words: every open and
-/// save asks the phone, and the recovery sheet is the only way in
-/// without it.
-pub(crate) fn phone_key_notice(vault: &str, holder: &str) -> String {
-    format!(
-        "Every open and save of vault '{}' now asks the phone holding its key ({}) for an \
-         approval. 'passlane unlock --session <secs>' holds one approval in the session agent \
-         for repeated use. Keep the recovery sheet offline: without that device, it is the only \
-         way in ('passlane hwkey remove --secret').",
-        vault, holder
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -674,6 +974,20 @@ mod tests {
             }
             self.inner.respond(request)
         }
+    }
+
+    /// A vault created at the config's path, password-only, and then
+    /// given its phone-held key: what the setup flow does for a new
+    /// vault whose second factor is the phone.
+    fn create_vault_with_phone_key(
+        config: &VaultConfig,
+        password: &str,
+        holder_kid: String,
+        source: Arc<dyn crate::phone_key::ResponseSource>,
+        record: &dyn Fn(Option<PhoneKeyConfig>) -> Result<(), Error>,
+    ) -> Result<PhoneKeyConfig, Error> {
+        let mut vault = KeepassVault::new(&config.path, password, config.keyfile.as_deref(), None)?;
+        enroll_created_vault(config, password, &mut vault, holder_kid, source, record)
     }
 
     /// A config for the vault at `path`, with no second factor.
@@ -1132,18 +1446,604 @@ mod tests {
         assert!(after.grep(None)[0].title() == "Kept");
     }
 
+    /// The answers a scripted setup gives, and a log of everything the
+    /// flow asked for, in order.
+    struct Scripted {
+        registry: std::path::PathBuf,
+        log: std::cell::RefCell<Vec<String>>,
+        existing: bool,
+        location: String,
+        keyfile: Option<String>,
+        /// The factor answers, one per time the question is put.
+        factors: std::cell::RefCell<std::collections::VecDeque<SecondFactor>>,
+        /// What each ask for a phone gives, one per ask.
+        phones: std::cell::RefCell<std::collections::VecDeque<Result<SetupPhone, Error>>>,
+        /// What each ask for the hardware key gives, one per ask.
+        hardware_keys: std::cell::RefCell<
+            std::collections::VecDeque<Result<(ChallengeFactor, HwKeyConfig), Error>>,
+        >,
+        active: bool,
+        store: bool,
+        stored: std::cell::RefCell<Vec<(String, String)>>,
+    }
+
+    impl Scripted {
+        fn new(dir: &std::path::Path, existing: bool, factors: &[SecondFactor]) -> Scripted {
+            let registry = dir.join("registry");
+            std::fs::create_dir_all(&registry).unwrap();
+            Scripted {
+                registry,
+                log: Default::default(),
+                existing,
+                location: dir.join("vault.kdbx").to_str().unwrap().to_string(),
+                keyfile: None,
+                factors: std::cell::RefCell::new(factors.iter().copied().collect()),
+                phones: Default::default(),
+                hardware_keys: Default::default(),
+                active: false,
+                store: false,
+                stored: Default::default(),
+            }
+        }
+
+        fn with_phone(self, phone: Result<SetupPhone, Error>) -> Scripted {
+            self.phones.borrow_mut().push_back(phone);
+            self
+        }
+
+        fn with_hardware_key(self, key: Result<(ChallengeFactor, HwKeyConfig), Error>) -> Scripted {
+            self.hardware_keys.borrow_mut().push_back(key);
+            self
+        }
+
+        fn logged(&self, entry: &str) {
+            self.log.borrow_mut().push(entry.to_string());
+        }
+
+        fn log(&self) -> Vec<String> {
+            self.log.borrow().clone()
+        }
+
+        fn next_factor(&self) -> SecondFactor {
+            self.factors
+                .borrow_mut()
+                .pop_front()
+                .expect("the factor question was put more often than scripted")
+        }
+
+        fn recorded(&self) -> Vec<VaultConfig> {
+            vault_registry::load_from(&self.registry).unwrap()
+        }
+    }
+
+    impl SetupEnv for Scripted {
+        fn section(&self, title: &str) {
+            self.logged(&format!("section {title}"));
+        }
+        fn note(&self, line: &str) {
+            self.logged(&format!("note {line}"));
+        }
+        fn ask_name(&self) -> String {
+            self.logged("name");
+            "work".to_string()
+        }
+        fn ask_open_existing(&self) -> bool {
+            self.logged("new or existing");
+            self.existing
+        }
+        fn ask_new_location(&self, default_path: &str, vault_name: &str) -> String {
+            self.logged(&format!(
+                "new location for {vault_name}, default in registry dir: {}",
+                std::path::Path::new(default_path) == self.registry.join("work.kdbx")
+            ));
+            self.location.clone()
+        }
+        fn ask_existing_location(&self) -> String {
+            self.logged("existing location");
+            self.location.clone()
+        }
+        fn ask_new_master_password(&self) -> String {
+            self.logged("new master password");
+            "master-pw".to_string()
+        }
+        fn ask_master_password(&self) -> String {
+            self.logged("master password");
+            "master-pw".to_string()
+        }
+        fn ask_keyfile(&self) -> Option<String> {
+            self.logged("keyfile");
+            self.keyfile.clone()
+        }
+        fn ask_new_second_factor(&self) -> SecondFactor {
+            // The file is there by the time the factor is asked about.
+            self.logged(&format!(
+                "second factor (file written: {})",
+                std::path::Path::new(&self.location).exists()
+            ));
+            self.next_factor()
+        }
+        fn ask_existing_second_factor(&self) -> SecondFactor {
+            self.logged("second factor this vault opens with");
+            self.next_factor()
+        }
+        fn ask_make_active(&self, vault_name: &str) -> bool {
+            self.logged(&format!("make {vault_name} active"));
+            self.active
+        }
+        fn ask_store_password(&self) -> bool {
+            self.logged("store password");
+            self.store
+        }
+        fn phone_for_new_vault(&self, vault_name: &str) -> Result<SetupPhone, Error> {
+            self.logged(&format!("phone for {vault_name}"));
+            self.phones.borrow_mut().pop_front().expect("a phone")
+        }
+        fn phone_of_existing_vault(&self) -> Result<SetupPhone, Error> {
+            self.logged("phone of the vault");
+            self.phones.borrow_mut().pop_front().expect("a phone")
+        }
+        fn hardware_key(&self) -> Result<(ChallengeFactor, HwKeyConfig), Error> {
+            self.logged("hardware key");
+            self.hardware_keys.borrow_mut().pop_front().expect("a key")
+        }
+        fn registry_dir(&self) -> std::path::PathBuf {
+            self.registry.clone()
+        }
+        fn store_master_password(&self, vault_name: &str, password: &str) -> Result<(), Error> {
+            self.stored
+                .borrow_mut()
+                .push((vault_name.to_string(), password.to_string()));
+            Ok(())
+        }
+    }
+
+    fn setup_phone(phone: &Arc<MockPhone>) -> SetupPhone {
+        SetupPhone {
+            label: "iPhone".to_string(),
+            holder_kid: KID.to_string(),
+            source: phone.clone(),
+        }
+    }
+
+    /// A stand-in for a connected hardware key: a virtual factor answers
+    /// the same HMAC-SHA1 challenge a YubiKey slot does, without a device.
+    fn stand_in_hardware_key() -> (ChallengeFactor, HwKeyConfig) {
+        (
+            ChallengeFactor::from_secret_hex("0102030405060708090a0b0c0d0e0f1011121314").unwrap(),
+            HwKeyConfig {
+                slot: 2,
+                serial: Some(1234),
+            },
+        )
+    }
+
+    const NEW_VAULT_STEPS: [&str; 9] = [
+        "section Vault",
+        "new or existing",
+        "new location for work, default in registry dir: true",
+        "section Protection",
+        "new master password",
+        "keyfile",
+        "second factor (file written: true)",
+        "section Finish",
+        "make work active",
+    ];
+
     #[test]
-    fn the_notice_states_the_every_open_and_save_convention() {
-        let notice = phone_key_notice("work", "held by 'anssi-iphone', since 2026-11-28");
+    fn a_new_vault_is_asked_about_in_the_order_vault_protection_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Scripted::new(dir.path(), false, &[SecondFactor::None]);
+
+        let summary = run_setup(Some("work".to_string()), &env).unwrap();
+
+        // The name was given, so it is not asked; the master password comes
+        // before the second factor, and the file is on disk by then.
+        let mut expected: Vec<&str> = NEW_VAULT_STEPS.to_vec();
+        expected.push("store password");
+        assert_eq!(env.log(), expected);
+        assert_eq!(
+            summary,
+            SetupSummary {
+                name: "work".to_string(),
+                path: env.location.clone(),
+                keyfile: false,
+                protection: Protection::None,
+                active: false,
+                password_stored: false,
+                phone_can_be_added_later: false,
+            }
+        );
+        let recorded = env.recorded();
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].hwkey.is_none() && recorded[0].phone_key.is_none());
+        assert!(KeepassVault::open("master-pw", &env.location, None, None).is_ok());
+        assert_eq!(vault_registry::get_active_from(&env.registry), None);
+        assert!(env.stored.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_name_is_the_first_question_when_it_was_not_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Scripted::new(dir.path(), false, &[SecondFactor::None]);
+        run_setup(None, &env).unwrap();
+        assert_eq!(env.log()[..3], ["section Vault", "name", "new or existing"]);
+    }
+
+    #[test]
+    fn a_name_that_is_taken_is_an_error_before_anything_is_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Scripted::new(dir.path(), false, &[SecondFactor::None]);
+        run_setup(Some("work".to_string()), &env).unwrap();
+        let again = Scripted::new(dir.path(), false, &[SecondFactor::None]);
+
+        let err = run_setup(Some("work".to_string()), &again).unwrap_err();
         assert!(
-            notice.contains("Every open and save of vault 'work'"),
-            "{notice}"
+            err.message.contains("A vault named 'work' already exists"),
+            "{}",
+            err.message
+        );
+        assert!(again.log().is_empty(), "{:?}", again.log());
+    }
+
+    #[test]
+    fn an_existing_vault_is_asked_about_in_the_same_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Scripted::new(dir.path(), true, &[SecondFactor::None]);
+        KeepassVault::new(&env.location, "master-pw", None, None).unwrap();
+
+        let summary = run_setup(Some("work".to_string()), &env).unwrap();
+
+        assert_eq!(
+            env.log(),
+            [
+                "section Vault",
+                "new or existing",
+                "existing location",
+                "section Protection",
+                "master password",
+                "keyfile",
+                "second factor this vault opens with",
+                "note The vault opens.",
+                "section Finish",
+                "make work active",
+                "store password",
+            ]
+        );
+        assert_eq!(summary.protection, Protection::None);
+        assert_eq!(env.recorded().len(), 1);
+    }
+
+    #[test]
+    fn an_existing_vault_that_does_not_open_is_not_added() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Scripted::new(dir.path(), true, &[SecondFactor::None]);
+        KeepassVault::new(&env.location, "another-pw", None, None).unwrap();
+
+        assert!(run_setup(Some("work".to_string()), &env).is_err());
+        assert!(env.recorded().is_empty());
+        assert!(!env.log().contains(&"note The vault opens.".to_string()));
+    }
+
+    #[test]
+    fn the_answers_to_the_closing_questions_are_carried_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = Scripted::new(dir.path(), false, &[SecondFactor::None]);
+        env.active = true;
+        env.store = true;
+
+        let summary = run_setup(Some("work".to_string()), &env).unwrap();
+
+        assert!(summary.active && summary.password_stored);
+        assert_eq!(
+            vault_registry::get_active_from(&env.registry).as_deref(),
+            Some("work")
+        );
+        assert_eq!(
+            *env.stored.borrow(),
+            [("work".to_string(), "master-pw".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_new_vault_gets_its_phone_key_after_the_file_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let phone = Arc::new(MockPhone::new(&SECRET));
+        let env = Scripted::new(dir.path(), false, &[SecondFactor::Phone])
+            .with_phone(Ok(setup_phone(&phone)));
+
+        let summary = run_setup(Some("work".to_string()), &env).unwrap();
+
+        let log = env.log();
+        let factor = log
+            .iter()
+            .position(|l| l == "second factor (file written: true)")
+            .expect("the factor was asked about with the file on disk");
+        assert_eq!(log[factor + 1], "phone for work");
+        assert_eq!(
+            summary.protection,
+            Protection::Phone {
+                label: "iPhone".to_string()
+            }
+        );
+        assert!(!summary.phone_can_be_added_later);
+        // One approval, and the vault was recorded once, with the factor.
+        assert_eq!(
+            phone
+                .asked()
+                .iter()
+                .map(|r| r.operation.clone())
+                .collect::<Vec<_>>(),
+            [Operation::EnrollKey]
+        );
+        let recorded = env.recorded();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0]
+                .phone_key
+                .as_ref()
+                .map(|k| k.holder_kid.as_str()),
+            Some(KID)
+        );
+        assert!(KeepassVault::open("master-pw", &env.location, None, None).is_err());
+    }
+
+    #[test]
+    fn a_phone_that_cannot_be_used_puts_the_factor_question_again() {
+        // Pairing cancelled: the question comes back with the answers so
+        // far kept, and the vault can still be finished without a factor.
+        let dir = tempfile::tempdir().unwrap();
+        let env = Scripted::new(
+            dir.path(),
+            false,
+            &[SecondFactor::Phone, SecondFactor::None],
+        )
+        .with_phone(Err(Error::new("pairing was cancelled")));
+
+        let summary = run_setup(Some("work".to_string()), &env).unwrap();
+
+        let log = env.log();
+        let asked_once = |entry: &str| log.iter().filter(|l| *l == entry).count() == 1;
+        assert!(asked_once("new master password"), "{log:?}");
+        assert!(asked_once("keyfile"), "{log:?}");
+        assert!(asked_once(
+            "new location for work, default in registry dir: true"
+        ));
+        assert_eq!(
+            log[6..11],
+            [
+                "second factor (file written: true)",
+                "phone for work",
+                "note pairing was cancelled",
+                &format!("note {NEW_FACTOR_AGAIN}"),
+                "second factor (file written: true)",
+            ],
+            "{log:?}"
+        );
+        assert_eq!(summary.protection, Protection::None);
+        assert!(summary.phone_can_be_added_later);
+        let recorded = env.recorded();
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].phone_key.is_none());
+        assert!(KeepassVault::open("master-pw", &env.location, None, None).is_ok());
+    }
+
+    #[test]
+    fn the_phone_can_be_chosen_again_after_it_could_not_be_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let phone = Arc::new(MockPhone::new(&SECRET));
+        let env = Scripted::new(
+            dir.path(),
+            false,
+            &[SecondFactor::Phone, SecondFactor::Phone],
+        )
+        .with_phone(Err(Error::new("pairing was cancelled")))
+        .with_phone(Ok(setup_phone(&phone)));
+
+        let summary = run_setup(Some("work".to_string()), &env).unwrap();
+
+        assert!(matches!(summary.protection, Protection::Phone { .. }));
+        assert!(
+            !summary.phone_can_be_added_later,
+            "the vault has its phone: nothing to add later"
+        );
+    }
+
+    #[test]
+    fn a_missing_hardware_key_puts_the_factor_question_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Scripted::new(
+            dir.path(),
+            false,
+            &[SecondFactor::HardwareKey, SecondFactor::HardwareKey],
+        )
+        .with_hardware_key(Err(Error::new("No hardware key detected")))
+        .with_hardware_key(Ok(stand_in_hardware_key()));
+
+        let summary = run_setup(Some("work".to_string()), &env).unwrap();
+
+        assert_eq!(
+            env.log()[6..12],
+            [
+                "second factor (file written: true)",
+                "hardware key",
+                "note No hardware key detected",
+                &format!("note {NEW_FACTOR_AGAIN}"),
+                "second factor (file written: true)",
+                "hardware key",
+            ]
+        );
+        assert_eq!(summary.protection, Protection::HardwareKey { slot: 2 });
+        assert!(!summary.phone_can_be_added_later);
+        // The factor was added to the file that was already written, and
+        // recorded with it.
+        let recorded = env.recorded();
+        assert_eq!(
+            recorded[0].hwkey,
+            Some(HwKeyConfig {
+                slot: 2,
+                serial: Some(1234)
+            })
+        );
+        assert!(KeepassVault::open("master-pw", &env.location, None, None).is_err());
+        let (factor, _) = stand_in_hardware_key();
+        assert!(
+            KeepassVault::open_with_challenge_factor(
+                "master-pw",
+                &env.location,
+                None,
+                Some(&factor)
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn an_existing_vault_re_asks_when_no_phone_is_paired() {
+        let dir = tempfile::tempdir().unwrap();
+        let phone = Arc::new(MockPhone::new(&SECRET));
+        let env = Scripted::new(
+            dir.path(),
+            true,
+            &[SecondFactor::Phone, SecondFactor::Phone],
+        )
+        .with_phone(Err(Error::new("No approver is pinned on this machine")))
+        .with_phone(Ok(setup_phone(&phone)));
+        phone_enrolled_vault(&env.location, "enrolled-elsewhere", &phone);
+
+        let summary = run_setup(Some("work".to_string()), &env).unwrap();
+
+        assert_eq!(
+            env.log()[6..12],
+            [
+                "second factor this vault opens with",
+                "phone of the vault",
+                "note No approver is pinned on this machine",
+                &format!("note {EXISTING_FACTOR_AGAIN}"),
+                "second factor this vault opens with",
+                "phone of the vault",
+            ]
+        );
+        assert!(matches!(summary.protection, Protection::Phone { .. }));
+        assert!(env.recorded()[0].phone_key.is_some());
+        assert!(env.log().contains(&"note The vault opens.".to_string()));
+    }
+
+    #[test]
+    fn an_existing_vault_with_a_hardware_key_is_verified_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Scripted::new(dir.path(), true, &[SecondFactor::HardwareKey])
+            .with_hardware_key(Ok(stand_in_hardware_key()));
+        let (factor, _) = stand_in_hardware_key();
+        KeepassVault::new_with_challenge_factor(&env.location, "master-pw", None, Some(&factor))
+            .unwrap();
+
+        let summary = run_setup(Some("work".to_string()), &env).unwrap();
+
+        assert_eq!(summary.protection, Protection::HardwareKey { slot: 2 });
+        assert!(env.recorded()[0].hwkey.is_some());
+    }
+
+    fn summary_of(protection: Protection) -> SetupSummary {
+        SetupSummary {
+            name: "work".to_string(),
+            path: "/vaults/work.kdbx".to_string(),
+            keyfile: false,
+            protection,
+            active: false,
+            password_stored: false,
+            phone_can_be_added_later: false,
+        }
+    }
+
+    #[test]
+    fn the_closing_summary_of_a_phone_keyed_vault() {
+        let summary = summary_of(Protection::Phone {
+            label: "iPhone".to_string(),
+        });
+        assert_eq!(
+            closing_summary(&summary, false),
+            "Vault 'work' added.\n\
+             \n\
+             \x20 Location       /vaults/work.kdbx\n\
+             \x20 Opens with     master password and your phone 'iPhone'\n\
+             \x20 Active vault   no — use --vault work, or 'passlane vault use work'\n\
+             \x20 Keychain       master password not stored — 'passlane --vault work unlock' stores it\n\
+             \n\
+             ! Keep the recovery sheet offline. Without your phone it is the only way into this vault\n\
+             \x20 ('passlane hwkey remove --secret')."
+        );
+    }
+
+    #[test]
+    fn the_closing_summary_of_a_vault_without_a_second_factor_has_no_warning() {
+        let mut summary = summary_of(Protection::None);
+        summary.active = true;
+        summary.password_stored = true;
+        assert_eq!(
+            closing_summary(&summary, false),
+            "Vault 'work' added.\n\
+             \n\
+             \x20 Location       /vaults/work.kdbx\n\
+             \x20 Opens with     master password\n\
+             \x20 Active vault   yes\n\
+             \x20 Keychain       master password stored"
+        );
+    }
+
+    #[test]
+    fn the_closing_summary_names_the_unlock_command_that_reaches_the_vault() {
+        // 'passlane unlock' unlocks the active vault: a vault that is not
+        // active needs --vault, an active one does not.
+        let mut summary = summary_of(Protection::None);
+        assert!(
+            closing_summary(&summary, false).contains("'passlane --vault work unlock' stores it")
+        );
+        summary.active = true;
+        assert!(closing_summary(&summary, false).contains("— 'passlane unlock' stores it"));
+    }
+
+    #[test]
+    fn the_closing_summary_of_a_hardware_keyed_vault_names_the_slot_secret() {
+        let mut summary = summary_of(Protection::HardwareKey { slot: 2 });
+        summary.keyfile = true;
+        let text = closing_summary(&summary, false);
+        assert!(
+            text.contains("Opens with     master password, keyfile and your hardware key (slot 2)"),
+            "{text}"
         );
         assert!(
-            notice.contains("asks the phone holding its key (held by 'anssi-iphone'"),
-            "{notice}"
+            text.contains("! Keep a copy of the slot's secret offline."),
+            "{text}"
         );
-        assert!(notice.contains("recovery sheet"), "{notice}");
-        assert!(notice.contains("hwkey remove --secret"), "{notice}");
+        assert!(text.contains("hwkey remove --secret"), "{text}");
+        assert!(!text.contains("recovery sheet"), "{text}");
+    }
+
+    #[test]
+    fn the_closing_summary_says_how_to_add_the_phone_later() {
+        let mut summary = summary_of(Protection::None);
+        summary.phone_can_be_added_later = true;
+        let text = closing_summary(&summary, false);
+        assert!(
+            text.ends_with(
+                "\n\nThe vault has no second factor. To add your phone later: \
+                 'passlane --vault work hwkey add --phone'."
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_closing_summary_is_the_same_text_with_and_without_colour() {
+        let summary = summary_of(Protection::Phone {
+            label: "iPhone".to_string(),
+        });
+        let plain = closing_summary(&summary, false);
+        let styled = closing_summary(&summary, true);
+        assert!(!plain.contains('\x1b'));
+        assert!(styled.contains('\x1b'));
+        // Only the first line and the warning mark carry a style.
+        assert!(styled.contains("Vault 'work' added."));
+        assert!(styled.contains("  Location       /vaults/work.kdbx\n"));
     }
 }

@@ -41,23 +41,38 @@ flow at a prompt invisibly (the transcript is buffered until EOF):
 ```bash
 /usr/bin/expect -c '
 set timeout 120
-spawn passlane vault add NAME_PLACEHOLDER
-expect "existing one?"        ; send "\r"                  ;# New
-expect "Enter vault location" ; send "'$T'/'$NAME'.kdbx\r"
-expect "Keyfile"              ; send "\r"                  ;# none
-expect "hardware key"         ; send "\r"                  ;# No
-expect "new master password"  ; send "<pw>\r"
-expect "Retype"               ; send "<pw>\r"
-expect "active vault?"        ; send "n\r"                 ;# not active; the Enter may feed the next prompt
-expect "added."               ;# completion marker — without this you cannot tell wedged from done
+spawn '"$P"' vault add '"$NAME"'
+expect "existing one?"           ; send "\r"                  ;# New
+expect "Location:"               ; send "'$T'/'$NAME'.kdbx\r"
+expect "Master password:"        ; send "<pw>\r"
+expect "Repeat master password:" ; send "<pw>\r"
+expect "Keyfile (optional):"     ; send "\r"                  ;# none
+expect "Second factor:"          ; send "None\r"              ;# NOT a bare Enter: that is Phone
+expect "active vault?"           ; send "n\r"                 ;# not active
+expect "keychain?"               ; send "\r"                  ;# Yes: passlane creates the keychain item
+expect "added."                  ;# completion marker — without this you cannot tell wedged from done
 '
 ```
 
-Prompt patterns in order: New/Existing select → vault location → keyfile → hardware-key
-confirm → new master password ×2 → make-active (**`n`**) → store-keychain (Y/n). Do not
-rely on the add flow's store-keychain answer under expect — the keystroke timing across
-the two confirms is unreliable; **always seed the keychain with `unlock` next** (single
-prompt, deterministic):
+Prompt patterns in order, under the headings `Vault`, `Protection` and `Finish`:
+New/Existing select → `Location:` → `Master password:` + `Repeat master password:` →
+`Keyfile (optional):` → `Second factor:` select → make-active (**`n`**) → store-keychain
+(Y/n) → the closing summary, whose first line is `Vault '<name>' added.`
+
+- The name is given on the command line here; without it `Name:` is the first prompt.
+- **`Second factor:` is a select whose default is `Phone`** — a bare Enter starts
+  pairing a phone. Type `None` (the select filters as you type) and then Enter. A factor
+  that cannot be used (pairing cancelled with an empty paste, no hardware key connected)
+  prints the reason and asks `Second factor:` again.
+- Adding an *existing* vault file: choose `Existing` (`\033\[B\r`), then `Location:` →
+  `Master password:` (once) → `Keyfile (optional):` → `Second factor this vault opens
+  with:` (default `None`, so Enter) → `The vault opens.` → the two closing questions.
+- Under expect, answer a confirm (Y/n) with the letter and Enter (`n\r`), after waiting
+  for its own prompt text — each `expect` above does that, so no Enter reaches the next
+  prompt.
+
+Whatever the add flow's store-keychain answer was, **seed the keychain with `unlock`
+next** (single prompt, deterministic) before relying on the item:
 
 ```bash
 /usr/bin/expect -c '
@@ -96,8 +111,8 @@ Rules:
   signature, after which the old item prompts again. After a rebuild:
   `security delete-generic-password -s passlane_master_pwd -a $NAME`, then re-run the
   `unlock` line to re-create it popup-free.
-- For the same reason the vault-add flow must complete the final "Store master password
-  in keychain? (Y/n)" step with Yes (Enter).
+- For the same reason the vault-add flow must complete the final "Store the master
+  password in the keychain? (Y/n)" step with Yes (Enter).
 
 ### Seeding entries
 

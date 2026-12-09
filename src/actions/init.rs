@@ -19,6 +19,11 @@ impl Action for InitAction {
                 names
             ));
         }
-        setup_vault(None)
+        // The first vault's setup is 'vault add' itself; 'init' ends with
+        // its own last line under the closing summary.
+        Ok(format!("{}\n\n{}", setup_vault(None)?, SET_UP_LINE))
     }
 }
+
+/// The line 'init' ends with, after the closing summary of the vault.
+const SET_UP_LINE: &str = "Passlane is set up. 'passlane add' stores your first entry.";
