@@ -1328,14 +1328,23 @@ fn without_the_clipboard_notice(transcript: &str) -> String {
 /// an approval-page holder, so the block names the page and the save's
 /// advice names `unlock --session`.
 ///
-/// Ignored by default because an interactive run copies its approval
-/// link to the clipboard of the machine the test runs on. Run it with
-/// `cargo test --test phone_key -- --ignored --nocapture`; it prints the
-/// transcripts it asserts on.
+/// An interactive run copies its approval link to the clipboard of the
+/// machine it runs on, so the test runs where that machine is nobody's
+/// desk: in CI (`CI` is set), which is where a regression in the real
+/// terminal output has to be caught. Elsewhere it runs when asked to:
+/// `PASSLANE_TEST_CLIPBOARD=1 cargo test --test phone_key -- --nocapture`
+/// (it prints the transcripts it asserts on). The transcripts hold with
+/// or without a clipboard.
 #[cfg(unix)]
 #[test]
-#[ignore = "copies a (synthetic) approval link to the real clipboard"]
 fn the_approval_block_at_a_terminal_for_create_key_open_and_save() {
+    if std::env::var_os("CI").is_none() && std::env::var_os("PASSLANE_TEST_CLIPBOARD").is_none() {
+        eprintln!(
+            "skipped: this test copies a synthetic approval link to the clipboard; set \
+             PASSLANE_TEST_CLIPBOARD=1 to run it here (CI always runs it)"
+        );
+        return;
+    }
     let world = World::new();
 
     // Create the key.
