@@ -204,11 +204,7 @@ impl ApprovalsAction {
                 crate::actions::copy_approval_link(link);
                 Ok(link.clone())
             }
-            (state, _) => Err(Error::new(&format!(
-                "request {} is {} — there is nothing left to approve; re-run the command that                  asked to emit a fresh request",
-                &record.rid[..record.rid.len().min(8)],
-                state_label(state)
-            ))),
+            (state, _) => Err(Error::new(&nothing_left_to_approve(&record.rid, state))),
         }
     }
 
@@ -241,6 +237,17 @@ pub(crate) fn describe_request(record: &PendingRequest) -> String {
             format!("create a phone-held key for vault '{}'", record.vault)
         }
     }
+}
+
+/// The error of `approvals link` for a request that is no longer
+/// pending: there is no link left to relay.
+fn nothing_left_to_approve(rid: &str, state: &RequestState) -> String {
+    format!(
+        "request {} is {} — there is nothing left to approve; re-run the command that asked \
+         to emit a fresh request",
+        &rid[..rid.len().min(8)],
+        state_label(state)
+    )
 }
 
 /// How a request's state reads in a message.
@@ -467,5 +474,30 @@ mod list_tests {
             pinned_line(&page),
             "  approve.northernpeaks.dev (paired 2026-12-07 08:17 UTC, passkey on approve.northernpeaks.dev)"
         );
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    /// The message is one sentence with single spaces: a missing line
+    /// continuation once left the literal's indentation in it (issue #127).
+    #[test]
+    fn a_request_that_is_no_longer_pending_is_refused_in_one_clean_sentence() {
+        assert_eq!(
+            nothing_left_to_approve("0123456789abcdef", &RequestState::Denied),
+            "request 01234567 is denied — there is nothing left to approve; re-run the command \
+             that asked to emit a fresh request"
+        );
+    }
+
+    #[test]
+    fn no_state_leaves_a_run_of_spaces_in_the_message() {
+        for state in [RequestState::Pending, RequestState::Consumed, RequestState::Denied] {
+            let message = nothing_left_to_approve("abc", &state);
+            assert!(!message.contains("  "), "{message:?}");
+            assert!(message.starts_with("request abc is "), "{message:?}");
+        }
     }
 }

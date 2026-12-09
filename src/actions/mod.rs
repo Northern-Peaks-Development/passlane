@@ -569,13 +569,9 @@ fn with_real_sources<T>(interactive: bool, use_sources: impl FnOnce(&UnlockSourc
             vault
         )))
     };
-    let announce = |source: PasswordSource| {
-        if source == PasswordSource::SessionAgent {
-            eprintln!("Unlocking vault via the session agent...");
-        } else {
-            println!("Unlocking vault...");
-        }
-    };
+    // On stderr, whatever the source: stdout carries only the command's
+    // own output, so `list --json` stays parseable (issue #126).
+    let announce = |source: PasswordSource| eprintln!("{}", unlock_notice(source));
     let sources = UnlockSources {
         interactive,
         keychain: &keychain,
@@ -587,6 +583,16 @@ fn with_real_sources<T>(interactive: bool, use_sources: impl FnOnce(&UnlockSourc
         announce: &announce,
     };
     use_sources(&sources)
+}
+
+/// The progress line of an unlock attempt. It is a notice, not output:
+/// the caller prints it on stderr.
+fn unlock_notice(source: PasswordSource) -> &'static str {
+    if source == PasswordSource::SessionAgent {
+        "Unlocking vault via the session agent..."
+    } else {
+        "Unlocking vault..."
+    }
 }
 
 /// Whether someone can answer a prompt: a terminal on stdin — the same
@@ -1569,6 +1575,19 @@ mod tests {
         assert!(
             !error.message.contains("hardware key"),
             "a phone-gated vault is not a hardware-key vault: {error}"
+        );
+    }
+
+    /// Every unlock source has its own progress line, and each is one
+    /// line: `with_real_sources` prints it on stderr, so the stdout of
+    /// `list --json` is the JSON alone (issue #126).
+    #[test]
+    fn every_unlock_source_has_a_one_line_notice() {
+        assert_eq!(unlock_notice(PasswordSource::Keychain), "Unlocking vault...");
+        assert_eq!(unlock_notice(PasswordSource::Prompt), "Unlocking vault...");
+        assert_eq!(
+            unlock_notice(PasswordSource::SessionAgent),
+            "Unlocking vault via the session agent..."
         );
     }
 }

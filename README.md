@@ -183,7 +183,9 @@ You place the vault file to the cloud allowing access from all your devices. [Se
 
 In addition to the master password, you can use a key file to provide additional protection for the vault file. At this
 time, Passlane cannot be used to create a key file, but you can create one with KeepassXC or other Keepass compatible
-app. Once you have the file, configure the location of this file in the `.keyfile_path` file in the `~/.passlane/` directory.
+app. Once you have the file, give its location when you set the vault up: `passlane init` (the first vault) and
+`passlane vault add <NAME>` both ask for it. The keyfile is recorded per vault in `~/.passlane/vaults.json`, and
+`passlane vault info <NAME>` shows which keyfile a vault uses.
 
 ### Hardware key (YubiKey) unlock
 

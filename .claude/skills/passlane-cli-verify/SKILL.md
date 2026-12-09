@@ -174,8 +174,9 @@ inquire/rustyline need a terminal; feeding a plain pipe hangs or panics. Wrap in
 - Unit tests (`cargo test`) are hermetic — no test reads the keychain. If a
   popup appears "during tests", it came from a stray binary invocation around
   them (often a sanity-check `vault list` after a rebuild).
-- `Unlocking vault...` is printed to **stdout** (pre-existing). Filter it
-  (`| grep -v '^Unlocking'`) before piping `list --json` into `jq`/`python`.
+- `Unlocking vault...` is a notice on **stderr**: stdout of `list --json` is pure
+  JSON and pipes straight into `jq`/`python`. Under `script` the pty merges the
+  two streams, so capture JSON from a run without a pty (keychain-seeded vault).
 - Exit codes: capture them on an unpiped run (`$P ... ; echo $?`) — in a pipeline you get
   the last command's status (zsh: `$pipestatus[1]`, bash: `${PIPESTATUS[0]}`).
 - The REPL works under `script`: `(printf 'show <pat>\n'; sleep 5; printf '\n'; ...;
