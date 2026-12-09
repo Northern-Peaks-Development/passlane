@@ -642,117 +642,129 @@ pub(crate) fn run_setup(
         }
         // A prompt cancelled at this step (Ctrl+C, Esc) ends the command
         // with the vault added as it stands; the note under "Cancelled."
-        // says so.
-        protection = crate::ui::cancel::noting(
-            &added_without_factor_note(&name, &path),
-            || -> Result<Protection, Error> {
-                loop {
-                    let answer = env.ask_new_second_factor();
-                    // The question may have stood open for minutes, and a
-                    // factor that could not be used brings it back: on
-                    // every answer, `None` included, the file must still
-                    // be the one this run wrote, or the entry would end
-                    // up naming whatever a sync client put there.
-                    still_the_written_file(&dir, &name, &path, &written)?;
-                    match answer {
-                        SecondFactor::None => return Ok(Protection::None),
-                        SecondFactor::HardwareKey => {
-                            let (factor, config) = match env.hardware_key() {
-                                Ok(key) => key,
-                                Err(e) => {
-                                    env.note(&e.message);
-                                    env.note(NEW_FACTOR_AGAIN);
-                                    continue;
-                                }
-                            };
-                            still_the_written_file(&dir, &name, &path, &written)?;
-                            // The save challenges the new factor; one that
-                            // fails leaves the vault as it was, on disk and
-                            // in memory.
-                            if let Err(e) = vault.update_challenge_factor(Some(factor)) {
+        // says so (see below, where the cancel is caught).
+        let factor_step = crate::ui::cancel::catch(|| -> Result<Protection, Error> {
+            loop {
+                let answer = env.ask_new_second_factor();
+                // The question may have stood open for minutes, and a
+                // factor that could not be used brings it back: on
+                // every answer, `None` included, the file must still
+                // be the one this run wrote, or the entry would end
+                // up naming whatever a sync client put there.
+                still_the_written_file(&dir, &name, &path, &written)?;
+                match answer {
+                    SecondFactor::None => return Ok(Protection::None),
+                    SecondFactor::HardwareKey => {
+                        let (factor, config) = match env.hardware_key() {
+                            Ok(key) => key,
+                            Err(e) => {
                                 env.note(&e.message);
                                 env.note(NEW_FACTOR_AGAIN);
                                 continue;
                             }
-                            // The save gave the file a new seed: what a
-                            // rollback must still find there.
-                            let keyed = crate::phone_key::kdf_seed::read_kdf_seed(&path);
-                            if let Err(e) =
-                                vault_registry::set_hwkey_to(&dir, &name, Some(config.clone()))
-                            {
-                                // The vault demands the key but the registry
-                                // does not say so: strip the factor again, or
-                                // nothing would tell passlane to use the key
-                                // on open and the vault would be unreachable.
-                                // Only over this run's own save, though: a
-                                // file that changed since is left alone.
-                                match &keyed {
-                                    Ok(keyed) => still_the_written_file(&dir, &name, &path, keyed)?,
-                                    Err(unread) => {
-                                        return Err(taken_out_again(
-                                            &dir,
-                                            &name,
-                                            Error::new(&unread.message),
-                                        ));
-                                    }
-                                }
-                                if let Err(rollback) = vault.update_challenge_factor(None) {
-                                    return Err(factor_not_recorded(&name, &path, &e, &rollback));
-                                }
-                                return Err(e);
-                            }
-                            return Ok(Protection::HardwareKey { slot: config.slot });
+                        };
+                        still_the_written_file(&dir, &name, &path, &written)?;
+                        // The save challenges the new factor; one that
+                        // fails leaves the vault as it was, on disk and
+                        // in memory.
+                        if let Err(e) = vault.update_challenge_factor(Some(factor)) {
+                            env.note(&e.message);
+                            env.note(NEW_FACTOR_AGAIN);
+                            continue;
                         }
-                        // The phone creates the key in one approval (the
-                        // recovery sheet and its scan-back gate the answer,
-                        // and the answer re-keys the vault); this machine
-                        // never sees the secret, and the factor is recorded
-                        // only once the vault opens with the phone's answer.
-                        SecondFactor::Phone => {
-                            let phone = match env.phone_for_new_vault(&name) {
-                                Ok(phone) => phone,
-                                Err(e) => {
-                                    env.note(&e.message);
-                                    env.note(NEW_FACTOR_AGAIN);
-                                    phone_can_be_added_later = true;
-                                    continue;
+                        // The save gave the file a new seed: what a
+                        // rollback must still find there.
+                        let keyed = crate::phone_key::kdf_seed::read_kdf_seed(&path);
+                        if let Err(e) =
+                            vault_registry::set_hwkey_to(&dir, &name, Some(config.clone()))
+                        {
+                            // The vault demands the key but the registry
+                            // does not say so: strip the factor again, or
+                            // nothing would tell passlane to use the key
+                            // on open and the vault would be unreachable.
+                            // Only over this run's own save, though: a
+                            // file that changed since is left alone.
+                            match &keyed {
+                                Ok(keyed) => still_the_written_file(&dir, &name, &path, keyed)?,
+                                Err(unread) => {
+                                    return Err(taken_out_again(
+                                        &dir,
+                                        &name,
+                                        &path,
+                                        Error::new(&unread.message),
+                                    ));
                                 }
-                            };
-                            still_the_written_file(&dir, &name, &path, &written)?;
-                            let outcome = enroll_created_vault(
-                                &plain,
-                                &password,
-                                &mut vault,
-                                &written,
-                                phone.holder_kid,
-                                phone.source,
-                                &|entry| vault_registry::set_phone_key_to(&dir, &name, entry),
-                            );
-                            match outcome {
-                                Ok(Enrollment::Done(_)) => {
-                                    return Ok(Protection::Phone { label: phone.label });
-                                }
-                                // Refused, expired, cancelled: the file is
-                                // as it was written, so the question can be
-                                // put again.
-                                Ok(Enrollment::Unchanged(e)) => {
-                                    env.note(&e.message);
-                                    env.note(NEW_FACTOR_AGAIN);
-                                    phone_can_be_added_later = true;
-                                    continue;
-                                }
-                                // The file no longer carries the seed this
-                                // run wrote — replaced, or re-keyed and
-                                // rolled back, which cannot be told apart
-                                // for certain — so it is not kept as the
-                                // vault that was added.
-                                Err(e) => return Err(taken_out_again(&dir, &name, e)),
                             }
+                            if let Err(rollback) = vault.update_challenge_factor(None) {
+                                return Err(factor_not_recorded(&name, &path, &e, &rollback));
+                            }
+                            return Err(e);
+                        }
+                        return Ok(Protection::HardwareKey { slot: config.slot });
+                    }
+                    // The phone creates the key in one approval (the
+                    // recovery sheet and its scan-back gate the answer,
+                    // and the answer re-keys the vault); this machine
+                    // never sees the secret, and the factor is recorded
+                    // only once the vault opens with the phone's answer.
+                    SecondFactor::Phone => {
+                        let phone = match env.phone_for_new_vault(&name) {
+                            Ok(phone) => phone,
+                            Err(e) => {
+                                env.note(&e.message);
+                                env.note(NEW_FACTOR_AGAIN);
+                                phone_can_be_added_later = true;
+                                continue;
+                            }
+                        };
+                        still_the_written_file(&dir, &name, &path, &written)?;
+                        let outcome = enroll_created_vault(
+                            &plain,
+                            &password,
+                            &mut vault,
+                            &written,
+                            phone.holder_kid,
+                            phone.source,
+                            &|entry| vault_registry::set_phone_key_to(&dir, &name, entry),
+                        );
+                        match outcome {
+                            Ok(Enrollment::Done(_)) => {
+                                return Ok(Protection::Phone { label: phone.label });
+                            }
+                            // Refused, expired, cancelled: the file is
+                            // as it was written, so the question can be
+                            // put again.
+                            Ok(Enrollment::Unchanged(e)) => {
+                                env.note(&e.message);
+                                env.note(NEW_FACTOR_AGAIN);
+                                phone_can_be_added_later = true;
+                                continue;
+                            }
+                            // The file no longer carries the seed this
+                            // run wrote — replaced, or re-keyed and
+                            // rolled back, which cannot be told apart
+                            // for certain — so it is not kept as the
+                            // vault that was added.
+                            Err(e) => return Err(taken_out_again(&dir, &name, &path, e)),
                         }
                     }
                 }
-            },
-        )?;
+            }
+        });
+        protection = match factor_step {
+            Ok(outcome) => outcome?,
+            // Cancelled. The prompt may have stood open for minutes, so
+            // the note is true only if the file is still the one this run
+            // wrote; one that changed meanwhile is not kept as the vault
+            // that was added, and the note says that instead.
+            Err(stop) => {
+                let note = match still_the_written_file(&dir, &name, &path, &written) {
+                    Ok(()) => added_without_factor_note(&name, &path),
+                    Err(changed) => changed.message,
+                };
+                crate::ui::cancel::stop(crate::ui::cancel::Stop::Noted(Box::new(stop), note))
+            }
+        };
     }
     // Only a vault that ended without a second factor has a phone to add.
     phone_can_be_added_later &= protection == Protection::None;
@@ -800,9 +812,21 @@ pub(crate) fn run_setup(
 /// Take a just-added vault out of the registry again, because the file
 /// at its path is no longer the vault that was added. Returns `reason`,
 /// extended when the removal itself fails.
-fn taken_out_again(registry: &std::path::Path, name: &str, reason: Error) -> Error {
-    match vault_registry::remove_vault_from(registry, name) {
-        Ok(_) => reason,
+///
+/// Only the entry this run added is removed: one of that name that
+/// points at `path`. An entry of the name with another path was put
+/// there by another passlane process meanwhile and is not ours to take
+/// out; neither is there anything to do when the name is gone.
+fn taken_out_again(registry: &std::path::Path, name: &str, path: &str, reason: Error) -> Error {
+    let ours = vault_registry::load_from(registry)
+        .map(|vaults| vaults.iter().any(|v| v.name == name && v.path == path));
+    let removal = match ours {
+        Ok(false) => return reason,
+        Ok(true) => vault_registry::remove_vault_from(registry, name).map(|_| ()),
+        Err(unread) => Err(unread),
+    };
+    match removal {
+        Ok(()) => reason,
         Err(removal) => Error::new(&format!(
             "{} Vault '{}' could not be taken out of the registry either ({}): remove it with \
              'passlane vault remove {}'.",
@@ -832,6 +856,7 @@ fn still_the_written_file(
     Err(taken_out_again(
         registry,
         name,
+        path,
         Error::new(&format!(
             "The file at {path} changed after this command wrote it (a sync client may have \
              replaced it), so no second factor was added and the file was left untouched. It is \
@@ -2488,6 +2513,71 @@ mod tests {
         fn store_master_password(&self, name: &str, password: &str) -> Result<(), Error> {
             self.env.store_master_password(name, password)
         }
+    }
+
+    #[test]
+    fn a_cancel_after_the_file_was_replaced_does_not_say_the_vault_was_kept() {
+        // A sync client lands its file while a factor is looked up; the
+        // question comes back and is cancelled. The entry must not stay on
+        // the replacement, and the note must not claim this run's vault.
+        let dir = tempfile::tempdir().unwrap();
+        let replacement = dir.path().join("replacement.kdbx");
+        KeepassVault::new(replacement.to_str().unwrap(), "master-pw", None, None).unwrap();
+        let mut env = Scripted::new(dir.path(), false, &[SecondFactor::HardwareKey])
+            .with_hardware_key(Err(Error::new("No hardware key is connected.")));
+        env.cancel_at_factor_question = true;
+        let replacing = ReplacingAtTheKey {
+            env: &env,
+            replacement,
+        };
+
+        let stop =
+            match crate::ui::cancel::catch(|| run_setup(Some("work".to_string()), &replacing)) {
+                Err(stop) => stop,
+                Ok(_) => panic!("the setup was cancelled, it did not return"),
+            };
+
+        assert_eq!(stop.exit_code(), 130);
+        let message = stop.message();
+        assert!(message.starts_with("Cancelled.\n"), "{message}");
+        assert!(
+            message.contains("changed after this command wrote it"),
+            "{message}"
+        );
+        assert!(!message.contains("is already added"), "{message}");
+        assert!(env.recorded().is_empty(), "the entry is taken out again");
+        assert!(KeepassVault::open("master-pw", &env.location, None, None).is_ok());
+    }
+
+    #[test]
+    fn only_the_entry_this_run_added_is_taken_out() {
+        // Another passlane process removed the name and gave it to another
+        // vault meanwhile: that entry is not this run's to remove.
+        let dir = tempfile::tempdir().unwrap();
+        let entry = |path: &str| VaultConfig {
+            name: "work".to_string(),
+            path: path.to_string(),
+            keyfile: None,
+            hwkey: None,
+            phone_key: None,
+        };
+        vault_registry::add_vault_to(dir.path(), entry("/elsewhere/other.kdbx")).unwrap();
+
+        let reason = taken_out_again(dir.path(), "work", "/vaults/work.kdbx", Error::new("why"));
+
+        assert_eq!(reason.message, "why");
+        let left = vault_registry::load_from(dir.path()).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].path, "/elsewhere/other.kdbx");
+
+        // The run's own entry does go.
+        taken_out_again(
+            dir.path(),
+            "work",
+            "/elsewhere/other.kdbx",
+            Error::new("why"),
+        );
+        assert!(vault_registry::load_from(dir.path()).unwrap().is_empty());
     }
 
     #[test]
