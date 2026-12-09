@@ -111,7 +111,11 @@ pub fn start_repl() {
                     ReplCommand::Empty => continue,
                     _ => {
                         let should_refresh = is_vault_modifying(&command);
-                        if let Err(e) = dispatch(command) {
+                        // A prompt cancelled inside the command ends the
+                        // command, not the REPL.
+                        let outcome = crate::ui::cancel::catch(|| dispatch(command))
+                            .unwrap_or_else(|stop| Err(stop.message()));
+                        if let Err(e) = outcome {
                             eprintln!("{}", e);
                         } else if should_refresh {
                             refresh_entry_names(&entry_names);
