@@ -306,7 +306,8 @@ pub(crate) trait SetupEnv {
     fn ask_new_second_factor(&self) -> SecondFactor;
     fn ask_existing_second_factor(&self) -> SecondFactor;
     fn ask_make_active(&self, vault_name: &str) -> bool;
-    fn ask_store_password(&self) -> bool;
+    /// `unlock_command` is the command that stores the password later.
+    fn ask_store_password(&self, unlock_command: &str) -> bool;
 
     /// The phone that will hold a new vault's key, paired now if none
     /// is. An error means the phone cannot be used.
@@ -374,8 +375,8 @@ impl SetupEnv for TerminalSetup {
         ask_make_vault_active(vault_name)
     }
 
-    fn ask_store_password(&self) -> bool {
-        ask_store_master_password()
+    fn ask_store_password(&self, unlock_command: &str) -> bool {
+        ask_store_master_password(unlock_command)
     }
 
     fn phone_for_new_vault(&self, vault_name: &str) -> Result<SetupPhone, Error> {
@@ -702,7 +703,7 @@ pub(crate) fn run_setup(
     if active {
         vault_registry::set_active_to(&dir, &name)?;
     }
-    let password_stored = env.ask_store_password();
+    let password_stored = env.ask_store_password(&command_for(&name, active, "unlock"));
     if password_stored {
         env.store_master_password(&name, &password)?;
     }
@@ -795,20 +796,24 @@ pub(crate) fn closing_summary(summary: &SetupSummary, styled: bool) -> String {
         rows.iter()
             .map(|(label, value)| format!("  {label:<14} {value}")),
     );
+    // The recovery command names the vault unless it is the active one:
+    // 'hwkey remove' works on the vault the command targets, and a plain
+    // command would reach another vault.
+    let recover = command_for(name, summary.active, "hwkey remove --secret");
     let warning = match &summary.protection {
         Protection::None => None,
-        Protection::Phone { .. } => Some(
+        Protection::Phone { .. } => Some(format!(
             "Keep the recovery sheet offline. Without your phone it is the only way into this \
-             vault\n  ('passlane hwkey remove --secret').",
-        ),
-        Protection::HardwareKey { .. } => Some(
+             vault\n  ('{recover}')."
+        )),
+        Protection::HardwareKey { .. } => Some(format!(
             "Keep a copy of the slot's secret offline. Without your hardware key it is the only \
-             way into\n  this vault ('passlane hwkey remove --secret').",
-        ),
+             way into\n  this vault ('{recover}')."
+        )),
     };
     if let Some(warning) = warning {
         lines.push(String::new());
-        lines.push(style::paint(Role::Warning, warning, styled));
+        lines.push(style::paint(Role::Warning, &warning, styled));
     }
     if summary.phone_can_be_added_later {
         lines.push(String::new());
@@ -1570,8 +1575,8 @@ mod tests {
             self.logged(&format!("make {vault_name} active"));
             self.active
         }
-        fn ask_store_password(&self) -> bool {
-            self.logged("store password");
+        fn ask_store_password(&self, unlock_command: &str) -> bool {
+            self.logged(&format!("store password (later: {unlock_command})"));
             self.store
         }
         fn phone_for_new_vault(&self, vault_name: &str) -> Result<SetupPhone, Error> {
@@ -1639,7 +1644,7 @@ mod tests {
         // The name was given, so it is not asked; the master password comes
         // before the second factor, and the file is on disk by then.
         let mut expected: Vec<&str> = NEW_VAULT_STEPS.to_vec();
-        expected.push("store password");
+        expected.push("store password (later: passlane --vault work unlock)");
         assert_eq!(env.log(), expected);
         assert_eq!(
             summary,
@@ -1706,7 +1711,7 @@ mod tests {
                 "note The vault opens.",
                 "section Finish",
                 "make work active",
-                "store password",
+                "store password (later: passlane --vault work unlock)",
             ]
         );
         assert_eq!(summary.protection, Protection::None);
@@ -1734,6 +1739,11 @@ mod tests {
         let summary = run_setup(Some("work".to_string()), &env).unwrap();
 
         assert!(summary.active && summary.password_stored);
+        // The vault is the active one now: the plain command reaches it.
+        assert_eq!(
+            env.log().last().map(String::as_str),
+            Some("store password (later: passlane unlock)")
+        );
         assert_eq!(
             vault_registry::get_active_from(&env.registry).as_deref(),
             Some("work")
@@ -1970,7 +1980,7 @@ mod tests {
              \x20 Keychain       master password not stored — 'passlane --vault work unlock' stores it\n\
              \n\
              ! Keep the recovery sheet offline. Without your phone it is the only way into this vault\n\
-             \x20 ('passlane hwkey remove --secret')."
+             \x20 ('passlane --vault work hwkey remove --secret')."
         );
     }
 
@@ -2015,8 +2025,30 @@ mod tests {
             text.contains("! Keep a copy of the slot's secret offline."),
             "{text}"
         );
-        assert!(text.contains("hwkey remove --secret"), "{text}");
+        assert!(
+            text.contains("('passlane --vault work hwkey remove --secret')"),
+            "{text}"
+        );
         assert!(!text.contains("recovery sheet"), "{text}");
+    }
+
+    #[test]
+    fn the_recovery_command_of_the_active_vault_needs_no_vault_option() {
+        for protection in [
+            Protection::Phone {
+                label: "iPhone".to_string(),
+            },
+            Protection::HardwareKey { slot: 1 },
+        ] {
+            let mut summary = summary_of(protection);
+            summary.active = true;
+            let text = closing_summary(&summary, false);
+            assert!(
+                text.contains("('passlane hwkey remove --secret')"),
+                "{text}"
+            );
+            assert!(!text.contains("--vault"), "{text}");
+        }
     }
 
     #[test]

@@ -429,8 +429,12 @@ Vault 'work' added.
   Keychain       master password not stored — 'passlane --vault work unlock' stores it
 
 ! Keep the recovery sheet offline. Without your phone it is the only way into this vault
-  ('passlane hwkey remove --secret').
+  ('passlane --vault work hwkey remove --secret').
 ```
+
+The commands in the summary name the vault (`--vault work`) unless it
+was made the active vault, since a plain `passlane unlock` or
+`passlane hwkey remove` works on the active one.
 
 Adding an **existing** phone-protected vault (created on another
 machine) asks which second factor it opens with (`None` first there),

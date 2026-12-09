@@ -844,12 +844,19 @@ pub fn newline() {
     println!();
 }
 
-pub fn ask_store_master_password() -> bool {
+/// Ask whether the master password goes into the keychain now.
+/// `unlock_command` is the command that does it later, for this vault:
+/// with `--vault` when the vault is not the active one.
+pub fn ask_store_master_password(unlock_command: &str) -> bool {
     Confirm::new("Store the master password in the keychain?")
-        .with_help_message("You can do this later with 'passlane unlock'.")
+        .with_help_message(&store_later_help(unlock_command))
         .with_default(true)
         .prompt()
         .unwrap()
+}
+
+fn store_later_help(unlock_command: &str) -> String {
+    format!("You can do this later with '{unlock_command}'.")
 }
 
 pub fn ask_vault_name() -> String {
@@ -1111,6 +1118,14 @@ mod tests {
                 "Please enter new master password",
                 "Retype new master password"
             ]
+        );
+    }
+
+    #[test]
+    fn the_keychain_help_names_the_command_it_was_given() {
+        assert_eq!(
+            store_later_help("passlane --vault work unlock"),
+            "You can do this later with 'passlane --vault work unlock'."
         );
     }
 
