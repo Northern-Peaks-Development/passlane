@@ -390,13 +390,22 @@ fn explicit_vault(matches: &clap::ArgMatches) -> Option<String> {
     }
 }
 
+/// The error line of a failed command, for stderr: the text of the error
+/// unchanged, in the error colour when stderr may carry colour.
+fn error_line(error: &dyn std::fmt::Display) -> String {
+    ui::style::error(ui::style::Stream::Stderr, &error.to_string())
+}
+
 fn main() {
     env_logger::init();
     let matches = cli().get_matches();
+    // One colour switch for every prompt (NO_COLOR, TERM=dumb, stderr not
+    // a terminal), set before anything can ask a question.
+    ui::style::install();
 
     // Migrate the pre-multi-vault configuration before anything reads it.
     if let Err(e) = vault_registry::migrate_legacy() {
-        eprintln!("{}", e);
+        eprintln!("{}", error_line(&e));
         std::process::exit(1);
     }
     // Pick the target vault up front so every action, including the REPL,
@@ -423,7 +432,7 @@ fn main() {
     if let Some(name) = explicit_vault(&matches) {
         if let Err(e) = vault_registry::init_current(Some(name.as_str())) {
             if needs_vault {
-                eprintln!("{}", e);
+                eprintln!("{}", error_line(&e));
                 std::process::exit(1);
             }
             eprintln!(
@@ -437,7 +446,7 @@ fn main() {
         // vaults are configured and none is active") instead of letting the
         // command die later on the generic "No vault selected".
         if needs_vault {
-            eprintln!("{}", e);
+            eprintln!("{}", error_line(&e));
             std::process::exit(1);
         }
     }
@@ -540,7 +549,7 @@ fn main() {
                 .run()
                 .map(|msg| println!("{}", msg))
                 .unwrap_or_else(|e| {
-                    eprintln!("{}", e);
+                    eprintln!("{}", error_line(&e));
                     std::process::exit(1);
                 });
         }
@@ -549,7 +558,7 @@ fn main() {
                 .execute()
                 .map(|msg| println!("{}", msg.unwrap_or("".to_string())))
                 .unwrap_or_else(|e| {
-                    eprintln!("{}", e);
+                    eprintln!("{}", error_line(&e));
                     std::process::exit(1);
                 });
         }

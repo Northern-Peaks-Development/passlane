@@ -2435,6 +2435,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "comfy-table",
+ "crossterm 0.25.0",
  "csv",
  "ctrlc",
  "dirs",
