@@ -191,8 +191,8 @@ when a command's **second approval arrives** — the save after the open
 
 ```
 Approve on your phone: save vault 'work'
-This command needs two approvals: one to open, one to save. To cover both with one,
-choose a time limit when you approve the open.
+This command needs two approvals: one to open, one to save. A save always asks;
+to skip the open in later commands, choose a time limit when you approve it.
 ```
 
 The wording follows the approver's screen: the app's users are told to

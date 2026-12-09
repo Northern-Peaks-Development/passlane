@@ -475,25 +475,27 @@ fn request_link_guidance(held_by_page: bool) -> &'static str {
 /// tip line after an approval.
 fn second_approval_advice(held_by_page: bool) -> &'static str {
     if held_by_page {
-        "This command needs two approvals: one to open, one to save. To cover both with one,\n\
-         run 'passlane unlock --session' first."
+        "This command needs two approvals: one to open, one to save. A save always asks;\n\
+         to skip the open, run 'passlane unlock --session' first."
     } else {
-        "This command needs two approvals: one to open, one to save. To cover both with one,\n\
-         choose a time limit when you approve the open."
+        "This command needs two approvals: one to open, one to save. A save always asks;\n\
+         to skip the open in later commands, choose a time limit when you approve it."
     }
 }
 
-/// The question after an open that was approved once: whether to keep
-/// the vault open, so the commands that follow do not ask again.
+/// The question after an open that was approved once: whether the
+/// commands that follow may open the vault without asking again. It
+/// promises no more than the hold gives: the phone's answer is held, not
+/// the master password, and a save ends the hold (it rotates the seed the
+/// answer is for).
 fn hold_offer(vault_name: &str, held_by_page: bool, minutes: u32) -> String {
     let approver = if held_by_page {
         "the approval page"
     } else {
-        "your phone"
+        "the phone"
     };
     format!(
-        "Keep vault '{vault_name}' open for {minutes} minutes, so commands until then do not ask \
-         {approver}?"
+        "Skip {approver} for vault '{vault_name}' for {minutes} minutes, or until the next save?"
     )
 }
 
@@ -1390,7 +1392,7 @@ pub(crate) mod tests {
         /// the held-session notices).
         notes: Mutex<Vec<String>>,
         confirmations: AtomicUsize,
-        /// The questions asked (the offer to keep the vault open).
+        /// The questions asked (the offer to skip the approver).
         questions: Mutex<Vec<String>>,
         confirm_answers: Mutex<std::collections::VecDeque<bool>>,
         /// The links offered to the clipboard (passlane#93).
@@ -1445,7 +1447,7 @@ pub(crate) mod tests {
             self.confirmations.load(Ordering::SeqCst)
         }
 
-        /// The questions asked (the offer to keep the vault open).
+        /// The questions asked (the offer to skip the approver).
         fn questions(&self) -> Vec<String> {
             self.questions.lock().unwrap().clone()
         }
@@ -2033,13 +2035,13 @@ pub(crate) mod tests {
     fn the_save_advice_follows_the_holders_approval_screen() {
         assert_eq!(
             second_approval_advice(false),
-            "This command needs two approvals: one to open, one to save. To cover both with \
-             one,\nchoose a time limit when you approve the open."
+            "This command needs two approvals: one to open, one to save. A save always \
+             asks;\nto skip the open in later commands, choose a time limit when you approve it."
         );
         assert_eq!(
             second_approval_advice(true),
-            "This command needs two approvals: one to open, one to save. To cover both with \
-             one,\nrun 'passlane unlock --session' first."
+            "This command needs two approvals: one to open, one to save. A save always \
+             asks;\nto skip the open, run 'passlane unlock --session' first."
         );
     }
 
@@ -2264,18 +2266,17 @@ pub(crate) mod tests {
     }
 
     /// The offer after an open names the vault and the approver, not
-    /// the session agent.
+    /// the session agent, and promises only what a hold gives: the
+    /// approver is skipped, for the time or until a save.
     #[test]
-    fn the_hold_offer_asks_about_keeping_the_vault_open() {
+    fn the_hold_offer_asks_about_skipping_the_approver() {
         assert_eq!(
             hold_offer("work", false, 60),
-            "Keep vault 'work' open for 60 minutes, so commands until then do not ask your \
-             phone?"
+            "Skip the phone for vault 'work' for 60 minutes, or until the next save?"
         );
         assert_eq!(
             hold_offer("work", true, 60),
-            "Keep vault 'work' open for 60 minutes, so commands until then do not ask the \
-             approval page?"
+            "Skip the approval page for vault 'work' for 60 minutes, or until the next save?"
         );
     }
 
@@ -2757,8 +2758,7 @@ pub(crate) mod tests {
         assert_eq!(rig.terminal().confirmations(), 1, "the offer was made");
         assert_eq!(
             rig.terminal().questions(),
-            ["Keep vault 'work' open for 60 minutes, so commands until then do not ask the \
-              approval page?"]
+            ["Skip the approval page for vault 'work' for 60 minutes, or until the next save?"]
         );
         let notes = rig.terminal().notes();
         assert!(notes.is_empty(), "{notes:?}");

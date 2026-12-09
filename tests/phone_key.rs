@@ -1376,7 +1376,7 @@ Received N characters.
     }
 
     // A command that saves: the open, then the save as the command's
-    // second approval. The offer to keep the vault open is declined, so
+    // second approval. The offer to skip the approver is declined, so
     // the save block carries the advice.
     let csv = world.keeper.path().join("entries.csv");
     std::fs::write(&csv, "username,password,title\nalice,synthetic-pw,example.com\n").unwrap();
@@ -1403,8 +1403,8 @@ Received N characters.
 ";
     let save_block = "\n\
 Approve on the approval page: save vault 'work'
-This command needs two approvals: one to open, one to save. To cover both with one,
-run 'passlane unlock --session' first.
+This command needs two approvals: one to open, one to save. A save always asks;
+to skip the open, run 'passlane unlock --session' first.
 https://page.test/approve.html#…
 
     (QR code)
@@ -1423,8 +1423,7 @@ Received N characters.
     );
     assert!(
         save.contains(
-            "Keep vault 'work' open for 60 minutes, so commands until then do not ask the \
-             approval page?"
+            "Skip the approval page for vault 'work' for 60 minutes, or until the next save?"
         ),
         "{save}"
     );
