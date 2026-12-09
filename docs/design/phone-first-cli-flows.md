@@ -61,8 +61,14 @@ does not rename.
 
 ## 3. The approval block
 
-One layout for every flow. It is printed by one function today (`RealTerminal::show` in
-`src/phone_key/transport.rs`), and stays that way.
+One layout for the three approvals a vault's phone-held key gives: open, save and create the key.
+It is printed by one function today (`RealTerminal::show` in `src/phone_key/transport.rs`), and
+stays that way.
+
+Pairing (`approvals pair`, and pairing inside `vault add`) and `approvals enroll` are not this
+block. They have their own screens with their own steps, and those steps stay: the confirmation
+code, the pairing response, and the question whether the phone shows the same code. This design
+changes only their wording (section 2) and when their link is printed (section 4).
 
 **Open** (every command that reads a phone-keyed vault):
 
@@ -117,6 +123,25 @@ Decisions:
 | Tip after the approval | "Approve with a timed session to skip re-asking while it lasts." after every once-only approval, enrollment and save included | **dropped as a separate line.** The advice moves to the two places it can be acted on: the second line of a save block (above), and the closing summary of an enrollment |
 | Second-approval note | printed after the block, before the prompt | the second line of the save block |
 
+**When the key is held by the approval page** instead of the app, the same block names the page and
+leads with the link, since that is where the approval happens:
+
+```
+Approve on the approval page: open vault 'work'
+https://approve.example/approve.html#UExBUAED… (about 830 characters)
+Link copied to the clipboard.
+
+    (QR code)
+
+Open the link, or scan the code, and approve on the page. Then paste the response here.
+Expires 08:03 (5 min).
+> Paste the approval response (empty to cancel) [input is not shown]:
+```
+
+The "create the key" instruction names the page in the same way (`The page creates the key and
+shows a recovery sheet: …`). The CLI already knows which kind of holder a vault has; it chooses the
+tip wording by it today.
+
 No new `--verbose` option is introduced for the grace period or the request id.
 
 The hold offer after an open (`Hold this approval in the session agent for 60 minutes, so commands
@@ -143,8 +168,10 @@ variable:
 | `--link` | `PASSLANE_APPROVAL_LINK=1` | Also print the approval link, on its own line under the heading, and copy it to the clipboard. For approving on the web page. |
 | `--no-qr` | `PASSLANE_NO_QR=1` | Do not draw the QR code. The link is printed instead (not copied unless `--link` is also given). |
 
-The variables accept `1`, `true`, `yes` and `on` (any case), the same values
-`PASSLANE_AGENT_AUTOSTART` already reads. The option wins over the variable.
+Each is on when the option is given or the variable is set to `1`, `true`, `yes` or `on` (any
+case, the spellings `PASSLANE_AGENT_AUTOSTART` already reads). There are no negative options
+(`--no-link`, `--qr`): to turn a variable off for one command, set it to `0` or empty for that
+command (`PASSLANE_NO_QR=0 passlane show example`).
 
 With `--link`:
 
@@ -172,7 +199,7 @@ link points at and are unchanged.
 | `--link` | yes | yes | yes |
 | `--no-qr` | no | yes | no |
 | `--link --no-qr` | no | yes | yes |
-| The vault's key is held by the approval page, not the app | yes | yes | yes |
+| The vault's key is held by the approval page, not the app | yes | yes; the block names the page (section 3) | yes |
 | Terminal narrower than the QR code | no; one line says why | yes | no |
 | stderr is not a terminal (redirected) | no | yes | no |
 | stdin is not a terminal (scripts, agents) | only if stderr is a terminal | yes, on stdout, as today | no |
@@ -190,8 +217,9 @@ Notes:
   on a line that also carries the request id; the command then exits with guidance or waits for the
   session agent. What changes is that the QR code is no longer written to a stderr that nobody can
   see, and the instruction "paste the response below" is not printed where there is no prompt.
-- **Pairing** (`approvals pair`, and pairing inside `vault add`) follows the same table: QR code by
-  default, link with `--link` or as a fallback. `approvals enroll` is the page's own pairing
+- **Pairing** (`approvals pair`, and pairing inside `vault add`) follows the same table for its QR
+  code and link only: QR code by default, link with `--link` or as a fallback. Its confirmation
+  codes and its other steps are unchanged. `approvals enroll` is the page's own pairing
   command and always prints its link. `approvals link <request>` exists to print a link and is
   unchanged.
 - **Session agent, agent-held answers.** Unaffected. A held answer opens the vault with no block at
@@ -377,7 +405,7 @@ For scripts, agents and the passlane skill:
 - **The session agent path.** A held answer or a held session opens the vault with no approval
   block. `passlane approve --response`, `approvals pending`, `approvals link`, `unlock --session`
   and their outputs keep working as documented in `docs/features/session-agent.md`.
-- **`--json` output** of every command.
+- **`--json` output** of the commands that have it (`list` today).
 
 Text that tests or skills match, and what this design does with it:
 
