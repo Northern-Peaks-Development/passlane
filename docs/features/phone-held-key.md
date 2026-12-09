@@ -429,6 +429,10 @@ the error says so. The same holds for a file that changed between
 its creation and the moment a factor is added: the file is recognized
 by its KDF seed, not by whether the master password opens it, and a
 file that is not the one the setup wrote is never saved over.
+A key creation that was undone after a failed registry write counts
+as such a change too: the file is password-only again, but no longer
+provably the one the setup wrote, so the error says to add it with
+`Existing`.
 
 If the command is killed in the instant between the re-key of the file
 and the registry write that records the factor — the window
