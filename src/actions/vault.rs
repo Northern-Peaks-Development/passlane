@@ -465,6 +465,14 @@ pub(crate) struct SetupSummary {
 /// cannot be used — pairing cancelled, no phone paired, no hardware key
 /// connected — puts the factor question again and keeps every answer
 /// given so far; a new vault can then still be finished with `None`.
+///
+/// Only a factor that could not be *reached* is asked about again. Once
+/// the phone has been asked to create the key, a failure — the approval
+/// refused, expired or cancelled, a file that changed meanwhile, a
+/// registry write that failed — ends the command, as it did before: the
+/// error then says what state the file is in, which is not always the
+/// untouched file a second attempt would need (see
+/// [`enroll_created_vault`]).
 pub(crate) fn run_setup(
     name_arg: Option<String>,
     env: &dyn SetupEnv,

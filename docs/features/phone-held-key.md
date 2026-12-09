@@ -413,7 +413,10 @@ hardware key is connected — does not end the command: the reason is
 printed and the second-factor question is asked again, with every
 earlier answer kept. `None` is then still available for a new vault,
 and the closing summary says how to add the phone later
-(`passlane hwkey add --phone`).
+(`passlane hwkey add --phone`). This covers a factor that could
+not be reached; once the phone has been asked to create the key, a
+refused, expired or cancelled approval ends the command as described
+above.
 
 The setup ends with a closing summary — where the vault is, what it
 opens with, whether it is the active vault and whether its master
