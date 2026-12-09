@@ -71,7 +71,20 @@ impl PhoneRequest {
         passlane_approval::encoding::hex_encode(&self.challenge)
     }
 
-    /// One line for a person: what is being asked, for which vault.
+    /// What an approval is for, as the approval block and its messages
+    /// say it: "open vault 'work'", after "Approve on your phone:" and in
+    /// "The approval for … expired".
+    pub(crate) fn action(&self) -> String {
+        match self.operation {
+            Operation::Unlock => format!("open vault '{}'", self.vault_name),
+            Operation::Save => format!("save vault '{}'", self.vault_name),
+            Operation::EnrollKey => format!("create the key for vault '{}'", self.vault_name),
+            Operation::Reveal { .. } => format!("use vault '{}'", self.vault_name),
+        }
+    }
+
+    /// One line for a person: what is being asked, for which vault — the
+    /// wording of the no-terminal output and of `passlane approve`.
     pub(crate) fn describe(&self) -> String {
         match self.operation {
             Operation::Unlock => format!("opening vault '{}'", self.vault_name),

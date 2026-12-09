@@ -1117,3 +1117,366 @@ fn a_second_enrollment_is_refused_and_paring_is_needed_without_a_pin() {
         "the page path stays named for users without the app: {stderr}"
     );
 }
+
+/// A command running at a terminal: a pseudo-terminal is its stdin,
+/// stdout and stderr, and the test is the person at it.
+#[cfg(unix)]
+struct AtATerminal {
+    master: std::fs::File,
+    slave: Option<std::os::fd::OwnedFd>,
+    child: Child,
+    screen: Arc<Mutex<Vec<u8>>>,
+    reader: Option<std::thread::JoinHandle<()>>,
+    /// How much of the screen the person has already acted on.
+    seen: usize,
+}
+
+#[cfg(unix)]
+impl AtATerminal {
+    /// Start `args` in `world`, at a terminal wide enough for the QR
+    /// code. `styled` leaves colour and attributes on.
+    fn start(world: &World, args: &[&str], styled: bool) -> Self {
+        use std::os::fd::{FromRawFd, OwnedFd};
+
+        let (master, slave) = {
+            let (mut master, mut slave) = (0, 0);
+            let size = libc::winsize {
+                ws_row: 80,
+                ws_col: 140,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            // SAFETY: openpty fills in the two descriptors, which are
+            // owned from here on; the size is read, never written.
+            let opened = unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &size as *const _ as *mut _,
+                )
+            };
+            assert_eq!(opened, 0, "a pseudo-terminal is available");
+            unsafe {
+                (
+                    std::fs::File::from_raw_fd(master),
+                    OwnedFd::from_raw_fd(slave),
+                )
+            }
+        };
+        let end = |fd: &OwnedFd| Stdio::from(fd.try_clone().expect("the terminal's descriptor"));
+        let mut command = world.command(args);
+        command.env("TERM", "xterm-256color");
+        if styled {
+            command.env_remove("NO_COLOR");
+        } else {
+            command.env("NO_COLOR", "1");
+        }
+        let child = command
+            .stdin(end(&slave))
+            .stdout(end(&slave))
+            .stderr(end(&slave))
+            .spawn()
+            .expect("the passlane binary starts");
+
+        let screen = Arc::new(Mutex::new(Vec::new()));
+        let reader = {
+            let screen = screen.clone();
+            let mut master = master.try_clone().expect("the terminal's descriptor");
+            std::thread::spawn(move || {
+                let mut buffer = [0u8; 4096];
+                while let Ok(read) = master.read(&mut buffer) {
+                    if read == 0 {
+                        break;
+                    }
+                    screen.lock().unwrap().extend_from_slice(&buffer[..read]);
+                }
+            })
+        };
+        Self {
+            master,
+            slave: Some(slave),
+            child,
+            screen,
+            reader: Some(reader),
+            seen: 0,
+        }
+    }
+
+    fn screen(&self) -> String {
+        String::from_utf8_lossy(&self.screen.lock().unwrap()).to_string()
+    }
+
+    /// Wait until `text` appears after what was already acted on, and
+    /// return what was written since then, `text` included.
+    fn wait_for(&mut self, text: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let screen = self.screen();
+            if let Some(at) = screen[self.seen..].find(text) {
+                let end = self.seen + at + text.len();
+                let new = screen[self.seen..end].to_string();
+                self.seen = end;
+                return new;
+            }
+            assert!(
+                Instant::now() < deadline && self.child.try_wait().unwrap().is_none(),
+                "'{text}' never appeared: {screen}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Type (or paste) `text` and press Enter.
+    fn enter(&mut self, text: &str) {
+        use std::io::Write as _;
+        self.master.write_all(text.as_bytes()).unwrap();
+        self.master.write_all(b"\r").unwrap();
+    }
+
+    /// Wait for the approval block's paste prompt, have the phone answer
+    /// the link of that block, and paste its response.
+    fn approve_on(&mut self, phone: &MockPhone) {
+        let block = self.wait_for("[input is not shown]:");
+        let link = first_link(&block).expect("the block carries the link");
+        let response = phone.approve_link(&link).expect("the phone answers");
+        self.enter(&response);
+    }
+
+    /// Whether the command succeeded, and everything it wrote.
+    fn finish(mut self) -> (bool, String) {
+        let success = self.child.wait().expect("the command finishes").success();
+        std::thread::sleep(Duration::from_millis(100));
+        // Closing this side's copy of the terminal ends the reader.
+        drop(self.slave.take());
+        self.reader.take().unwrap().join().unwrap();
+        (success, self.screen())
+    }
+}
+
+/// What a person reads off the screen, made comparable: the QR code and
+/// the link cut, the times and this run's names replaced.
+#[cfg(unix)]
+fn transcript(world: &World, screen: &str) -> String {
+    const QR: &str = "    (QR code)";
+    let mut lines: Vec<String> = Vec::new();
+    for line in screen
+        .replace("\x1b[?2004h", "")
+        .replace("\x1b[?2004l", "")
+        .replace('\r', "")
+        .lines()
+    {
+        let line = line.trim_end();
+        // The code's quiet zone is rows of spaces: part of the code.
+        let is_qr = !line.trim().is_empty()
+            && line.chars().all(|c| matches!(c, ' ' | '█' | '▀' | '▄'));
+        let after_qr = lines.last().is_some_and(|l| l == QR);
+        if is_qr || (after_qr && line.trim().is_empty()) {
+            if !after_qr {
+                while lines.last().is_some_and(|l| l.is_empty()) {
+                    lines.pop();
+                }
+                lines.push(String::new());
+                lines.push(QR.into());
+            }
+            continue;
+        }
+        if after_qr {
+            lines.push(String::new());
+        }
+        let mut line = line.replace(&world.vault_name, "work");
+        if let Some(link) = first_link(&line) {
+            line = line.replace(&link, "https://page.test/approve.html#…");
+        }
+        if let Some(rest) = line.strip_prefix("Expires ") {
+            // "08:03 (5 min)."
+            let (clock, minutes) = rest.split_once(' ').expect("a time and the minutes left");
+            assert_eq!(clock.len(), 5, "HH:MM: {line}");
+            assert_eq!(clock.as_bytes()[2], b':', "HH:MM: {line}");
+            assert!(
+                minutes.starts_with('(') && minutes.ends_with(" min)."),
+                "whole minutes: {line}"
+            );
+            let minutes: u32 = minutes[1..minutes.len() - " min).".len()].parse().unwrap();
+            line = format!("Expires HH:MM ({minutes} min).");
+        }
+        if let Some(rest) = line.strip_prefix("Received ") {
+            assert!(rest.ends_with(" characters."), "{line}");
+            line = "Received N characters.".into();
+        }
+        lines.push(line);
+    }
+    lines.join("\n")
+}
+
+/// The same, without the line a machine with no clipboard does not
+/// print.
+#[cfg(unix)]
+fn without_the_clipboard_notice(transcript: &str) -> String {
+    transcript
+        .lines()
+        .filter(|line| *line != "Link copied to the clipboard.")
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The approval block as a person sees it (passlane#115), for the three
+/// approvals a phone-held key gives: create the key, open, and save —
+/// and a cancelled one — the real binary at a terminal, the mocked page
+/// answering. The mock is
+/// an approval-page holder, so the block names the page and the save's
+/// advice names `unlock --session`.
+///
+/// Ignored by default because an interactive run copies its approval
+/// link to the clipboard of the machine the test runs on. Run it with
+/// `cargo test --test phone_key -- --ignored --nocapture`; it prints the
+/// transcripts it asserts on.
+#[cfg(unix)]
+#[test]
+#[ignore = "copies a (synthetic) approval link to the real clipboard"]
+fn the_approval_block_at_a_terminal_for_create_key_open_and_save() {
+    let world = World::new();
+
+    // Create the key.
+    let mut run = AtATerminal::start(&world, &["hwkey", "add", "--phone"], false);
+    world.phone.scan_back();
+    run.approve_on(&world.phone);
+    let (success, screen) = run.finish();
+    let create = transcript(&world, &screen);
+    println!("--- hwkey add --phone\n{create}\n");
+    assert!(success, "{create}");
+    let block = "\n\
+Approve on the approval page: create the key for vault 'work'
+https://page.test/approve.html#…
+
+    (QR code)
+
+Open the link, or scan the code. The page creates the key and shows a recovery sheet:
+save or print the sheet, then type its secret back on the page. Paste the response here.
+Expires HH:MM (15 min).
+> Paste the approval response (empty to cancel) [input is not shown]:
+Received N characters.
+";
+    assert!(
+        without_the_clipboard_notice(&create).contains(block),
+        "{create}"
+    );
+    for gone in ["(request ", "accepted until", "Tip:", "Approval needed"] {
+        assert!(!create.contains(gone), "'{gone}' left the block: {create}");
+    }
+
+    // A command that saves: the open, then the save as the command's
+    // second approval. The offer to keep the vault open is declined, so
+    // the save block carries the advice.
+    let csv = world.keeper.path().join("entries.csv");
+    std::fs::write(&csv, "username,password,title\nalice,synthetic-pw,example.com\n").unwrap();
+    let mut run = AtATerminal::start(&world, &["csv", csv.to_str().unwrap()], false);
+    run.approve_on(&world.phone);
+    run.wait_for("for 60 minutes");
+    run.wait_for("(y/N)");
+    run.enter("n");
+    run.approve_on(&world.phone);
+    let (success, screen) = run.finish();
+    let save = transcript(&world, &screen);
+    println!("--- csv entries.csv\n{save}\n");
+    assert!(success, "{save}");
+    let open_block = "\n\
+Approve on the approval page: open vault 'work'
+https://page.test/approve.html#…
+
+    (QR code)
+
+Open the link, or scan the code, and approve on the page. Then paste the response here.
+Expires HH:MM (5 min).
+> Paste the approval response (empty to cancel) [input is not shown]:
+Received N characters.
+";
+    let save_block = "\n\
+Approve on the approval page: save vault 'work'
+This command needs two approvals: one to open, one to save. To cover both with one,
+run 'passlane unlock --session' first.
+https://page.test/approve.html#…
+
+    (QR code)
+
+Open the link, or scan the code, and approve on the page. Then paste the response here.
+Expires HH:MM (15 min).
+> Paste the approval response (empty to cancel) [input is not shown]:
+Received N characters.
+";
+    let plain = without_the_clipboard_notice(&save);
+    assert!(plain.contains(open_block), "{save}");
+    assert!(plain.contains(save_block), "{save}");
+    assert!(
+        plain.find(open_block) < plain.find(save_block),
+        "the open comes first: {save}"
+    );
+    assert!(
+        save.contains(
+            "Keep vault 'work' open for 60 minutes, so commands until then do not ask the \
+             approval page?"
+        ),
+        "{save}"
+    );
+    for gone in ["(request ", "accepted until", "Tip:", "Approval needed"] {
+        assert!(!save.contains(gone), "'{gone}' left the block: {save}");
+    }
+    assert!(save.contains("Imported 1 entries"), "{save}");
+
+    // An open, styled: the heading is the one emphasised line, the
+    // expiry is dimmed, and the paste prompt carries no escape code.
+    let mut run = AtATerminal::start(&world, &["list"], true);
+    run.approve_on(&world.phone);
+    run.wait_for("(y/N)");
+    run.enter("n");
+    let (success, screen) = run.finish();
+    assert!(success, "{screen}");
+    let heading = format!(
+        "\x1b[1mApprove on the approval page: open vault '{}'\x1b[0m",
+        world.vault_name
+    );
+    assert!(screen.contains(&heading), "{screen:?}");
+    let expiry = screen
+        .lines()
+        .find(|line| line.contains("Expires "))
+        .expect("the expiry line");
+    assert!(expiry.starts_with("\x1b[2mExpires "), "{expiry:?}");
+    let prompt = screen
+        .lines()
+        .find(|line| line.contains("Paste the approval response"))
+        .expect("the paste prompt");
+    assert_eq!(
+        prompt
+            .replace("\x1b[?2004h", "")
+            .replace("\x1b[?2004l", "")
+            .trim_end(),
+        "> Paste the approval response (empty to cancel) [input is not shown]:",
+        "{prompt:?}"
+    );
+    assert!(screen.contains("example.com"), "the vault was listed: {screen}");
+
+    // An empty paste cancels, in one sentence, with nothing from
+    // keepass-ng in front of it.
+    // The master password is typed here: with the session agent holding
+    // it, the unlock chain would go on to its next source after the
+    // cancelled approval and ask again.
+    world.agent.client().revoke_all().unwrap();
+    let mut run = AtATerminal::start(&world, &["list"], false);
+    run.wait_for("aster password");
+    run.enter(MASTER_PW);
+    run.wait_for("[input is not shown]:");
+    run.enter("");
+    let (success, screen) = run.finish();
+    let cancelled = transcript(&world, &screen);
+    println!("--- list, cancelled\n{cancelled}\n");
+    assert!(!success, "{cancelled}");
+    assert!(
+        cancelled.contains("The approval was cancelled: nothing was pasted."),
+        "{cancelled}"
+    );
+    assert!(
+        !cancelled.contains("External challenge-response failed"),
+        "{cancelled}"
+    );
+}

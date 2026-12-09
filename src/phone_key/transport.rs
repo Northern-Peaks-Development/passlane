@@ -126,12 +126,158 @@ pub(crate) struct Shown<'a> {
     pub redeem_until: u64,
     /// The link belongs on stdout (an agent relays it) rather than stderr.
     pub link_on_stdout: bool,
+    /// The vault's key is held by the approval page, not by the app on a
+    /// phone: the block names the page and leads with the link.
+    pub held_by_page: bool,
+    /// The link is printed in the block. Always, for now: showing it only
+    /// when asked for (`--link`), or when the QR code cannot be shown, is
+    /// passlane#116.
+    pub link_shown: bool,
+    /// The link was put on the clipboard, which the block says under it.
+    pub link_copied: bool,
+    /// This is the command's second approval (the save after the open)
+    /// and nothing this run did covers it: the block says, under its
+    /// heading, how one approval covers both.
+    pub second_approval: bool,
+}
+
+/// The approval block of an interactive run, as text: what
+/// [`RealTerminal::show`] prints around the QR code, in this order. One
+/// layout for the three approvals a phone-held key gives — open, save and
+/// create the key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ApprovalBlock {
+    /// "Approve on your phone: open vault 'work'" — the one emphasised
+    /// line.
+    pub heading: String,
+    /// The second line of a save block: how one approval covers the open
+    /// and the save.
+    pub advice: Option<&'static str>,
+    /// The link, on its own line under the heading.
+    pub link: Option<String>,
+    /// "Link copied to the clipboard.", under the link.
+    pub clipboard_notice: Option<&'static str>,
+    /// What to do, in one sentence, under the QR code.
+    pub instruction: &'static str,
+    /// "Expires 08:03 (5 min)." — dimmed.
+    pub expiry: Option<String>,
+}
+
+impl ApprovalBlock {
+    /// The block for `shown`, with times in the local time zone.
+    pub(crate) fn new(shown: &Shown<'_>, now: u64) -> Self {
+        Self::in_time_zone(shown, now, &chrono::Local)
+    }
+
+    fn in_time_zone<Tz: chrono::TimeZone>(shown: &Shown<'_>, now: u64, zone: &Tz) -> Self
+    where
+        Tz::Offset: std::fmt::Display,
+    {
+        let approver = if shown.held_by_page {
+            "the approval page"
+        } else {
+            "your phone"
+        };
+        let link = shown.link_shown.then(|| shown.link.to_string());
+        Self {
+            heading: format!("Approve on {approver}: {}", shown.request.action()),
+            advice: shown
+                .second_approval
+                .then(|| second_approval_advice(shown.held_by_page)),
+            clipboard_notice: (link.is_some() && shown.link_copied)
+                .then_some("Link copied to the clipboard."),
+            link,
+            instruction: instruction(
+                &shown.request.operation,
+                shown.held_by_page,
+                shown.link_shown,
+            ),
+            expiry: expiry_line(shown.exp, now, zone),
+        }
+    }
+}
+
+/// The one sentence that says what to do with the QR code. Written for
+/// the Passlane app; a vault whose key is held by the approval page names
+/// the page instead, where the link is the way in. Creating the key is
+/// the one approval with more to it than approving, and this is the only
+/// place that says so.
+fn instruction(operation: &Operation, held_by_page: bool, link_shown: bool) -> &'static str {
+    let creates_key = *operation == Operation::EnrollKey;
+    match (held_by_page, creates_key, link_shown) {
+        (true, false, _) => {
+            "Open the link, or scan the code, and approve on the page. Then paste the response \
+             here."
+        }
+        (true, true, _) => {
+            "Open the link, or scan the code. The page creates the key and shows a recovery sheet:\n\
+             save or print the sheet, then type its secret back on the page. Paste the response \
+             here."
+        }
+        (false, false, false) => {
+            "Scan the code with the Passlane app and approve, then paste the response here."
+        }
+        (false, false, true) => {
+            "Scan the code with the Passlane app, or open the link, and approve. Then paste the \
+             response here."
+        }
+        (false, true, false) => {
+            "Scan the code with the Passlane app. It creates the key and shows a recovery sheet:\n\
+             save or print the sheet, then scan it back in the app. Paste the response here."
+        }
+        (false, true, true) => {
+            "Scan the code with the Passlane app, or open the link. The app creates the key and \
+             shows a\nrecovery sheet: save or print the sheet, then scan it back in the app. \
+             Paste the response here."
+        }
+    }
+}
+
+/// "Expires 08:03 (5 min)." — the time to approve by, as a local `HH:MM`
+/// and in whole minutes, rounded up. The grace period after it (an
+/// approval given in time is still accepted a little later) is not shown.
+fn expiry_line<Tz: chrono::TimeZone>(exp: u64, now: u64, zone: &Tz) -> Option<String>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let minutes = exp.saturating_sub(now).div_ceil(60);
+    Some(format!("Expires {} ({minutes} min).", clock_time(exp, zone)?))
+}
+
+/// A unix time as `HH:MM` in `zone`.
+fn clock_time<Tz: chrono::TimeZone>(unix: u64, zone: &Tz) -> Option<String>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let at = chrono::DateTime::from_timestamp(i64::try_from(unix).ok()?, 0)?;
+    Some(at.with_timezone(zone).format("%H:%M").to_string())
+}
+
+/// The paste prompt of every approval block. The heading above it
+/// already says what the approval is for.
+const PASTE_PROMPT: &str = "Paste the approval response (empty to cancel)";
+
+/// What ends a command whose paste prompt was left empty.
+const CANCELLED: &str = "The approval was cancelled: nothing was pasted.";
+
+/// What ends a command whose approval can no longer be given or pasted.
+fn expired_message(request: &PhoneRequest, exp: u64) -> String {
+    match clock_time(exp, &chrono::Local) {
+        Some(at) => format!(
+            "The approval for {} expired at {at}. Run the command again.",
+            request.action()
+        ),
+        None => format!(
+            "The approval for {} expired. Run the command again.",
+            request.action()
+        ),
+    }
 }
 
 /// The terminal, as the transport uses it. Injected so the flow is
 /// testable without one.
 pub(crate) trait Terminal: Send + Sync {
-    /// Show the request: the link, a QR to scan, and what to do.
+    /// Show the request: a QR to scan, the link, and what to do.
     fn show(&self, shown: &Shown<'_>);
     /// The response pasted at the prompt. `None` cancels.
     fn read_response(&self, prompt: &str) -> Option<String>;
@@ -146,8 +292,9 @@ pub(crate) trait Terminal: Send + Sync {
     /// Put the exact link just shown where the person can paste it from
     /// — the clipboard (passlane#93). Called only where a person is
     /// being prompted; a terminal that cannot copy does nothing (the
-    /// printed link remains the source of truth).
-    fn copy_link(&self, link: &str);
+    /// printed link remains the source of truth). Returns whether the
+    /// link is on the clipboard, which the block then says.
+    fn copy_link(&self, link: &str) -> bool;
 }
 
 /// The real terminal: the link on stdout or stderr, the QR and the
@@ -157,43 +304,30 @@ struct RealTerminal;
 
 impl Terminal for RealTerminal {
     fn show(&self, shown: &Shown<'_>) {
-        let request = shown.request;
-        let link_line = format!(
-            "Approval needed to {} (request {}…): {}",
-            request.describe(),
-            short(shown.rid),
-            shown.link
-        );
         if shown.link_on_stdout {
-            println!("{link_line}");
-        } else {
-            eprintln!("{link_line}");
+            self.show_without_a_prompt(shown);
+            return;
+        }
+        use crate::ui::style::{self, Stream};
+        let block = ApprovalBlock::new(shown, crate::approvals::now_secs());
+        eprintln!();
+        eprintln!("{}", style::emphasis(Stream::Stderr, &block.heading));
+        if let Some(advice) = block.advice {
+            eprintln!("{advice}");
+        }
+        if let Some(link) = &block.link {
+            eprintln!("{link}");
+        }
+        if let Some(notice) = block.clipboard_notice {
+            eprintln!("{notice}");
         }
         match approvals::render_qr(shown.link) {
             Ok(qr) => eprintln!("{qr}"),
             Err(e) => eprintln!("(no QR: {e})"),
         }
-        eprintln!(
-            "Scan the QR code with the device that holds the key for vault '{}' (or open the \
-             link there), approve the request, and paste the response below.",
-            request.vault_name
-        );
-        // How long the person has, in the terms they think in: the
-        // approver must decide by the expiry, the pasted answer is
-        // accepted until the redemption bound.
-        let left = shown.exp.saturating_sub(crate::approvals::now_secs());
-        if let Some(at) = chrono::DateTime::from_timestamp(shown.exp as i64, 0) {
-            eprintln!(
-                "The request expires at {} (in about {} minute(s)).",
-                at.with_timezone(&chrono::Local).format("%H:%M:%S"),
-                left.div_ceil(60)
-            );
-        }
-        if let Some(at) = chrono::DateTime::from_timestamp(shown.redeem_until as i64, 0) {
-            eprintln!(
-                "An answer approved in time is accepted until {} even if it arrives later.",
-                at.with_timezone(&chrono::Local).format("%H:%M:%S")
-            );
+        eprintln!("{}", block.instruction);
+        if let Some(expiry) = &block.expiry {
+            eprintln!("{}", style::dim(Stream::Stderr, expiry));
         }
     }
 
@@ -231,11 +365,54 @@ impl Terminal for RealTerminal {
             .unwrap_or(false)
     }
 
-    fn copy_link(&self, link: &str) {
+    fn copy_link(&self, link: &str) -> bool {
         // The transport only asks in interactive runs; the helper's own
         // terminal check keeps the actions' call sites honest the same
-        // way (passlane#93).
-        crate::actions::copy_approval_link(link);
+        // way (passlane#93). The block says that it was copied, under
+        // the link.
+        crate::actions::copy_approval_link_quietly(link)
+    }
+}
+
+impl RealTerminal {
+    /// What a run without a terminal on stdin prints: the link on stdout
+    /// for an agent to relay, the QR code and the instructions on
+    /// stderr. Unchanged by the compact block; its rewrite is
+    /// passlane#120.
+    fn show_without_a_prompt(&self, shown: &Shown<'_>) {
+        let request = shown.request;
+        println!(
+            "Approval needed to {} (request {}…): {}",
+            request.describe(),
+            short(shown.rid),
+            shown.link
+        );
+        match approvals::render_qr(shown.link) {
+            Ok(qr) => eprintln!("{qr}"),
+            Err(e) => eprintln!("(no QR: {e})"),
+        }
+        eprintln!(
+            "Scan the QR code with the device that holds the key for vault '{}' (or open the \
+             link there), approve the request, and paste the response below.",
+            request.vault_name
+        );
+        // How long the person has, in the terms they think in: the
+        // approver must decide by the expiry, the pasted answer is
+        // accepted until the redemption bound.
+        let left = shown.exp.saturating_sub(crate::approvals::now_secs());
+        if let Some(at) = chrono::DateTime::from_timestamp(shown.exp as i64, 0) {
+            eprintln!(
+                "The request expires at {} (in about {} minute(s)).",
+                at.with_timezone(&chrono::Local).format("%H:%M:%S"),
+                left.div_ceil(60)
+            );
+        }
+        if let Some(at) = chrono::DateTime::from_timestamp(shown.redeem_until as i64, 0) {
+            eprintln!(
+                "An answer approved in time is accepted until {} even if it arrives later.",
+                at.with_timezone(&chrono::Local).format("%H:%M:%S")
+            );
+        }
     }
 }
 
@@ -250,9 +427,10 @@ fn short(rid: &str) -> &str {
 /// paste can be the response the prompt waits for. Never echoes the
 /// pasted secret: it is key material.
 fn sheet_secret_guidance() -> &'static str {
-    "That looks like a recovery-sheet secret (40 hex characters), not an approval response. It \
-     belongs on the phone: the enrollment's type-the-secret-back step, or a recovery re-import. \
-     This prompt wants the response the phone app copies after you approve."
+    "That looks like a recovery secret (the 40 characters on the recovery sheet), not an approval \
+     response. It belongs on your phone: where the app asks for the sheet back, or when you \
+     restore the key from the sheet. Paste the approval response the app copies after you \
+     approve."
 }
 
 /// What to tell the person who pasted a request link at a response
@@ -262,48 +440,45 @@ fn sheet_secret_guidance() -> &'static str {
 /// phone app. Shown as a note while the prompt stays live; the next
 /// paste can be the response the prompt waits for.
 fn request_link_guidance() -> &'static str {
-    "That looks like a request link — it goes in the phone app, not here. This prompt wants the \
-     response the app copies after you approve (a bare base64url blob, no URL)."
+    "That looks like the approval link, not an approval response. The link goes to your phone. \
+     Paste the approval response the app copies after you approve (one long run of letters and \
+     digits, not a link)."
 }
 
-/// The session tip (passlane#94): what the person who just approved
-/// once — no session held, so the next command will re-ask — is told
-/// once per run. The wording follows the holder's approval screen: the
-/// iOS app has the once/timed choice, so its users are told to use it;
-/// the Phase 0 approval page answers once only — no picker — so its
-/// users are pointed at the bridge that needs no approver-side UI
-/// instead (suggesting the picker would point at an option their
-/// screen does not offer).
-fn timed_session_tip(holder: &PeerPin) -> &'static str {
-    match holder.webauthn {
-        Some(_) => {
-            "Tip: 'passlane unlock --session' holds one approval in the session agent, so \
-             commands until it expires do not ask again."
-        }
-        None => "Approve with a timed session to skip re-asking while it lasts.",
+/// The second line of a save block (passlane#94): the save after the
+/// open, the moment the double-ask is felt. The save itself is
+/// irreducible (every save rotates the KDF seed), so the line names what
+/// covers both with one approval, in the terms of the holder's own
+/// approval screen: the app has the choice of a time limit, so its users
+/// are told to use it; the approval page answers once only — no such
+/// choice — so its users are pointed at the command that needs no
+/// approver-side UI (naming a choice their screen does not offer would
+/// send them looking for it).
+///
+/// This is the one place a run gives the advice: there is no separate
+/// tip line after an approval.
+fn second_approval_advice(held_by_page: bool) -> &'static str {
+    if held_by_page {
+        "This command needs two approvals: one to open, one to save. To cover both with one,\n\
+         run 'passlane unlock --session' first."
+    } else {
+        "This command needs two approvals: one to open, one to save. To cover both with one,\n\
+         choose a time limit when you approve the open."
     }
 }
 
-/// The note under a run's second approval (passlane#94): the save after
-/// the unlock, the moment the double-ask is felt. The save itself is
-/// irreducible (every save rotates the KDF seed), so the note names
-/// what would have bridged the unlock — with the same holder-dependent
-/// wording as [`timed_session_tip`] — and is honest about how far the
-/// bridge reaches: until it expires or a save rotates the seed,
-/// whichever comes first.
-fn second_approval_note(holder: &PeerPin) -> &'static str {
-    match holder.webauthn {
-        Some(_) => {
-            "This is the second approval in one command (the save after the unlock). \
-             'passlane unlock --session' would have held the unlock's approval — and holds the \
-             commands that follow, until it expires or a save rotates the vault's seed."
-        }
-        None => {
-            "This is the second approval in one command (the save after the unlock). A timed \
-             approval would have bridged the unlock — and bridges the commands that follow, \
-             until it expires or a save rotates the vault's seed."
-        }
-    }
+/// The question after an open that was approved once: whether to keep
+/// the vault open, so the commands that follow do not ask again.
+fn hold_offer(vault_name: &str, held_by_page: bool, minutes: u32) -> String {
+    let approver = if held_by_page {
+        "the approval page"
+    } else {
+        "your phone"
+    };
+    format!(
+        "Keep vault '{vault_name}' open for {minutes} minutes, so commands until then do not ask \
+         {approver}?"
+    )
 }
 
 /// The reuse window an unlock request offers (passlane#94): the
@@ -331,23 +506,23 @@ fn rejected_paste_message(
     request: &PhoneRequest,
     expected_rid: &str,
 ) -> String {
-    let mut message = format!("The pasted response was not accepted: {reason}");
+    let mut message = format!("The approval response was not accepted: {reason}");
     match answered_request(blob) {
         Some(answered) => {
             message.push_str(&format!(
                 " It does answer this command's request {}… ({}), but the response itself did \
                  not verify.",
                 short(&answered),
-                request.describe()
+                request.action()
             ));
         }
         None => message.push_str(&format!(
             " This prompt waits for request {}… ({}).",
             short(expected_rid),
-            request.describe()
+            request.action()
         )),
     }
-    message.push_str(" Re-run the command to ask again.");
+    message.push_str(" Run the command again.");
     message
 }
 
@@ -415,22 +590,17 @@ pub(crate) struct LinkTransport {
     /// `respond` is a second approval within one run.
     approvals_asked: std::sync::atomic::AtomicUsize,
     /// Whether this run landed a session of its own (an accepted
-    /// deposit-offer, a timed grant's hold) — the tip and the
-    /// second-approval note stay quiet then. Deliberately run-local:
-    /// a session from another path could not have covered the
-    /// challenge this approval just answered (the take before it
-    /// would have served it), and one that predates this run's save
-    /// is stale for every challenge after it — neither should silence
-    /// anything (passlane#94, review round 2).
+    /// deposit-offer, a timed grant's hold) — the save block's advice
+    /// stays quiet then. Deliberately run-local: a session from another
+    /// path could not have covered the challenge this approval just
+    /// answered (the take before it would have served it), and one that
+    /// predates this run's save is stale for every challenge after it —
+    /// neither should silence anything (passlane#94, review round 2).
     session_held: std::sync::atomic::AtomicBool,
     /// Whether the approver granted a timed window in this run: they
-    /// know the scope exists, so neither the note nor the tip teaches
-    /// it again this run.
+    /// know the choice exists, so the save block does not teach it
+    /// again this run.
     timed_seen: std::sync::atomic::AtomicBool,
-    /// Whether the timed-session tip has already been shown in this run
-    /// (passlane#94): once per run, so a two-approval command is told
-    /// once, not twice.
-    tip_shown: std::sync::atomic::AtomicBool,
 }
 
 impl LinkTransport {
@@ -456,7 +626,6 @@ impl LinkTransport {
             approvals_asked: std::sync::atomic::AtomicUsize::new(0),
             session_held: std::sync::atomic::AtomicBool::new(false),
             timed_seen: std::sync::atomic::AtomicBool::new(false),
-            tip_shown: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -522,6 +691,28 @@ impl ResponseSource for LinkTransport {
         self.log
             .log_challenge_request(&emitted.rid, &request.vault_name, kind.label(), &body);
 
+        // A second approval within one run (the save after the open,
+        // passlane#94): the moment the double-ask is felt, and where the
+        // block says how one approval covers both. Not when the approver
+        // already granted a timed window this run — they know the choice
+        // exists — and not when this run landed a session of its own (an
+        // accepted offer); a run whose open rode a session never reaches
+        // a second approval here at all (no request was emitted for it).
+        let approvals_before = self
+            .approvals_asked
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let second_approval = self.interactive
+            && approvals_before >= 1
+            && !self.timed_seen.load(std::sync::atomic::Ordering::SeqCst)
+            && !self.session_held.load(std::sync::atomic::Ordering::SeqCst);
+
+        // The exact link, on the clipboard the moment it is printed
+        // (passlane#93): a person never needs a terminal selection to
+        // get it to the phone. Interactive runs only — a headless
+        // command's link is relayed, not pasted, and its clipboard is
+        // not ours to touch. Copied first, so the block can say so under
+        // the link.
+        let link_copied = self.interactive && self.terminal.copy_link(&emitted.link);
         self.terminal.show(&Shown {
             request,
             link: &emitted.link,
@@ -529,35 +720,13 @@ impl ResponseSource for LinkTransport {
             exp: emitted.exp,
             redeem_until: emitted.redeem_until,
             link_on_stdout: !self.interactive,
+            held_by_page: self.holder.webauthn.is_some(),
+            link_shown: true,
+            link_copied,
+            second_approval,
         });
-        // The exact link, on the clipboard the moment it is printed
-        // (passlane#93): a person never needs a terminal selection to
-        // get it into the phone app. Interactive runs only — a
-        // headless command's link is relayed, not pasted, and its
-        // clipboard is not ours to touch.
-        if self.interactive {
-            self.terminal.copy_link(&emitted.link);
-        }
-
-        // A second approval within one run (the save after the unlock,
-        // passlane#94): the moment the double-ask is felt. The note is
-        // quiet when the approver already granted a timed window this
-        // run — they know the scope exists — and when this run landed
-        // a session of its own (an accepted offer); a run whose unlock
-        // rode a session never reaches a second approval here at all
-        // (no request was emitted for it).
-        let approvals_before = self
-            .approvals_asked
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let second_in_run = approvals_before >= 1;
 
         let outcome = if self.interactive {
-            if second_in_run
-                && !self.timed_seen.load(std::sync::atomic::Ordering::SeqCst)
-                && !self.session_held.load(std::sync::atomic::Ordering::SeqCst)
-            {
-                self.terminal.note(second_approval_note(&self.holder));
-            }
             match self.answered_at_the_terminal(request, &emitted) {
                 Ok(answer) => {
                     // The paste verified. A timed grant means the
@@ -582,24 +751,6 @@ impl ResponseSource for LinkTransport {
                                 self.offer_to_hold(request, &answer);
                             }
                         }
-                    }
-                    // No session covers what comes next — nothing this
-                    // run landed, no timed window granted, no explicit
-                    // hold on its way — so the next command will re-ask,
-                    // and the person is told, once per run, that the
-                    // approval screen has a way out (passlane#94). The
-                    // gating is run-local on purpose: a session from
-                    // another path could not have covered the challenge
-                    // just answered (the take before it would have
-                    // served it), and one that predates a save is stale
-                    // for every challenge after it.
-                    if answer.grant == AnswerGrant::Once
-                        && !self.timed_seen.load(std::sync::atomic::Ordering::SeqCst)
-                        && !self.session_held.load(std::sync::atomic::Ordering::SeqCst)
-                        && !crate::session_agent::explicit_hold_pending()
-                        && !self.tip_shown.swap(true, std::sync::atomic::Ordering::SeqCst)
-                    {
-                        self.terminal.note(timed_session_tip(&self.holder));
                     }
                     Ok(answer)
                 }
@@ -632,8 +783,7 @@ impl LinkTransport {
     /// pasted and verified, offer to hold the answer in the session agent
     /// so it outlives this process — the "one approval per command"
     /// degradation of a missing agent becomes "one approval per sitting"
-    /// without anyone running a daemon by hand. Returns whether a
-    /// session ended up held (the caller's tip gating, passlane#94).
+    /// without anyone running a daemon by hand.
     ///
     /// Boundaries:
     ///
@@ -659,9 +809,9 @@ impl LinkTransport {
         if !self.store.is_running() && !self.could_autostart {
             return;
         }
-        let question = format!(
-            "Hold this approval in the session agent for {} minutes, so commands until then \
-             do not ask the phone again?",
+        let question = hold_offer(
+            &request.vault_name,
+            self.holder.webauthn.is_some(),
             crate::session_agent::DEPOSIT_SESSION_SECS / 60,
         );
         if !self.terminal.confirm(&question) {
@@ -703,7 +853,7 @@ impl LinkTransport {
     /// Deposit the answer and report the outcome as a note: held until
     /// when, or a warning naming what is missing. Never a failure — the
     /// command already has its answer. A landed hold is this run's own
-    /// session, which the tip and the second-approval note respect.
+    /// session, which the save block's advice respects.
     fn deposit_answer(
         &self,
         request: &PhoneRequest,
@@ -758,10 +908,6 @@ impl LinkTransport {
         request: &PhoneRequest,
         emitted: &EmittedRequest,
     ) -> Result<Answer, ResponseError> {
-        let prompt = format!(
-            "Paste the approval response for {} (leave empty to cancel)",
-            request.describe()
-        );
         let blob = loop {
             // No prompt — the first, or any after a guided refusal —
             // once the request's answers can no longer be redeemed:
@@ -772,11 +918,9 @@ impl LinkTransport {
             // expiry — an in-time decision stays redeemable past it
             // (SPEC §4, passlane#73).
             if crate::approvals::now_secs() >= emitted.redeem_until {
-                return Err(ResponseError::Unavailable(format!(
-                    "request {}… ({}) expired before a response was pasted; re-run the command \
-                     to ask again",
-                    short(&emitted.rid),
-                    request.describe()
+                return Err(ResponseError::Unavailable(expired_message(
+                    request,
+                    emitted.exp,
                 )));
             }
             // A paste is secret material until recognized otherwise — a
@@ -784,10 +928,9 @@ impl LinkTransport {
             // zeroized: a refused paste is scrubbed on retry, a
             // verified one at scope exit, and neither lingers in freed
             // memory (the recovery prompt's own protection).
-            let Some(blob) = self.terminal.read_response(&prompt).map(Zeroizing::new) else {
-                return Err(ResponseError::Unavailable(
-                    "cancelled at the terminal: no response was given".into(),
-                ));
+            let Some(blob) = self.terminal.read_response(PASTE_PROMPT).map(Zeroizing::new)
+            else {
+                return Err(ResponseError::Unavailable(CANCELLED.into()));
             };
             if looks_like_sheet_secret(&blob) {
                 self.terminal.note(sheet_secret_guidance());
@@ -901,13 +1044,13 @@ impl LinkTransport {
                 .to_string(),
         };
         format!(
-            "That response answers request {}{}{}; this prompt waits for request {}… ({}). It \
-             was not used, and nothing was spent. Re-run the command to ask again.",
+            "That approval response answers request {}{}{}; this prompt waits for request {}… \
+             ({}). It was not used, and nothing was spent. Run the command again.",
             short(answered),
             "…",
             why,
             short(&emitted.rid),
-            request.describe()
+            request.action()
         )
     }
 
@@ -1211,6 +1354,8 @@ pub(crate) mod tests {
         link: String,
         rid: String,
         link_on_stdout: bool,
+        /// The block an interactive run prints for this request.
+        block: ApprovalBlock,
     }
 
     /// A scripted terminal. `on_show` runs when the request appears — it
@@ -1224,9 +1369,11 @@ pub(crate) mod tests {
         shown: Mutex<Vec<ShownRecord>>,
         prompts: AtomicUsize,
         /// Guidance shown between pastes (passlane#88's and #92's notes,
-        /// the held-session notices, the tips).
+        /// the held-session notices).
         notes: Mutex<Vec<String>>,
         confirmations: AtomicUsize,
+        /// The questions asked (the offer to keep the vault open).
+        questions: Mutex<Vec<String>>,
         confirm_answers: Mutex<std::collections::VecDeque<bool>>,
         /// The links offered to the clipboard (passlane#93).
         copied: Mutex<Vec<String>>,
@@ -1246,6 +1393,7 @@ pub(crate) mod tests {
                 prompts: AtomicUsize::new(0),
                 notes: Mutex::new(Vec::new()),
                 confirmations: AtomicUsize::new(0),
+                questions: Mutex::new(Vec::new()),
                 confirm_answers: Mutex::new(std::collections::VecDeque::new()),
                 copied: Mutex::new(Vec::new()),
                 on_show: Mutex::new(on_show),
@@ -1269,7 +1417,7 @@ pub(crate) mod tests {
         }
 
         /// The guidance shown between pastes (passlane#88's and #92's
-        /// notes, the held-session notices, the tips).
+        /// notes, the held-session notices).
         fn notes(&self) -> Vec<String> {
             self.notes.lock().unwrap().clone()
         }
@@ -1277,6 +1425,11 @@ pub(crate) mod tests {
         /// How many times the deposit-offer was made (passlane#77).
         fn confirmations(&self) -> usize {
             self.confirmations.load(Ordering::SeqCst)
+        }
+
+        /// The questions asked (the offer to keep the vault open).
+        fn questions(&self) -> Vec<String> {
+            self.questions.lock().unwrap().clone()
         }
 
         /// The links offered to the clipboard (passlane#93).
@@ -1292,6 +1445,7 @@ pub(crate) mod tests {
                 link: shown.link.to_string(),
                 rid: shown.rid.to_string(),
                 link_on_stdout: shown.link_on_stdout,
+                block: ApprovalBlock::new(shown, crate::approvals::now_secs()),
             };
             self.shown.lock().unwrap().push(record.clone());
             if let Some(on_show) = self.on_show.lock().unwrap().take() {
@@ -1299,7 +1453,8 @@ pub(crate) mod tests {
             }
         }
 
-        fn read_response(&self, _prompt: &str) -> Option<String> {
+        fn read_response(&self, prompt: &str) -> Option<String> {
+            assert_eq!(prompt, "Paste the approval response (empty to cancel)");
             self.prompts.fetch_add(1, Ordering::SeqCst);
             let shown = self.shown.lock().unwrap();
             (self.on_read)(
@@ -1313,7 +1468,8 @@ pub(crate) mod tests {
             self.notes.lock().unwrap().push(message.to_string());
         }
 
-        fn confirm(&self, _question: &str) -> bool {
+        fn confirm(&self, question: &str) -> bool {
+            self.questions.lock().unwrap().push(question.to_string());
             self.confirmations.fetch_add(1, Ordering::SeqCst);
             self.confirm_answers
                 .lock()
@@ -1322,8 +1478,9 @@ pub(crate) mod tests {
                 .unwrap_or(false)
         }
 
-        fn copy_link(&self, link: &str) {
+        fn copy_link(&self, link: &str) -> bool {
             self.copied.lock().unwrap().push(link.to_string());
+            true
         }
     }
 
@@ -1436,7 +1593,6 @@ pub(crate) mod tests {
                 approvals_asked: AtomicUsize::new(0),
                 session_held: std::sync::atomic::AtomicBool::new(false),
                 timed_seen: std::sync::atomic::AtomicBool::new(false),
-                tip_shown: std::sync::atomic::AtomicBool::new(false),
             };
             Self {
                 state,
@@ -1614,7 +1770,7 @@ pub(crate) mod tests {
             "the verifier's reason is carried through: {message}"
         );
         assert!(
-            message.contains("Re-run the command to ask again"),
+            message.contains("Run the command again."),
             "{message}"
         );
         // One prompt, no second chance: a malformed paste is not a reason
@@ -1656,24 +1812,22 @@ pub(crate) mod tests {
         assert_eq!(rig.terminal().prompts(), 3);
         // Each refusal was answered with the guidance, naming the phone
         // as the secret's destination — and never echoing the secret
-        // itself. The completed approval then draws the session tip
-        // (passlane#94: nothing is held, so the next command re-asks).
+        // itself. Nothing follows the completed approval.
         let notes = rig.terminal().notes();
-        assert_eq!(notes.len(), 3, "{notes:?}");
-        for note in &notes[..2] {
-            assert!(note.contains("recovery-sheet secret"), "{note}");
-            assert!(note.contains("It belongs on the phone"), "{note}");
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        for note in &notes {
+            assert!(note.contains("recovery secret"), "{note}");
+            assert!(note.contains("not an approval response"), "{note}");
+            assert!(note.contains("It belongs on your phone"), "{note}");
             assert!(
                 note.contains(
-                    "the enrollment's type-the-secret-back step, or a recovery \
-                     re-import"
+                    "where the app asks for the sheet back, or when you restore the key from \
+                     the sheet"
                 ),
                 "{note}"
             );
             assert!(
-                note.contains(
-                    "This prompt wants the response the phone app copies after you approve"
-                ),
+                note.contains("Paste the approval response the app copies after you approve"),
                 "{note}"
             );
             assert!(
@@ -1681,10 +1835,6 @@ pub(crate) mod tests {
                 "the secret is never echoed: {note}"
             );
         }
-        assert!(
-            notes[2].contains("unlock --session' holds one approval"),
-            "the completion tip: {notes:?}"
-        );
         // The refusals spent nothing: one request, consumed by the one
         // real response — the sheet pastes left it untouched.
         let pending = rig.pending();
@@ -1731,14 +1881,14 @@ pub(crate) mod tests {
         // Each was answered with the guidance naming where the link
         // goes and what this prompt wants instead.
         let notes = rig.terminal().notes();
-        assert_eq!(notes.len(), 3, "{notes:?}");
-        for note in &notes[..2] {
-            assert!(note.contains("request link"), "{note}");
-            assert!(note.contains("it goes in the phone app, not here"), "{note}");
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        for note in &notes {
+            assert!(note.contains("the approval link, not an approval response"), "{note}");
+            assert!(note.contains("The link goes to your phone"), "{note}");
             assert!(
                 note.contains(
-                    "the response the app copies after you approve (a bare base64url blob, \
-                     no URL)"
+                    "the approval response the app copies after you approve (one long run of \
+                     letters and digits, not a link)"
                 ),
                 "{note}"
             );
@@ -1819,7 +1969,7 @@ pub(crate) mod tests {
         assert!(message.contains("not accepted"), "{message}");
         assert!(message.contains("bad magic"), "{message}");
         assert!(
-            message.contains("Re-run the command to ask again"),
+            message.contains("Run the command again."),
             "{message}"
         );
         assert_eq!(
@@ -1857,23 +2007,233 @@ pub(crate) mod tests {
         assert!(looks_like_request_link("  https://example/x.html#a\n"));
     }
 
-    /// The session lesson is worded for the holder's approval screen
-    /// (passlane#94, review round 3): the app's screen has the
-    /// once/timed choice, the Phase 0 page does not — its users are
-    /// pointed at `unlock --session` instead, so neither is told to use
-    /// an option their screen does not offer.
+    /// The save block's advice is worded for the holder's approval screen
+    /// (passlane#94, review round 3): the app's screen has the choice of
+    /// a time limit, the approval page does not — its users are pointed
+    /// at `unlock --session` instead, so neither is told to use an
+    /// option their screen does not offer.
     #[test]
-    fn the_tip_and_note_follow_the_holders_approval_screen() {
-        let (mut app_pin, _page, _passkey) = mock_page();
-        app_pin.webauthn = None;
-        let page_pin = mock_page().0;
+    fn the_save_advice_follows_the_holders_approval_screen() {
         assert_eq!(
-            timed_session_tip(&app_pin),
-            "Approve with a timed session to skip re-asking while it lasts."
+            second_approval_advice(false),
+            "This command needs two approvals: one to open, one to save. To cover both with \
+             one,\nchoose a time limit when you approve the open."
         );
-        assert!(second_approval_note(&app_pin).contains("A timed approval would have bridged"));
-        assert!(timed_session_tip(&page_pin).contains("'passlane unlock --session' holds"));
-        assert!(second_approval_note(&page_pin).contains("'passlane unlock --session' would"));
+        assert_eq!(
+            second_approval_advice(true),
+            "This command needs two approvals: one to open, one to save. To cover both with \
+             one,\nrun 'passlane unlock --session' first."
+        );
+    }
+
+    /// A request as the block is built from it: an app holder, the link
+    /// shown and copied, the first approval of the run — each test
+    /// changes what it is about.
+    fn shown_for<'a>(request: &'a PhoneRequest, link: &'a str) -> Shown<'a> {
+        Shown {
+            request,
+            link,
+            rid: "0123456789abcdef0123456789abcdef",
+            exp: 1_800_000_000 + 290,
+            redeem_until: 1_800_000_000 + 590,
+            link_on_stdout: false,
+            held_by_page: false,
+            link_shown: true,
+            link_copied: true,
+            second_approval: false,
+        }
+    }
+
+    fn request_to(operation: Operation) -> PhoneRequest {
+        PhoneRequest {
+            vault_id: "work".into(),
+            vault_name: "work".into(),
+            operation,
+            challenge: [0x5a; 32],
+        }
+    }
+
+    const LINK: &str = "https://page.test/approve.html#UExBUAED";
+
+    /// The open block: the heading says what the approval is for, the
+    /// link sits under it with the clipboard notice, one sentence says
+    /// what to do, and the expiry is a local HH:MM with whole minutes.
+    /// No request id, no grace period, anywhere.
+    #[test]
+    fn the_open_block_is_a_heading_the_link_one_instruction_and_the_expiry() {
+        let request = request_to(Operation::Unlock);
+        let shown = shown_for(&request, LINK);
+        let block = ApprovalBlock::in_time_zone(&shown, 1_800_000_000, &chrono::Utc);
+        assert_eq!(
+            block,
+            ApprovalBlock {
+                heading: "Approve on your phone: open vault 'work'".into(),
+                advice: None,
+                link: Some(LINK.into()),
+                clipboard_notice: Some("Link copied to the clipboard."),
+                instruction: "Scan the code with the Passlane app, or open the link, and \
+                              approve. Then paste the response here.",
+                // 1_800_000_290 is 2027-01-15 08:04:50 UTC; 290 seconds
+                // are 5 minutes, rounded up.
+                expiry: Some("Expires 08:04 (5 min).".into()),
+            }
+        );
+        let text = format!("{block:?}");
+        assert!(!text.contains("01234567"), "no request id: {text}");
+        assert!(!text.contains("08:09"), "no grace period: {text}");
+    }
+
+    /// The save block has the same instruction; its second line appears
+    /// only when the save is the command's second approval.
+    #[test]
+    fn the_save_block_carries_the_advice_as_its_second_line() {
+        let request = request_to(Operation::Save);
+        let mut shown = shown_for(&request, LINK);
+        let block = ApprovalBlock::in_time_zone(&shown, 1_800_000_000, &chrono::Utc);
+        assert_eq!(block.heading, "Approve on your phone: save vault 'work'");
+        assert_eq!(block.advice, None);
+        assert_eq!(
+            block.instruction,
+            instruction(&Operation::Unlock, false, true),
+            "approving a save is approving an open"
+        );
+
+        shown.second_approval = true;
+        let block = ApprovalBlock::in_time_zone(&shown, 1_800_000_000, &chrono::Utc);
+        assert_eq!(block.advice, Some(second_approval_advice(false)));
+        shown.held_by_page = true;
+        let block = ApprovalBlock::in_time_zone(&shown, 1_800_000_000, &chrono::Utc);
+        assert_eq!(block.advice, Some(second_approval_advice(true)));
+    }
+
+    /// Creating the key is the one approval with more to it than
+    /// approving: its instruction is the one statement of what happens
+    /// on the phone.
+    #[test]
+    fn the_create_key_block_says_what_happens_on_the_phone() {
+        let request = request_to(Operation::EnrollKey);
+        let mut shown = shown_for(&request, LINK);
+        shown.exp = 1_800_000_000 + 900;
+        let block = ApprovalBlock::in_time_zone(&shown, 1_800_000_000, &chrono::Utc);
+        assert_eq!(
+            block.heading,
+            "Approve on your phone: create the key for vault 'work'"
+        );
+        assert_eq!(
+            block.instruction,
+            "Scan the code with the Passlane app, or open the link. The app creates the key and \
+             shows a\nrecovery sheet: save or print the sheet, then scan it back in the app. \
+             Paste the response here."
+        );
+        assert_eq!(block.expiry.as_deref(), Some("Expires 08:15 (15 min)."));
+
+        // Without the link (passlane#116 decides when), the design's
+        // wording for the app alone.
+        shown.link_shown = false;
+        let block = ApprovalBlock::in_time_zone(&shown, 1_800_000_000, &chrono::Utc);
+        assert_eq!(
+            block.instruction,
+            "Scan the code with the Passlane app. It creates the key and shows a recovery \
+             sheet:\nsave or print the sheet, then scan it back in the app. Paste the response \
+             here."
+        );
+        assert_eq!(block.link, None);
+        assert_eq!(block.clipboard_notice, None, "no link, nothing to say");
+    }
+
+    /// Without the link the open block is the design's three lines.
+    #[test]
+    fn a_block_without_the_link_is_written_for_the_app_alone() {
+        let request = request_to(Operation::Unlock);
+        let mut shown = shown_for(&request, LINK);
+        shown.link_shown = false;
+        let block = ApprovalBlock::in_time_zone(&shown, 1_800_000_000, &chrono::Utc);
+        assert_eq!(
+            block.instruction,
+            "Scan the code with the Passlane app and approve, then paste the response here."
+        );
+        assert_eq!(block.link, None);
+        assert_eq!(block.clipboard_notice, None);
+    }
+
+    /// A vault whose key is held by the approval page is approved
+    /// there: the block names the page and leads with the link.
+    #[test]
+    fn a_page_holders_block_names_the_page() {
+        let request = request_to(Operation::Unlock);
+        let mut shown = shown_for(&request, LINK);
+        shown.held_by_page = true;
+        let block = ApprovalBlock::in_time_zone(&shown, 1_800_000_000, &chrono::Utc);
+        assert_eq!(
+            block.heading,
+            "Approve on the approval page: open vault 'work'"
+        );
+        assert_eq!(
+            block.instruction,
+            "Open the link, or scan the code, and approve on the page. Then paste the response \
+             here."
+        );
+        let request = request_to(Operation::EnrollKey);
+        let mut shown = shown_for(&request, LINK);
+        shown.held_by_page = true;
+        let block = ApprovalBlock::in_time_zone(&shown, 1_800_000_000, &chrono::Utc);
+        assert_eq!(
+            block.instruction,
+            "Open the link, or scan the code. The page creates the key and shows a recovery \
+             sheet:\nsave or print the sheet, then type its secret back on the page. Paste the \
+             response here."
+        );
+    }
+
+    /// A link that could not be copied is still shown, without the
+    /// notice.
+    #[test]
+    fn the_clipboard_notice_follows_the_copy() {
+        let request = request_to(Operation::Unlock);
+        let mut shown = shown_for(&request, LINK);
+        shown.link_copied = false;
+        let block = ApprovalBlock::in_time_zone(&shown, 1_800_000_000, &chrono::Utc);
+        assert_eq!(block.link.as_deref(), Some(LINK));
+        assert_eq!(block.clipboard_notice, None);
+    }
+
+    /// The expiry is whole minutes, rounded up, with no "(s)" plural;
+    /// a request already past its time says 0.
+    #[test]
+    fn the_expiry_line_is_a_clock_time_and_whole_minutes() {
+        let now = 1_800_000_000;
+        let line = |left: u64| expiry_line(now + left, now, &chrono::Utc).unwrap();
+        assert_eq!(line(60), "Expires 08:01 (1 min).");
+        assert_eq!(line(61), "Expires 08:01 (2 min).");
+        assert_eq!(line(900), "Expires 08:15 (15 min).");
+        assert_eq!(expiry_line(now - 5, now, &chrono::Utc).unwrap(), "Expires 07:59 (0 min).");
+    }
+
+    /// The operations as the block and its messages name them.
+    #[test]
+    fn the_block_names_the_three_approvals() {
+        assert_eq!(request_to(Operation::Unlock).action(), "open vault 'work'");
+        assert_eq!(request_to(Operation::Save).action(), "save vault 'work'");
+        assert_eq!(
+            request_to(Operation::EnrollKey).action(),
+            "create the key for vault 'work'"
+        );
+    }
+
+    /// The offer after an open names the vault and the approver, not
+    /// the session agent.
+    #[test]
+    fn the_hold_offer_asks_about_keeping_the_vault_open() {
+        assert_eq!(
+            hold_offer("work", false, 60),
+            "Keep vault 'work' open for 60 minutes, so commands until then do not ask your \
+             phone?"
+        );
+        assert_eq!(
+            hold_offer("work", true, 60),
+            "Keep vault 'work' open for 60 minutes, so commands until then do not ask the \
+             approval page?"
+        );
     }
 
     #[test]
@@ -1930,7 +2290,7 @@ pub(crate) mod tests {
         assert!(rig.terminal().shown()[0].link_on_stdout);
     }
 
-    // -- passlane#94: the timed scope, the tip, the second-approval note --
+    // -- passlane#94: the timed scope and the save block's advice --
 
     /// The request policy: unlock requests offer the timed scope (the
     /// protocol's cap — the one-hour tier), save and enrollment
@@ -1991,9 +2351,9 @@ pub(crate) mod tests {
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes[0].contains("Held until"), "{notes:?}");
         assert!(notes[0].contains("do not ask the phone again"), "{notes:?}");
-        // ... and no tip: a session is live, suggesting one would nag.
+        // ... and nothing else is said.
         assert!(
-            !notes.iter().any(|n| n.contains("holds one approval in the session agent")),
+            !notes.iter().any(|n| n.contains("Tip")),
             "{notes:?}"
         );
 
@@ -2004,8 +2364,8 @@ pub(crate) mod tests {
     }
 
     /// A timed approval with nowhere to keep the answer is still used
-    /// for this command; the warning names what is missing. No tip
-    /// either: the approver already chose the timed scope.
+    /// for this command; the warning names what is missing, and is the
+    /// only thing said.
     #[test]
     fn a_timed_approval_that_cannot_be_held_still_serves_the_command() {
         let rig = Rig::new(
@@ -2028,10 +2388,7 @@ pub(crate) mod tests {
             notes[0].contains("Warning: the approval was not held"),
             "the warning names it: {notes:?}"
         );
-        assert!(
-            !notes.iter().any(|n| n.contains("holds one approval in the session agent")),
-            "no tip: the timed scope was tried, not missed: {notes:?}"
-        );
+        assert_eq!(notes.len(), 1, "the warning, nothing else: {notes:?}");
     }
 
     // -- passlane#96: the interactive hold auto-starts the agent --
@@ -2183,7 +2540,6 @@ pub(crate) mod tests {
             approvals_asked: AtomicUsize::new(0),
             session_held: std::sync::atomic::AtomicBool::new(false),
             timed_seen: std::sync::atomic::AtomicBool::new(false),
-            tip_shown: std::sync::atomic::AtomicBool::new(false),
         };
         let request = PhoneRequest {
             vault_id: "work".into(),
@@ -2313,7 +2669,6 @@ pub(crate) mod tests {
                 approvals_asked: AtomicUsize::new(0),
                 session_held: std::sync::atomic::AtomicBool::new(false),
                 timed_seen: std::sync::atomic::AtomicBool::new(false),
-                tip_shown: std::sync::atomic::AtomicBool::new(false),
             };
             let answer = transport
                 .respond(&PhoneRequest {
@@ -2335,75 +2690,53 @@ pub(crate) mod tests {
         }
     }
 
-    /// The tip: an approval completes, nothing is held, the next
-    /// command will re-ask — the once-tapper is told the timed scope
-    /// exists, once per run.
+    /// No tip line follows an approval, whatever was or was not held:
+    /// the advice has one place, the second line of a save block.
     #[test]
-    fn an_approval_completing_with_nothing_held_suggests_the_timed_scope_once() {
+    fn an_approval_completing_with_nothing_held_draws_no_tip() {
         let rig = Rig::new(
             true,
             false,
             pasting(|keys, shown| Some(page_answer(keys, shown, Some(ANSWER)))),
         );
         rig.ask(Operation::Unlock).unwrap();
-        let notes = rig.terminal().notes();
-        assert!(
-            notes.iter().any(|n| n == "Tip: 'passlane unlock --session' holds one approval in \
-                                    the session agent, so commands until it expires do not ask \
-                                    again."),
-            "the tip appears: {notes:?}"
-        );
-
-        // Once per run: the run's second approval completes and does not
-        // draw a second tip.
         rig.ask(Operation::Save).unwrap();
         let notes = rig.terminal().notes();
-        assert_eq!(
-            notes
-                .iter()
-                .filter(|n| n.contains("unlock --session' holds one approval"))
-                .count(),
-            1,
-            "one tip per run: {notes:?}"
-        );
+        assert!(notes.is_empty(), "nothing after an approval: {notes:?}");
     }
 
-    /// A declined deposit-offer leaves nothing held, so the tip still
-    /// teaches — the person who just declined a hold for THIS approval
-    /// is the one the tip is for: the next approval can be timed at the
-    /// phone, where the choice is theirs.
+    /// A declined offer leaves nothing held, and still nothing is said
+    /// after it. The offer asks about the vault, in the block's terms.
     #[test]
-    fn a_declined_offer_still_draws_the_tip() {
+    fn a_declined_offer_draws_no_tip() {
         let rig = Rig::new(true, true, holding(false));
         rig.ask(Operation::Unlock).unwrap();
         assert_eq!(rig.terminal().confirmations(), 1, "the offer was made");
-        let notes = rig.terminal().notes();
-        assert!(
-            notes.iter().any(|n| n.contains("unlock --session' holds one approval")),
-            "nothing held, so the tip appears: {notes:?}"
+        assert_eq!(
+            rig.terminal().questions(),
+            ["Keep vault 'work' open for 60 minutes, so commands until then do not ask the \
+              approval page?"]
         );
+        let notes = rig.terminal().notes();
+        assert!(notes.is_empty(), "{notes:?}");
     }
 
-    /// An accepted offer holds a session: the tip must not appear — a
-    /// suggestion while a session is live would only nag.
+    /// An accepted offer holds a session: the held-until notice is the
+    /// only thing said.
     #[test]
-    fn an_accepted_offer_holds_a_session_and_draws_no_tip() {
+    fn an_accepted_offer_holds_a_session_and_says_only_so() {
         let rig = Rig::new(true, true, holding(true));
         rig.ask(Operation::Unlock).unwrap();
         let notes = rig.terminal().notes();
         assert_eq!(notes.len(), 1, "the held-until notice, nothing else: {notes:?}");
         assert!(notes[0].contains("Held until"), "{notes:?}");
-        assert!(
-            !notes.iter().any(|n| n.contains("holds one approval in the session agent")),
-            "a session is live: no tip: {notes:?}"
-        );
     }
 
     /// An answer served by a live session never even reaches the
-    /// approval flow — no request, so no tip. (An agent-held answer
+    /// approval flow — no request, no block. (An agent-held answer
     /// consuming into this command is the "session is live" case.)
     #[test]
-    fn a_session_served_answer_draws_no_tip_and_no_request() {
+    fn a_session_served_answer_draws_no_block() {
         let prompts = Arc::new(AtomicUsize::new(0));
         let rig = Rig::new(
             true,
@@ -2425,40 +2758,47 @@ pub(crate) mod tests {
         let answer = rig.ask(Operation::Unlock).unwrap();
         assert_eq!(answer.origin, AnswerOrigin::SessionAgent);
         assert!(rig.terminal().shown().is_empty(), "no request went out");
-        assert!(
-            rig.terminal().notes().is_empty(),
-            "no approval completed here: no tip"
-        );
+        assert!(rig.terminal().notes().is_empty(), "and nothing was said");
     }
 
-    /// The note under a run's second approval (the save after the
-    /// unlock): the moment the double-ask is felt, the lesson is given.
+    /// The second line of a run's second block (the save after the
+    /// open): the moment the double-ask is felt, the advice is given —
+    /// inside the block, under its heading, not as a note after it.
     #[test]
-    fn a_second_approval_in_one_run_notes_what_a_timed_approval_bridges() {
+    fn a_second_approval_in_one_run_says_how_one_approval_covers_both() {
         let rig = Rig::new(
             true,
             false,
             pasting(|keys, shown| Some(page_answer(keys, shown, Some(ANSWER)))),
         );
         rig.ask(Operation::Unlock).unwrap();
-        let after_unlock = rig.terminal().notes().len();
-
-        // The save after the unlock: the note appears alongside the
-        // request, before the paste prompt. (The tip already fired at
-        // the unlock's completion — once per run.)
         rig.ask(Operation::Save).unwrap();
+        let shown = rig.terminal().shown();
+        assert_eq!(shown[0].block.advice, None, "the open is the first approval");
+        assert_eq!(
+            shown[1].block.heading,
+            "Approve on the approval page: save vault 'work'"
+        );
+        // The rig's holder is the approval page, which has no choice of
+        // a time limit to point at.
+        assert_eq!(shown[1].block.advice, Some(second_approval_advice(true)));
         let notes = rig.terminal().notes();
-        assert_eq!(notes.len(), after_unlock + 1, "just the note: {notes:?}");
-        assert!(
-            notes
-                .iter()
-                .any(|n| n.contains("second approval in one command (the save after the unlock)")),
-            "the note names the moment: {notes:?}"
-        );
-        assert!(
-            notes.iter().any(|n| n.contains("would have held the unlock's approval")),
-            "it says what a timed approval bridges: {notes:?}"
-        );
+        assert!(notes.is_empty(), "the advice is in the block: {notes:?}");
+    }
+
+    /// Without a terminal nobody reads a block: a later request of the
+    /// same run carries no advice, and nothing is copied.
+    #[test]
+    fn a_run_without_a_terminal_gets_no_advice() {
+        let rig = Rig::new(false, false, pasting(|_, _| None));
+        // An open without a terminal exits with guidance, every time.
+        assert!(rig.ask(Operation::Unlock).is_err());
+        assert!(rig.ask(Operation::Unlock).is_err());
+        let shown = rig.terminal().shown();
+        assert_eq!(shown.len(), 2);
+        assert!(shown.iter().all(|s| s.link_on_stdout), "{shown:?}");
+        assert!(shown.iter().all(|s| s.block.advice.is_none()), "{shown:?}");
+        assert!(rig.terminal().copied_links().is_empty());
     }
 
     /// When the unlock rode a session, the save is the run's FIRST ask
@@ -2466,7 +2806,7 @@ pub(crate) mod tests {
     /// the acceptance asks for: with a session live, one command is
     /// one approval.
     #[test]
-    fn no_second_approval_note_when_the_unlock_rode_a_session() {
+    fn no_advice_when_the_unlock_rode_a_session() {
         let rig = Rig::new(
             true,
             true,
@@ -2486,29 +2826,21 @@ pub(crate) mod tests {
         // The save — a fresh challenge the session cannot hold — is
         // this transport's first ask, and no note appears.
         rig.ask(Operation::Save).unwrap();
+        let shown = rig.terminal().shown();
+        assert_eq!(shown.len(), 1, "one request, the save's");
+        assert_eq!(
+            shown[0].block.advice, None,
+            "the save was the first ask of this run"
+        );
         let notes = rig.terminal().notes();
-        assert!(
-            !notes
-                .iter()
-                .any(|n| n.contains("second approval in one command")),
-            "the save was the first ask of this run: {notes:?}"
-        );
-        // The tip appears (the save's answer held nothing) — the next
-        // unlock is what a timed approval would spare.
-        assert!(
-            notes.iter().any(|n| n.contains("unlock --session' holds one approval")),
-            "nothing held after the save: {notes:?}"
-        );
+        assert!(notes.is_empty(), "and nothing is said after it: {notes:?}");
     }
 
     /// When the unlock rode a live **timed** session, the save is the
-    /// run's first ask — no second-approval note. The save rotates the
-    /// KDF seed, though, so the session (keyed to the old one) can no
-    /// longer spare the next unlock: the tip fires — nothing else will
-    /// (passlane#94, review round 2: a session that cannot serve the
-    /// next challenge is not "live" in the sense that matters).
+    /// run's first ask — its block carries no advice, and nothing is
+    /// said after it.
     #[test]
-    fn a_served_timed_session_keeps_the_note_quiet_but_the_save_stales_it() {
+    fn a_served_timed_session_keeps_the_advice_quiet() {
         let rig = Rig::new(
             true,
             true,
@@ -2534,16 +2866,64 @@ pub(crate) mod tests {
         // The save — a fresh challenge the session cannot hold — is
         // this transport's first ask, so the note stays quiet.
         rig.ask(Operation::Save).unwrap();
-        let notes = rig.terminal().notes();
-        assert!(
-            !notes
-                .iter()
-                .any(|n| n.contains("second approval in one command")),
-            "the save was the first ask of this run: {notes:?}"
+        let shown = rig.terminal().shown();
+        assert_eq!(shown.len(), 1, "one request, the save's");
+        assert_eq!(
+            shown[0].block.advice, None,
+            "the save was the first ask of this run"
         );
-        assert!(
-            notes.iter().any(|n| n.contains("unlock --session' holds one approval")),
-            "the save rotated the seed: the next unlock re-asks: {notes:?}"
+        let notes = rig.terminal().notes();
+        assert!(notes.is_empty(), "and nothing is said after it: {notes:?}");
+    }
+
+    /// An approval that can no longer be given says for what and since
+    /// when, in the block's terms, and what to do.
+    #[test]
+    fn an_expired_approval_names_what_it_was_for_and_when_it_expired() {
+        let request = request_to(Operation::Unlock);
+        let exp = 1_800_000_290;
+        let at = clock_time(exp, &chrono::Local).unwrap();
+        assert_eq!(at.len(), 5, "HH:MM: {at}");
+        assert_eq!(
+            expired_message(&request, exp),
+            format!("The approval for open vault 'work' expired at {at}. Run the command again.")
+        );
+        assert_eq!(clock_time(exp, &chrono::Utc).unwrap(), "08:04");
+    }
+
+    /// A request whose answers can no longer be redeemed is not
+    /// prompted for at all: the command ends with the expiry message.
+    #[test]
+    fn interactive_an_expired_request_is_not_prompted_for() {
+        let rig = Rig::new(true, false, pasting(|_, _| None));
+        let request = request_to(Operation::Save);
+        let now = crate::approvals::now_secs();
+        let emitted = EmittedRequest {
+            rid: "0123456789abcdef0123456789abcdef".into(),
+            link: LINK.into(),
+            envelope: String::new(),
+            exp: now - 301,
+            redeem_until: now - 1,
+        };
+        let err = rig
+            .transport
+            .answered_at_the_terminal(&request, &emitted)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            ResponseError::Unavailable(expired_message(&request, emitted.exp))
+        );
+        assert!(err.to_string().starts_with("The approval for save vault 'work' expired at "));
+        assert_eq!(rig.terminal().prompts(), 0, "nothing was asked");
+    }
+
+    #[test]
+    fn interactive_a_cancelled_paste_says_so_in_one_sentence() {
+        let rig = Rig::new(true, false, pasting(|_, _| None));
+        let err = rig.ask(Operation::Unlock).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "The approval was cancelled: nothing was pasted."
         );
     }
 
@@ -2606,11 +2986,11 @@ pub(crate) mod tests {
             "says what state the answered request is in: {message}"
         );
         assert!(
-            message.contains(&format!("saving vault '{}'", pending[1].vault)),
+            message.contains(&format!("save vault '{}'", pending[1].vault)),
             "says what the prompt waits for: {message}"
         );
         assert!(
-            message.contains("Re-run the command to ask again"),
+            message.contains("Run the command again."),
             "{message}"
         );
         assert_eq!(
@@ -2668,7 +3048,7 @@ pub(crate) mod tests {
             "names the request the prompt waits for: {message}"
         );
         assert!(
-            message.contains("Re-run the command to ask again"),
+            message.contains("Run the command again."),
             "{message}"
         );
         assert_eq!(
@@ -2716,7 +3096,7 @@ pub(crate) mod tests {
             "right request, dead blob: {message}"
         );
         assert!(
-            message.contains("Re-run the command to ask again"),
+            message.contains("Run the command again."),
             "{message}"
         );
         assert_eq!(rig.terminal().prompts(), 1);
@@ -2903,7 +3283,6 @@ pub(crate) mod tests {
             approvals_asked: AtomicUsize::new(0),
             session_held: std::sync::atomic::AtomicBool::new(false),
             timed_seen: std::sync::atomic::AtomicBool::new(false),
-            tip_shown: std::sync::atomic::AtomicBool::new(false),
         };
         let err = transport
             .respond(&PhoneRequest {
@@ -3155,7 +3534,6 @@ pub(crate) mod tests {
             approvals_asked: AtomicUsize::new(0),
             session_held: std::sync::atomic::AtomicBool::new(false),
             timed_seen: std::sync::atomic::AtomicBool::new(false),
-            tip_shown: std::sync::atomic::AtomicBool::new(false),
         };
         let answer = transport
             .respond(&PhoneRequest {

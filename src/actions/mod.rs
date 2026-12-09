@@ -726,15 +726,22 @@ fn with_clipboard(f: impl FnOnce(&mut Clipboard)) {
 ///   printed link is still there; a failure warning would only be
 ///   noise next to it.
 pub(crate) fn copy_approval_link(link: &str) {
+    if copy_approval_link_quietly(link) {
+        eprintln!("Approval link copied to the clipboard.");
+    }
+}
+
+/// [`copy_approval_link`] without its notice, for a caller that says so
+/// itself, where the link is printed (the approval block). Returns
+/// whether the link is on the clipboard.
+pub(crate) fn copy_approval_link_quietly(link: &str) -> bool {
     use std::io::IsTerminal;
     if !std::io::stdin().is_terminal() {
-        return;
+        return false;
     }
     let mut copied = false;
     with_clipboard(|ctx| copied = ctx.set_text(link).is_ok());
-    if copied {
-        eprintln!("Approval link copied to the clipboard.");
-    }
+    copied
 }
 
 /// Clear the clipboard, but only if it still holds exactly `expected`
