@@ -475,9 +475,12 @@ pub(crate) struct SetupSummary {
 /// registry again: the file is no longer the vault that was added (see
 /// [`enroll_created_vault`]).
 ///
-/// **A vault file is never without its registry entry.** The new vault
-/// is added to the registry, password-only, the moment its file is
-/// written, and a factor added afterwards is recorded on that entry. So
+/// **A vault file is not left without its registry entry.** The new
+/// vault is added to the registry, password-only, the moment its file
+/// is written — the two writes follow each other with no question, no
+/// device and no network between them, which leaves only a process
+/// killed in that instant to separate them — and a factor added
+/// afterwards is recorded on that entry. So
 /// whatever ends the command at the factor step — Ctrl+C or Esc at the
 /// question or a prompt behind it, an error, a closed terminal — the
 /// vault is there, complete, opening with the master password and
@@ -991,7 +994,7 @@ fn link_transport(
 /// in an error.
 pub(crate) enum Enrollment {
     /// The vault now needs the phone, and the registry entry is written.
-    Done(PhoneKeyConfig),
+    Done(#[cfg_attr(not(test), allow(dead_code))] PhoneKeyConfig),
     /// The key was not created — the approval was refused, expired or
     /// cancelled — and the file is the very file the enrollment started
     /// from: it carries the same KDF seed, so nothing has written it
@@ -1032,10 +1035,14 @@ pub(crate) enum Enrollment {
 ///   opens the file is not taken as proof of this: another vault with
 ///   the same password, put there by a sync client, would open too, and
 ///   a second attempt would re-key it.
-/// - The seed differs but the file opens with the master password alone:
-///   [`Enrollment::Rewritten`] — the rolled-back re-key.
-/// - Neither: the file changed while the approval was pending, or the
-///   re-key could not be rolled back. That is the error. The file is
+/// - The seed differs, the file opens with the master password alone,
+///   and the enrollment had got as far as the registry write (which it
+///   reaches only after the vault opened with the phone's answer):
+///   [`Enrollment::Rewritten`] — this run's re-key, rolled back.
+/// - Anything else: the file changed while the approval was pending —
+///   a replacement that happens to open with the same master password
+///   included — or the re-key could not be rolled back. That is the
+///   error. The file is
 ///   left in place, never deleted — it is not known to be ours any more
 ///   — and the error says what stands where.
 pub(crate) fn enroll_created_vault(
@@ -1047,8 +1054,16 @@ pub(crate) fn enroll_created_vault(
     record: &dyn Fn(Option<PhoneKeyConfig>) -> Result<(), Error>,
 ) -> Result<Enrollment, Error> {
     let started_from = crate::phone_key::kdf_seed::read_kdf_seed(&config.path)?;
+    // The registry write is asked for only once the vault opens with the
+    // phone's answer: that it was reached proves the re-key was this
+    // run's own write.
+    let re_keyed = std::cell::Cell::new(false);
+    let recording = |entry: Option<PhoneKeyConfig>| {
+        re_keyed.set(true);
+        record(entry)
+    };
     let failure = match crate::actions::hwkey::enroll_and_record(
-        config, password, vault, holder_kid, source, record,
+        config, password, vault, holder_kid, source, &recording,
     ) {
         Ok(enrolled) => return Ok(Enrollment::Done(enrolled)),
         Err(e) => e,
@@ -1061,7 +1076,17 @@ pub(crate) fn enroll_created_vault(
             *vault = as_written;
             Ok(Enrollment::Unchanged(failure))
         }
-        Ok(_) => Ok(Enrollment::Rewritten(failure)),
+        Ok(_) if re_keyed.get() => Ok(Enrollment::Rewritten(failure)),
+        // Another seed, and no re-key of this run that got as far as the
+        // registry: the file cannot be told from one put there by
+        // something else, whatever password opens it.
+        Ok(_) => Err(Error::new(&format!(
+            "{} Nothing was registered, so the vault is not set up. The file at {} was left in \
+             place: it is not the file this command wrote any more (it was written again while \
+             the key was being created), so it is not added as a vault, and it was not removed. \
+             If it is a vault of yours, add it with 'passlane vault add' (choose 'Existing').",
+            failure.message, config.path,
+        ))),
         Err(_) => Err(Error::new(&format!(
             "{} Nothing was registered, so the vault is not set up. The file at {} was left in \
              place: it does not open with the master password alone any more (the message above \
@@ -2355,6 +2380,37 @@ mod tests {
     }
 
     #[test]
+    fn a_same_password_replacement_during_the_key_creation_is_taken_out_too() {
+        // The replacement opens with the very master password the setup
+        // asked for; it is still not the vault that was added.
+        let dir = tempfile::tempdir().unwrap();
+        let replacement = dir.path().join("replacement.kdbx");
+        KeepassVault::new(replacement.to_str().unwrap(), "master-pw", None, None).unwrap();
+        let env = Scripted::new(dir.path(), false, &[SecondFactor::Phone]);
+        let replacing = Arc::new(ReplacingDuringApproval {
+            replacement,
+            target: env.location.clone(),
+            inner: Arc::new(MockPhone::new(&SECRET)),
+        });
+        let env = env.with_phone(Ok(SetupPhone {
+            label: "iPhone".to_string(),
+            holder_kid: KID.to_string(),
+            source: replacing,
+        }));
+
+        let err = run_setup(Some("work".to_string()), &env).unwrap_err();
+
+        assert!(
+            err.message
+                .contains("not the file this command wrote any more"),
+            "{}",
+            err.message
+        );
+        assert!(env.recorded().is_empty(), "the entry is gone");
+        assert!(KeepassVault::open("master-pw", &env.location, None, None).is_ok());
+    }
+
+    #[test]
     fn a_same_password_replacement_is_not_taken_for_the_written_file() {
         // A sync client puts another vault at the path while the approval
         // is pending — one that happens to open with the same master
@@ -2387,12 +2443,17 @@ mod tests {
             KID.to_string(),
             replacing,
             &|_| panic!("nothing may be recorded for a replaced file"),
-        )
-        .unwrap();
+        );
 
+        // Neither 'unchanged' nor a rollback of this run: an error, so the
+        // caller takes the vault's entry out again.
+        let message = match outcome {
+            Err(e) => e.message,
+            Ok(_) => panic!("a same-password replacement is not this run's file"),
+        };
         assert!(
-            matches!(outcome, Enrollment::Rewritten(_)),
-            "a file with another seed is not the unchanged file"
+            message.contains("not the file this command wrote any more"),
+            "{message}"
         );
         // The replacement was not saved over: its entry is still there.
         let after = KeepassVault::open("master-pw", path_str, None, None).unwrap();
