@@ -1,0 +1,1073 @@
+# Phone-first CLI flows
+
+Design for issue #111. Status: **proposal** — nothing here is implemented. The implementation
+issues in [section 11](#11-implementation-issues) are filed once the design is agreed.
+
+## 1. Summary
+
+The flows that involve the phone (`vault add`, `init`, `hwkey add --phone`, and the approval
+prompt on every open and save of a phone-keyed vault) are rewritten around two decisions:
+
+- **The phone is the default approval device.** The text is written for someone holding the
+  Passlane app.
+- **The approval web page is behind options.** By default the CLI shows the QR code for the app.
+  The `https://…/approve.html#…` link is printed only when asked for (`--link`), when the QR code
+  cannot be shown, or when the vault's key is held by the approval page.
+
+What changes for the person at the terminal:
+
+| | Today | Proposed |
+|---|---|---|
+| Lines of text around the QR code | 6, plus the link (about 830 characters) | 3 |
+| Times the enrollment is explained before one approval | 3 | 1, at the QR code |
+| Approval link | always printed and copied to the clipboard | only with `--link`, or as a fallback |
+| QR code off | not possible | `--no-qr` |
+| Visual structure | none | section headings, one emphasised action line, distinct warnings |
+| Paths with `\ `, quotes | rejected | accepted |
+
+The observations about today's behaviour come from reading the code at `77df467` and from running
+the built CLI in a pseudo-terminal against scratch state ([section 10](#10-beforeafter-transcripts)).
+
+## 2. Wording rules
+
+One term per thing, used in every message of these flows.
+
+| Say | For | Instead of |
+|---|---|---|
+| **your phone**, or its name in quotes (`'iPhone'`) when several are paired | the device with the Passlane app | pinned approver, approver, holder, "the device that holds the key" |
+| **paired** | a phone this computer knows | pinned |
+| **phone-held key** (in names and headings), **the key on your phone** (in sentences) | the vault's second factor on the phone | virtual key, challenge-response factor |
+| **approve**, **approval** | one answer from the phone | request, `request 1e64b0eb…` |
+| **approval response** | the text pasted back into the terminal | blob, response blob |
+| **open**, **save**, **create the key for** | the three things an approval is for | opening / unlock, saving, creating / enrolling / enroll the phone-held key for |
+| **recovery sheet** | the printed or saved copy of the key | backed-up HMAC-SHA1 secret, slot secret |
+| **recovery secret** | the 40 characters on the recovery sheet | HMAC-SHA1 secret (hex) |
+| **the vault now needs your phone** | the result of adding the key | re-keys the vault, enrolled |
+| **keep the vault open for N minutes** | one approval covering later commands | timed session, "holds one approval in the session agent" |
+| **expires HH:MM (N min)** | the time to approve by | "expires at 17:43:05 (in about 15 minute(s))" |
+
+Rules:
+
+1. Say each thing once, at the step it belongs to.
+2. A question is a question. Explanations go in the help line under the prompt, which inquire
+   removes when the prompt is answered.
+3. One line tells the person what to do next. It is the only emphasised line on screen.
+4. Request ids, the session agent, seeds and file names of internal state appear only in
+   no-terminal output and error messages, where a script or a person debugging needs them.
+5. Sentences end with a full stop. Times are local `HH:MM`. No "(s)" plurals.
+
+"Enroll" stays in command names and their help (`hwkey add`, `approvals enroll`), which this design
+does not rename.
+
+## 3. The approval block
+
+One layout for every flow. It is printed by one function today (`RealTerminal::show` in
+`src/phone_key/transport.rs`), and stays that way.
+
+**Open** (every command that reads a phone-keyed vault):
+
+```
+Approve on your phone: open vault 'work'
+
+    (QR code)
+
+Scan the code with the Passlane app and approve, then paste the response here.
+Expires 08:03 (5 min).
+> Paste the approval response (empty to cancel) [input is not shown]:
+Received 1007 characters.
+```
+
+**Save** (the second approval of a command that writes):
+
+```
+Approve on your phone: save vault 'work'
+This command needs two approvals: one to open, one to save. To cover both with one,
+choose a time limit when you approve the open.
+
+    (QR code)
+…
+```
+
+**Create the key** (`vault add`, `init`, `hwkey add --phone`):
+
+```
+Approve on your phone: create the key for vault 'work'
+
+    (QR code)
+
+Scan the code with the Passlane app. It creates the key and shows a recovery sheet:
+save or print the sheet, then scan it back in the app. Paste the response here.
+Expires 08:13 (15 min).
+> Paste the approval response (empty to cancel) [input is not shown]:
+```
+
+Decisions:
+
+| Element | Today | Proposed |
+|---|---|---|
+| Heading | `Approval needed to opening vault 'work' (request 3c75ad75…): <link>` | `Approve on your phone: open vault 'work'`, emphasised |
+| Link | always, on the heading line | not printed ([section 4](#4-the-web-page-path)) |
+| Instruction | "Scan the QR code with the device that holds the key for vault 'work' (or open the link there), approve the request, and paste the response below." | one sentence, written for the app |
+| Expiry | "The request expires at 08:03:27 (in about 5 minute(s))." | `Expires 08:03 (5 min).` |
+| Grace period | "An answer approved in time is accepted until 08:08:27 even if it arrives later." | **dropped from the block.** The time appears only in the message for a request that expired: `The approval for open vault 'work' expired at 08:03. Run the command again.` |
+| Request id | in the heading | **dropped from the block.** Kept in no-terminal output and in errors, where `passlane approve` and `passlane approvals pending` use it |
+| Clipboard notice | "Approval link copied to the clipboard." | only with the link ([section 4](#4-the-web-page-path)) |
+| Paste prompt | "Paste the approval response for opening vault 'work' (leave empty to cancel)" | `Paste the approval response (empty to cancel)`; the heading already says what for |
+| `Received N characters.` | kept | kept, dimmed |
+| Tip after the approval | "Approve with a timed session to skip re-asking while it lasts." after every once-only approval, enrollment and save included | **dropped as a separate line.** The advice moves to the two places it can be acted on: the second line of a save block (above), and the closing summary of an enrollment |
+| Second-approval note | printed after the block, before the prompt | the second line of the save block |
+
+No new `--verbose` option is introduced for the grace period or the request id.
+
+The hold offer after an open (`Hold this approval in the session agent for 60 minutes, so commands
+until then do not ask the phone again?`) keeps its place and default. Its text becomes
+`Keep vault 'work' open for 60 minutes, so commands until then do not ask your phone?`
+
+A cancelled paste ends the command with `The approval was cancelled: nothing was pasted.` Today it reads
+`External challenge-response failed: cancelled at the terminal: no response was given`; the
+`External challenge-response failed:` prefix comes from keepass-ng and is removed from every message
+of the phone transport.
+
+The messages that guide a wrong paste (a recovery secret or a request link pasted at the prompt)
+keep their meaning and are reworded to the terms in section 2.
+
+## 4. The web-page path
+
+### Options
+
+Two global options, declared like `--vault` (usable with every command), each with an environment
+variable:
+
+| Option | Environment variable | Effect |
+|---|---|---|
+| `--link` | `PASSLANE_APPROVAL_LINK=1` | Also print the approval link, on its own line under the heading, and copy it to the clipboard. For approving on the web page. |
+| `--no-qr` | `PASSLANE_NO_QR=1` | Do not draw the QR code. The link is printed instead (not copied unless `--link` is also given). |
+
+The variables accept `1`, `true`, `yes` and `on` (any case), the same values
+`PASSLANE_AGENT_AUTOSTART` already reads. The option wins over the variable.
+
+With `--link`:
+
+```
+Approve on your phone: open vault 'work'
+https://approve.example/approve.html#UExBUAED… (about 830 characters)
+Link copied to the clipboard.
+
+    (QR code)
+
+Scan the code with the Passlane app, or open the link, and approve. Then paste the response here.
+Expires 08:03 (5 min).
+> Paste the approval response (empty to cancel) [input is not shown]:
+```
+
+There is no existing way to turn the QR code or the link off: no option, no environment variable,
+no terminal-width check. `--page <URL>` and `PASSLANE_APPROVAL_PAGE` choose *which* page a pairing
+link points at and are unchanged.
+
+### What is shown when
+
+| Situation | QR code | Link | Clipboard |
+|---|---|---|---|
+| Terminal, key on a phone (the default) | yes | no | no |
+| `--link` | yes | yes | yes |
+| `--no-qr` | no | yes | no |
+| `--link --no-qr` | no | yes | yes |
+| The vault's key is held by the approval page, not the app | yes | yes | yes |
+| Terminal narrower than the QR code | no; one line says why | yes | no |
+| stderr is not a terminal (redirected) | no | yes | no |
+| stdin is not a terminal (scripts, agents) | only if stderr is a terminal | yes, on stdout, as today | no |
+
+Notes:
+
+- **Narrow terminal.** The QR code for a request is about 105 columns wide and 55 rows tall. When
+  the terminal is narrower, a wrapped code cannot be scanned, so it is not drawn:
+  `The terminal is 80 columns wide and the QR code needs 105. Widen the window and run the command
+  again, or open this link:` followed by the link. The fallback is automatic so that nobody is
+  stuck in the middle of `vault add`.
+- **Approval-page holders.** A vault whose key was created on the approval page can only be
+  approved there, so its link is shown without `--link`.
+- **No terminal.** Unchanged in substance: the link is on stdout, as one whitespace-separated word,
+  on a line that also carries the request id; the command then exits with guidance or waits for the
+  session agent. What changes is that the QR code is no longer written to a stderr that nobody can
+  see, and the instruction "paste the response below" is not printed where there is no prompt.
+- **Pairing** (`approvals pair`, and pairing inside `vault add`) follows the same table: QR code by
+  default, link with `--link` or as a fallback. `approvals enroll` is the page's own pairing
+  command and always prints its link. `approvals link <request>` exists to print a link and is
+  unchanged.
+- **Session agent, agent-held answers.** Unaffected. A held answer opens the vault with no block at
+  all, as today.
+
+## 5. `vault add` and `init`
+
+Both already run the same function (`setup_vault` in `src/actions/vault.rs`). The design changes
+the order, the texts and the ending.
+
+### Step order
+
+The same order for a new and an existing vault:
+
+| # | Section | Prompt | Notes |
+|---|---|---|---|
+| 1 | Vault | `Name:` | skipped when given on the command line |
+| 2 | | `Create a new vault or add an existing one?` — `New` / `Existing` | |
+| 3 | | `Location:` | [section 8](#8-input-handling) |
+| 4 | Protection | `Master password:` (new: then `Repeat master password:`) | |
+| 5 | | `Keyfile (optional):` | |
+| 6 | | New: `Second factor:` — `Phone` / `Hardware key` / `None`. Existing: `Second factor this vault opens with:` — `None` / `Phone` / `Hardware key` | the option labels are the same in both |
+| 7 | | Phone: pair if no phone is paired, then the approval block. Hardware key: slot, then touch | the new vault's file is written before this step |
+| 8 | Finish | `Make 'work' the active vault?` | |
+| 9 | | `Store the master password in the keychain?` | |
+| 10 | | closing summary | |
+
+What moves, and why:
+
+- **The master password comes before the second factor** in both branches. Today a new vault asks
+  for the factor first and an existing vault for the password first.
+- **Nothing is explained ahead of time.** Today three paragraphs about the phone print between the
+  factor question and the password prompts. The one explanation now sits in the approval block
+  (section 3).
+- **Choosing a factor that cannot be used re-asks the question** instead of ending the command: no
+  hardware key connected, or pairing cancelled. The answers given so far are kept. For a new vault
+  the choice `None` is then still available, and the closing summary says how to add the phone
+  later (`passlane hwkey add --phone`).
+- **The phone's name is stated in half a line**, under the factor answer: `Using your phone
+  'iPhone'.` With several phones paired the existing question stays, as `Which phone?`
+
+### Prompt texts
+
+| Today | Proposed prompt | Help line under the prompt |
+|---|---|---|
+| Enter a name for the vault | `Name:` | A short name like 'personal' or 'work'. You pick the vault with --vault <name>. |
+| Do you want to create a new vault or open an existing one? | `Create a new vault or add an existing one?` | |
+| Enter vault location | `Location:` | A file path, or a folder to put <name>.kdbx in. A synced folder (iCloud Drive, Dropbox) makes the vault available on your phone. |
+| Enter path to existing vault file | `Location:` | The .kdbx file to add. |
+| Please enter new master password / Retype new master password | `Master password:` / `Repeat master password:` | |
+| Please enter master password of the vault at <path> | `Master password:` | |
+| Enter location for the Keyfile to encrypt the vaults with, or leave empty to not use a keyfile | `Keyfile (optional):` | Leave empty for no keyfile. A keyfile is a second secret stored as a file; create one with KeePassXC. |
+| Protect the vault with a second factor? | `Second factor:` | Phone: your phone approves every open and save. Hardware key: a YubiKey you touch on every open and save. |
+| Does this vault require a second factor to open? | `Second factor this vault opens with:` | What the vault was protected with when it was created. |
+| Store master password in keychain? You can also save it later using the 'unlock' command. | `Store the master password in the keychain?` | You can do this later with 'passlane unlock'. |
+
+The option labels `Phone (approve on your phone)`, `Phone-held key` and `Hardware key (e.g. a
+YubiKey)` become `Phone`, `Hardware key` and `None` in both questions.
+
+### Closing summary
+
+One block, the action's result on stdout. Its first line keeps the words `Vault '<name>' added.`
+
+```
+Vault 'work' added.
+
+  Location       ~/Dropbox/work.kdbx
+  Opens with     master password and your phone 'iPhone'
+  Active vault   no — use --vault work, or 'passlane vault use work'
+  Keychain       master password not stored — 'passlane unlock' stores it
+
+! Keep the recovery sheet offline. Without your phone it is the only way into this vault
+  ('passlane hwkey remove --secret').
+```
+
+The warning appears only for a vault with a second factor (the hardware-key variant names the
+slot's secret instead of the sheet).
+
+`init` prints the same block and one more line: `Passlane is set up. 'passlane add' stores your
+first entry.`
+
+## 6. Enrollment
+
+`hwkey add --phone` and the phone step of `vault add` / `init` print the same three things:
+
+1. `Using your phone 'iPhone'.` (or the pairing, or `Which phone?`)
+2. The "create the key" approval block of section 3. Its instruction is the one statement of what
+   happens on the phone: the app creates the key, shows the recovery sheet, and wants it scanned
+   back.
+3. One closing statement:
+
+   ```
+   Vault 'work' now needs your phone 'iPhone' to open and save.
+   ! Keep the recovery sheet offline. Without your phone it is the only way into this vault
+     ('passlane hwkey remove --secret').
+   Tip: choose a time limit when you approve, and commands in that time do not ask again.
+   ```
+
+   In `vault add` the first two lines are part of the closing summary instead, so they are not said
+   twice.
+
+Removed: "The pinned approver 'iPhone' will hold the key for this vault.", "Asking 'iPhone' to
+create the key…", "This enrollment needs one approval from that device…", and the paragraph
+"Every open and save of vault … now asks the phone holding its key (held by 'iPhone', since
+2026-12-08)…". The sentence "Paste only the response the terminal is waiting for; a response from
+an earlier request is refused" moves into the error a stale response already gets.
+
+In `hwkey add --phone` the master-password prompt stays where it is (first), since nothing is
+explained before it any more.
+
+## 7. Formatting and colour
+
+**No new crate is needed.** What the CLI already has is enough:
+
+- **inquire** — a render config set once at start-up (`set_global_render_config`): the prompt
+  marker and the answered-prompt marker keep their defaults, help lines are dimmed, validation
+  errors are red. `with_help_message` carries the explanations of section 5; `with_validator` shows
+  an input error under the prompt and keeps what was typed (today a failed answer prints a line and
+  asks again from scratch); `with_formatter` shows the resolved path as the answer.
+- **comfy-table** — the key/value rows of the closing summary, with the `NOTHING` preset (no
+  borders).
+- **qrcode** — unchanged.
+- **crossterm** — already in the tree at the version inquire uses (0.25); made a direct dependency
+  for the terminal width (section 4) and for text attributes.
+
+A small module, `src/ui/style.rs`, is the only place that produces escape codes:
+
+| Role | Look | Used for |
+|---|---|---|
+| heading | bold | `Vault`, `Protection`, `Finish` |
+| action | bold | `Approve on your phone: …` — one per screen |
+| dim | dim | expiry, `Received N characters.`, tips, help lines |
+| warning | yellow `!` prefix | recovery-sheet warning, fallbacks |
+| error | red | the error line `main.rs` prints, text unchanged |
+| success | green | `Vault 'work' added.` |
+
+Colour and attributes are **off** when any of these holds, checked per stream (stderr for prompts
+and the approval block, stdout for results):
+
+- `NO_COLOR` is set to a non-empty value;
+- `TERM=dumb`;
+- the stream is not a terminal.
+
+The paste prompt is never styled: `tests/link_transport.rs` asserts that it contains no escape
+codes. Tables get the same switch (comfy-table checks only for a terminal today, not `NO_COLOR`).
+The `!` prefix and the headings are text, so the structure survives without colour.
+
+## 8. Input handling
+
+For the location and keyfile prompts, one function turns the answer into a path:
+
+1. Trim surrounding whitespace (a path dragged into the terminal ends with a space).
+2. Remove one pair of surrounding quotes, single or double.
+3. In an unquoted answer on Unix, a backslash escapes the next character (`Mobile\ Documents` →
+   `Mobile Documents`). Not on Windows, where the backslash separates folders.
+4. Expand a leading `~` or `~/`. `~user` and `$VARIABLES` are not expanded; the error says so.
+5. Make a relative path absolute from the current directory.
+
+Validation, shown under the prompt with the answer kept for editing:
+
+| Answer | New vault | Existing vault |
+|---|---|---|
+| An existing folder | becomes `<folder>/<name>.kdbx` (today: `store.kdbx`), then checked as a file | `'<path>' is a folder. Enter the vault file inside it.` |
+| A path with no extension that is not a folder | `.kdbx` is added | as given |
+| The folder of the file does not exist | `The folder '<folder>' does not exist. Create it first, or choose another location.` | same |
+| The file exists | `A file already exists at '<path>'. To add it, choose 'Existing'.` | accepted |
+| The file does not exist | accepted | `There is no file at '<path>'.` |
+
+The keyfile answer must name an existing file; an empty or whitespace-only answer means no keyfile.
+
+**Path completion** (Tab completes file and folder names, through inquire's `Autocomplete`) is
+worth having but is separate work with its own edge cases, so it is its own optional issue.
+
+## 9. What must not change
+
+For scripts, agents and the passlane skill:
+
+- **Exit codes.** 0 on success, 1 on an error or a refused approval.
+- **Streams.** Results on stdout; prompts, the QR code, instructions, warnings and errors on
+  stderr. Without a terminal on stdin the approval link is on stdout.
+- **Nothing blocks without a terminal.** No prompt, no unbounded keychain wait, no hardware-key
+  touch; an unusable agent named by `PASSLANE_AGENT_SOCK` is an error.
+- **The session agent path.** A held answer or a held session opens the vault with no approval
+  block. `passlane approve --response`, `approvals pending`, `approvals link`, `unlock --session`
+  and their outputs keep working as documented in `docs/features/session-agent.md`.
+- **`--json` output** of every command.
+
+Text that tests or skills match, and what this design does with it:
+
+| Text | Matched by | Design |
+|---|---|---|
+| a word containing `/approve.html#` on stdout (no terminal) | `tests/phone_key.rs` (`first_link`) | unchanged |
+| `> Paste the approval response` … `[input is not shown]:`, no escape codes | `tests/link_transport.rs` | start and end kept; unstyled |
+| `Received N characters.` | `tests/link_transport.rs`, `src/ui/paste.rs` | unchanged |
+| `one approval`, `re-keys the vault`, `recovery sheet` before the link | `tests/phone_key.rs`, `src/actions/hwkey.rs` | **changes**: the announcement is removed; the tests assert the new block instead |
+| `Phone-held key enrolled`, `recovery sheet` | `tests/phone_key.rs` | **changes** to `Vault '…' now needs your phone …`; `recovery sheet` stays |
+| `Every open and save of vault '…'`, `asks the phone holding its key (held by '…'` | `src/actions/vault.rs` | **changes** (closing summary) |
+| `opening vault`, `saving vault`, `enrolling a phone-held key` in `approve` output | `tests/phone_key.rs` | **changes** to `open vault`, `save vault`, `create the key for vault` |
+| second-factor option labels | `src/ui/input.rs` (labels duplicated as match arms) | **changes**; the mapping moves from label text to position |
+| tip and second-approval wording | `src/phone_key/transport.rs` unit tests | **changes** (section 3) |
+| `Second factor removed`, `A phone-held key is already enrolled`, `'passlane approvals pair' at a terminal`, `re-run this command`, `phone-held key`, `held in memory`, `cannot exit and be re-run` and the other error substrings | `tests/phone_key.rs`, `tests/session_agent_unlock.rs`, unit tests | unchanged |
+| `existing one?`, `Enter vault location`, `Keyfile`, `hardware key`, `new master password`, `Retype`, `active vault?`, `added.` | the `passlane-cli-verify` skill's `expect` recipe | `added.` and `active vault?` kept; the rest **changes**, and the recipe is updated in the same PR. (The recipe is already stale: it waits for `hardware key`, which the second-factor question no longer prints.) |
+| `'passlane approve --response <blob-from-the-holder>'` | `src/phone_key/transport.rs` unit tests | **changes** to `<response>` |
+| `Unlocking vault...` on stdout | the `passlane-cli-verify` skill filters it out | moves to stderr (see the bug list) |
+
+Each implementation issue updates the tests for the text it changes in the same PR.
+
+## 10. Before/after transcripts
+
+**Before** transcripts are the output of the CLI built from `77df467`, run in a pseudo-terminal with
+a scratch home directory and throwaway vaults, then edited only as follows: lines are wrapped at 100
+columns (a wrapped line is one line of output: the link, for one, follows its heading on the same
+line); the QR code and the link are cut; paths are shortened; a generated
+vault name is replaced by `work`; a keychain warning caused by the
+scratch home directory is removed. The phone was played by the test suite's mock, which is an
+approval-page approver named `approval-page`. With the iOS app as the phone, the name is the phone's
+(`'iPhone'`) and the tip line reads "Approve with a timed session to skip re-asking while it lasts."
+
+**After** transcripts are written by hand from this design.
+
+### 10.1 `vault add`: new vault, phone key
+
+Before:
+
+```
+$ passlane vault add
+> Enter a name for the vault work
+> Do you want to create a new vault or open an existing one? New
+> Enter vault location ~/vaults/work.kdbx
+> Enter location for the Keyfile to encrypt the vaults with, or leave empty to not use a keyfile
+> Protect the vault with a second factor? Phone (approve on your phone)
+The pinned approver 'approval-page' will hold the key for this vault.
+Asking 'approval-page' to create the key for vault 'work'. On that device: print or save the
+recovery sheet it shows, then scan or type the secret back from that copy — the key is not enrolled
+until you do.
+This enrollment needs one approval from that device: create the key on it (print or save the
+recovery sheet, then scan it back) — answering that request also re-keys the vault with the key.
+Paste only the response the terminal is waiting for; a response from an earlier request is refused.
+Initializing new vault 'work' at ~/vaults/work.kdbx...
+> Please enter new master password ********
+> Retype new master password ********
+Approval needed to creating a phone-held key for vault 'work' (request eb8a7ac9…):
+https://page.test/approve.html#UExBUAED… (826 characters)
+
+    (QR code: 101 columns wide, 52 rows tall)
+
+Scan the QR code with the device that holds the key for vault 'work' (or open the link there),
+approve the request, and paste the response below.
+The request expires at 08:13:01 (in about 15 minute(s)).
+An answer approved in time is accepted until 08:28:01 even if it arrives later.
+Approval link copied to the clipboard.
+> Paste the approval response for creating a phone-held key for vault 'work' (leave empty to cancel)
+[input is not shown]:
+Received 1007 characters.
+Tip: 'passlane unlock --session' holds one approval in the session agent, so commands until it
+expires do not ask again.
+Every open and save of vault 'work' now asks the phone holding its key (held by 'approval-page',
+since 2026-12-09) for an approval. 'passlane unlock --session <secs>' holds one approval in the
+session agent for repeated use. Keep the recovery sheet offline: without that device, it is the only
+way in ('passlane hwkey remove --secret').
+> Make 'work' the active vault? No
+> Store master password in keychain? You can also save it later using the 'unlock' command. No
+
+Vault 'work' added. Use 'passlane --vault work <command>' or 'passlane vault use work' to work with
+it.
+```
+
+After:
+
+```
+$ passlane vault add
+
+Vault
+> Name: work
+> Create a new vault or add an existing one? New
+> Location: ~/vaults/work.kdbx
+
+Protection
+> Master password: ********
+> Repeat master password: ********
+> Keyfile (optional):
+> Second factor: Phone
+Using your phone 'iPhone'.
+
+Approve on your phone: create the key for vault 'work'
+
+    (QR code)
+
+Scan the code with the Passlane app. It creates the key and shows a recovery sheet:
+save or print the sheet, then scan it back in the app. Paste the response here.
+Expires 08:13 (15 min).
+> Paste the approval response (empty to cancel) [input is not shown]:
+Received 1007 characters.
+
+Finish
+> Make 'work' the active vault? No
+> Store the master password in the keychain? No
+
+Vault 'work' added.
+
+  Location       ~/vaults/work.kdbx
+  Opens with     master password and your phone 'iPhone'
+  Active vault   no — use --vault work, or 'passlane vault use work'
+  Keychain       master password not stored — 'passlane unlock' stores it
+
+! Keep the recovery sheet offline. Without your phone it is the only way into this vault
+  ('passlane hwkey remove --secret').
+```
+
+### 10.2 `vault add`: new vault, no second factor
+
+Before:
+
+```
+$ passlane vault add
+> Enter a name for the vault plain
+> Do you want to create a new vault or open an existing one? New
+> Enter vault location ~/vaults/plain.kdbx
+> Enter location for the Keyfile to encrypt the vaults with, or leave empty to not use a keyfile
+> Protect the vault with a second factor? No second factor
+Initializing new vault 'plain' at ~/vaults/plain.kdbx...
+> Please enter new master password ********
+> Retype new master password ********
+> Make 'plain' the active vault? No
+> Store master password in keychain? You can also save it later using the 'unlock' command. No
+
+Vault 'plain' added. Use 'passlane --vault plain <command>' or 'passlane vault use plain' to work
+with it.
+```
+
+After:
+
+```
+$ passlane vault add
+
+Vault
+> Name: plain
+> Create a new vault or add an existing one? New
+> Location: ~/vaults/plain.kdbx
+
+Protection
+> Master password: ********
+> Repeat master password: ********
+> Keyfile (optional):
+> Second factor: None
+
+Finish
+> Make 'plain' the active vault? No
+> Store the master password in the keychain? No
+
+Vault 'plain' added.
+
+  Location       ~/vaults/plain.kdbx
+  Opens with     master password
+  Active vault   no — use --vault plain, or 'passlane vault use plain'
+  Keychain       master password not stored — 'passlane unlock' stores it
+```
+
+### 10.3 `vault add`: existing vault, phone key
+
+Before:
+
+```
+$ passlane vault add
+> Enter a name for the vault work
+> Do you want to create a new vault or open an existing one? Existing
+> Enter path to existing vault file ~/vaults/work.kdbx
+> Enter location for the Keyfile to encrypt the vaults with, or leave empty to not use a keyfile
+> Please enter master password of the vault at ~/vaults/work.kdbx ********
+> Does this vault require a second factor to open? Phone-held key
+The pinned approver 'approval-page' will be asked for the vault's key (it must be the device the
+vault was enrolled with).
+Verifying that the vault opens with the given password and the phone-held key (the phone is asked
+for an approval)...
+Approval needed to opening vault 'work' (request 3fd99777…):
+https://page.test/approve.html#UExBUAED… (842 characters)
+
+    (QR code: 101 columns wide, 52 rows tall)
+
+Scan the QR code with the device that holds the key for vault 'work' (or open the link there),
+approve the request, and paste the response below.
+The request expires at 08:03:10 (in about 5 minute(s)).
+An answer approved in time is accepted until 08:08:10 even if it arrives later.
+Approval link copied to the clipboard.
+> Paste the approval response for opening vault 'work' (leave empty to cancel) [input is not shown]:
+Received 1007 characters.
+Tip: 'passlane unlock --session' holds one approval in the session agent, so commands until it
+expires do not ask again.
+Every open and save of vault 'work' now asks the phone holding its key (held by 'approval-page',
+since 2026-12-09) for an approval. 'passlane unlock --session <secs>' holds one approval in the
+session agent for repeated use. Keep the recovery sheet offline: without that device, it is the only
+way in ('passlane hwkey remove --secret').
+> Make 'work' the active vault? No
+> Store master password in keychain? You can also save it later using the 'unlock' command. No
+
+Vault 'work' added. Use 'passlane --vault work <command>' or 'passlane vault use work' to work with
+it.
+```
+
+After:
+
+```
+$ passlane vault add
+
+Vault
+> Name: work
+> Create a new vault or add an existing one? Existing
+> Location: ~/vaults/work.kdbx
+
+Protection
+> Master password: ********
+> Keyfile (optional):
+> Second factor this vault opens with: Phone
+Using your phone 'iPhone'.
+
+Approve on your phone: open vault 'work'
+
+    (QR code)
+
+Scan the code with the Passlane app and approve, then paste the response here.
+Expires 08:03 (5 min).
+> Paste the approval response (empty to cancel) [input is not shown]:
+Received 1007 characters.
+The vault opens.
+
+Finish
+> Make 'work' the active vault? No
+> Store the master password in the keychain? No
+
+Vault 'work' added.
+
+  Location       ~/vaults/work.kdbx
+  Opens with     master password and your phone 'iPhone'
+  Active vault   no — use --vault work, or 'passlane vault use work'
+  Keychain       master password not stored — 'passlane unlock' stores it
+
+! Keep the recovery sheet offline. Without your phone it is the only way into this vault
+  ('passlane hwkey remove --secret').
+```
+
+### 10.4 `vault add`: existing vault, no second factor
+
+Before:
+
+```
+$ passlane vault add
+> Enter a name for the vault plain
+> Do you want to create a new vault or open an existing one? Existing
+> Enter path to existing vault file ~/vaults/plain.kdbx
+> Enter location for the Keyfile to encrypt the vaults with, or leave empty to not use a keyfile
+> Please enter master password of the vault at ~/vaults/plain.kdbx ********
+> Does this vault require a second factor to open? No second factor
+Verifying that the vault opens with the given password...
+> Make 'plain' the active vault? No
+> Store master password in keychain? You can also save it later using the 'unlock' command. No
+
+Vault 'plain' added. Use 'passlane --vault plain <command>' or 'passlane vault use plain' to work
+with it.
+```
+
+After:
+
+```
+$ passlane vault add
+
+Vault
+> Name: plain
+> Create a new vault or add an existing one? Existing
+> Location: ~/vaults/plain.kdbx
+
+Protection
+> Master password: ********
+> Keyfile (optional):
+> Second factor this vault opens with: None
+The vault opens.
+
+Finish
+> Make 'plain' the active vault? No
+> Store the master password in the keychain? No
+
+Vault 'plain' added.
+
+  Location       ~/vaults/plain.kdbx
+  Opens with     master password
+  Active vault   no — use --vault plain, or 'passlane vault use plain'
+  Keychain       master password not stored — 'passlane unlock' stores it
+```
+
+### 10.5 `init`: new vault, phone key
+
+Before:
+
+```
+$ passlane init
+> Enter a name for the vault default
+> Do you want to create a new vault or open an existing one? New
+> Enter vault location ~/vaults/first.kdbx
+> Enter location for the Keyfile to encrypt the vaults with, or leave empty to not use a keyfile
+> Protect the vault with a second factor? Phone (approve on your phone)
+The pinned approver 'approval-page' will hold the key for this vault.
+Asking 'approval-page' to create the key for vault 'default'. On that device: print or save the
+recovery sheet it shows, then scan or type the secret back from that copy — the key is not enrolled
+until you do.
+This enrollment needs one approval from that device: create the key on it (print or save the
+recovery sheet, then scan it back) — answering that request also re-keys the vault with the key.
+Paste only the response the terminal is waiting for; a response from an earlier request is refused.
+Initializing new vault 'default' at ~/vaults/first.kdbx...
+> Please enter new master password ********
+> Retype new master password ********
+Approval needed to creating a phone-held key for vault 'default' (request 415021e1…):
+https://page.test/approve.html#UExBUAED… (831 characters)
+
+    (QR code: 101 columns wide, 52 rows tall)
+
+Scan the QR code with the device that holds the key for vault 'default' (or open the link there),
+approve the request, and paste the response below.
+The request expires at 08:13:20 (in about 15 minute(s)).
+An answer approved in time is accepted until 08:28:20 even if it arrives later.
+Approval link copied to the clipboard.
+> Paste the approval response for creating a phone-held key for vault 'default' (leave empty to
+cancel) [input is not shown]:
+Received 1007 characters.
+Tip: 'passlane unlock --session' holds one approval in the session agent, so commands until it
+expires do not ask again.
+Every open and save of vault 'default' now asks the phone holding its key (held by 'approval-page',
+since 2026-12-09) for an approval. 'passlane unlock --session <secs>' holds one approval in the
+session agent for repeated use. Keep the recovery sheet offline: without that device, it is the only
+way in ('passlane hwkey remove --secret').
+> Make 'default' the active vault? Yes
+> Store master password in keychain? You can also save it later using the 'unlock' command. No
+
+Vault 'default' added. Use 'passlane --vault default <command>' or 'passlane vault use default' to
+work with it.
+```
+
+After: as 10.1 with the name `default`, ending:
+
+```
+Vault 'default' added.
+
+  Location       ~/vaults/first.kdbx
+  Opens with     master password and your phone 'iPhone'
+  Active vault   yes
+  Keychain       master password not stored — 'passlane unlock' stores it
+
+! Keep the recovery sheet offline. Without your phone it is the only way into this vault
+  ('passlane hwkey remove --secret').
+
+Passlane is set up. 'passlane add' stores your first entry.
+```
+
+### 10.6 `hwkey add --phone`
+
+Before:
+
+```
+$ passlane --vault plain hwkey add --phone
+The pinned approver 'approval-page' will hold the key for this vault.
+Asking 'approval-page' to create the key for vault 'plain'. On that device: print or save the
+recovery sheet it shows, then scan or type the secret back from that copy — the key is not enrolled
+until you do.
+This enrollment needs one approval from that device: create the key on it (print or save the
+recovery sheet, then scan it back) — answering that request also re-keys the vault with the key.
+Paste only the response the terminal is waiting for; a response from an earlier request is refused.
+> Please enter master password of vault 'plain' ********
+Unlocking vault...
+Approval needed to creating a phone-held key for vault 'plain' (request 5fb313c5…):
+https://page.test/approve.html#UExBUAED… (827 characters)
+
+    (QR code: 101 columns wide, 52 rows tall)
+
+Scan the QR code with the device that holds the key for vault 'plain' (or open the link there),
+approve the request, and paste the response below.
+The request expires at 08:13:22 (in about 15 minute(s)).
+An answer approved in time is accepted until 08:28:22 even if it arrives later.
+Approval link copied to the clipboard.
+> Paste the approval response for creating a phone-held key for vault 'plain' (leave empty to
+cancel) [input is not shown]:
+Received 1008 characters.
+Tip: 'passlane unlock --session' holds one approval in the session agent, so commands until it
+expires do not ask again.
+Phone-held key enrolled for vault 'plain' (held by 'approval-page', since 2026-12-09). Every open
+and save now asks that device for an approval; 'passlane unlock --session <secs>' holds one approval
+in the session agent for repeated use. Keep the recovery sheet offline: without that device, it is
+the only way in ('passlane hwkey remove --secret').
+```
+
+After:
+
+```
+$ passlane --vault plain hwkey add --phone
+> Master password of vault 'plain': ********
+Using your phone 'iPhone'.
+
+Approve on your phone: create the key for vault 'plain'
+
+    (QR code)
+
+Scan the code with the Passlane app. It creates the key and shows a recovery sheet:
+save or print the sheet, then scan it back in the app. Paste the response here.
+Expires 08:13 (15 min).
+> Paste the approval response (empty to cancel) [input is not shown]:
+Received 1008 characters.
+
+Vault 'plain' now needs your phone 'iPhone' to open and save.
+! Keep the recovery sheet offline. Without your phone it is the only way into this vault
+  ('passlane hwkey remove --secret').
+Tip: choose a time limit when you approve, and commands in that time do not ask again.
+```
+
+### 10.7 `show` on a phone-keyed vault
+
+Before:
+
+```
+$ passlane --vault work show example
+> Please enter master password of vault 'work' ********
+Unlocking vault...
+Approval needed to opening vault 'work' (request 3c75ad75…):
+https://page.test/approve.html#UExBUAED… (845 characters)
+
+    (QR code: 101 columns wide, 52 rows tall)
+
+Scan the QR code with the device that holds the key for vault 'work' (or open the link there),
+approve the request, and paste the response below.
+The request expires at 08:03:27 (in about 5 minute(s)).
+An answer approved in time is accepted until 08:08:27 even if it arrives later.
+Approval link copied to the clipboard.
+> Paste the approval response for opening vault 'work' (leave empty to cancel) [input is not shown]:
+Received 1007 characters.
+Tip: 'passlane unlock --session' holds one approval in the session agent, so commands until it
+expires do not ask again.
+Found 1 credentials:
++---------------+------------------+
+| Title         | example.com      |
+|---------------+------------------|
+| URL           | -                |
+|---------------+------------------|
+| Username      | alice            |
+|---------------+------------------|
+| Note          | -                |
+|---------------+------------------|
+| Tags          | -                |
+|---------------+------------------|
+| Expires       | -                |
+|---------------+------------------|
+| Last modified | 09.12.2026 05:58 |
++---------------+------------------+
+Password copied to clipboard! Clipboard will be cleared in 20 seconds.
+^C
+```
+
+After (the table and the clipboard line are unchanged and cut here):
+
+```
+$ passlane --vault work show example
+> Master password of vault 'work': ********
+
+Approve on your phone: open vault 'work'
+
+    (QR code)
+
+Scan the code with the Passlane app and approve, then paste the response here.
+Expires 08:03 (5 min).
+> Paste the approval response (empty to cancel) [input is not shown]:
+Received 1007 characters.
+Found 1 credentials:
+…
+```
+
+After, with `--link`:
+
+```
+$ passlane --vault work --link show example
+> Master password of vault 'work': ********
+
+Approve on your phone: open vault 'work'
+https://approve.example/approve.html#UExBUAED… (845 characters)
+Link copied to the clipboard.
+
+    (QR code)
+
+Scan the code with the Passlane app, or open the link, and approve. Then paste the response here.
+Expires 08:03 (5 min).
+> Paste the approval response (empty to cancel) [input is not shown]:
+Received 1007 characters.
+Found 1 credentials:
+…
+```
+
+### 10.8 A command that saves (two approvals)
+
+Not asked for by the issue, but it is where the second-approval note and the tip appear today.
+
+Before:
+
+```
+$ passlane --vault work csv entries.csv
+> Please enter master password of vault 'work' ********
+Unlocking vault...
+Approval needed to opening vault 'work' (request 3fb78571…):
+https://page.test/approve.html#UExBUAED… (843 characters)
+
+    (QR code: 101 columns wide, 52 rows tall)
+
+Scan the QR code with the device that holds the key for vault 'work' (or open the link there),
+approve the request, and paste the response below.
+The request expires at 08:03:24 (in about 5 minute(s)).
+An answer approved in time is accepted until 08:08:24 even if it arrives later.
+Approval link copied to the clipboard.
+> Paste the approval response for opening vault 'work' (leave empty to cancel) [input is not shown]:
+Received 1007 characters.
+Tip: 'passlane unlock --session' holds one approval in the session agent, so commands until it
+expires do not ask again.
+Approval needed to saving vault 'work' (request 3591507d…): https://page.test/approve.html#UExBUAED…
+(818 characters)
+
+    (QR code: 101 columns wide, 52 rows tall)
+
+Scan the QR code with the device that holds the key for vault 'work' (or open the link there),
+approve the request, and paste the response below.
+The request expires at 08:13:25 (in about 15 minute(s)).
+An answer approved in time is accepted until 08:28:25 even if it arrives later.
+Approval link copied to the clipboard.
+This is the second approval in one command (the save after the unlock). 'passlane unlock --session'
+would have held the unlock's approval — and holds the commands that follow, until it expires or a
+save rotates the vault's seed.
+> Paste the approval response for saving vault 'work' (leave empty to cancel) [input is not shown]:
+Received 1008 characters.
+Imported 1 entries
+```
+
+After:
+
+```
+$ passlane --vault work csv entries.csv
+> Master password of vault 'work': ********
+
+Approve on your phone: open vault 'work'
+
+    (QR code)
+
+Scan the code with the Passlane app and approve, then paste the response here.
+Expires 08:03 (5 min).
+> Paste the approval response (empty to cancel) [input is not shown]:
+Received 1007 characters.
+
+Approve on your phone: save vault 'work'
+This command needs two approvals: one to open, one to save. To cover both with one,
+choose a time limit when you approve the open.
+
+    (QR code)
+
+Scan the code with the Passlane app and approve, then paste the response here.
+Expires 08:13 (15 min).
+> Paste the approval response (empty to cancel) [input is not shown]:
+Received 1008 characters.
+Imported 1 entries
+```
+
+### 10.9 `show` without a terminal
+
+Before, with the master password held by the session agent (stdout, then stderr):
+
+```
+$ passlane show example < /dev/null    # stdout
+Approval needed to opening vault 'work' (request ecfd8127…):
+https://page.test/approve.html#UExBUAED… (857 characters)
+
+$ # stderr
+Unlocking vault via the session agent...
+
+    (QR code: 109 columns wide, 56 rows tall)
+
+Scan the QR code with the device that holds the key for vault 'work' (or open the link there),
+approve the request, and paste the response below.
+The request expires at 08:02:59 (in about 5 minute(s)).
+An answer approved in time is accepted until 08:07:59 even if it arrives later.
+Warning: the session agent's factors did not open vault 'work': External challenge-response failed:
+Vault 'work' needs its phone-held key to open it (request ecfd8127…). The approval request has been
+emitted: scan the QR code or relay the link to the holder, approve it there, then run 'passlane
+approve --response <blob-from-the-holder>' and re-run this command.. Trying the other unlock
+sources; if the vault was re-keyed, drop the stale session with 'passlane sessions revoke'.
+Vault 'work' is locked and this command is running without a terminal, so the master password cannot
+be asked for. From a terminal, run 'passlane --vault work unlock --session' — the session agent then
+holds the unlock factors and commands like this one open the vault with no prompt — or 'passlane
+--vault work unlock' to store the password in the keychain. Also tried: the session agent: External
+challenge-response failed: Vault 'work' needs its phone-held key to open it (request ecfd8127…). The
+approval request has been emitted: scan the QR code or relay the link to the holder, approve it
+there, then run 'passlane approve --response <blob-from-the-holder>' and re-run this command.; the
+keychain: Platform secure storage failure: A default keychain could not be found..
+```
+
+The last clause, about the keychain, comes from the scratch home directory of the capture.
+
+After:
+
+```
+$ passlane show example < /dev/null    # stdout
+Approval needed: open vault 'work' (request ecfd8127…): https://approve.example/approve.html#UExBUAED…
+
+$ # stderr
+Vault 'work' needs its phone-held key to open (request ecfd8127…). The link is on stdout: open it
+on your phone and approve, then run 'passlane approve --response <response>' and re-run this command.
+```
+
+The link line stays on stdout with the request id. The QR code, the "paste the response below"
+instruction, the grace-period line, the session-agent warning and the second copy of the guidance
+are gone; the guidance is printed once.
+
+## 11. Implementation issues
+
+To be filed once the design is agreed. Each is one PR; the order is the suggested order.
+
+1. **`ui::style` and colour switch.** The style module, inquire's render config, `NO_COLOR` /
+   `TERM=dumb` / not-a-terminal for prompts, plain lines and tables. No text changes.
+2. **The compact approval block.** Section 3: heading, instruction, expiry, the save block's second
+   line; the grace-period line, request id and separate tip leave the block; cancel and expiry
+   messages; the keepass-ng prefix removed. Link behaviour unchanged in this PR.
+3. **`--link` and `--no-qr`.** Section 4: the two global options and their environment variables,
+   the clipboard only with the link, the narrow-terminal and not-a-terminal fallbacks, the
+   approval-page rule, pairing.
+4. **Path input.** Section 8: one parsing function with unit tests, validators under the prompt,
+   folder answers, keyfile check.
+5. **`vault add` and `init`: order and texts.** Section 5: step order, prompt texts and help lines,
+   re-asking the factor question, the closing summary, `init`'s last line.
+6. **Enrollment texts.** Section 6: `hwkey add --phone` and the phone step of `vault add`; the three
+   announcements removed; one closing statement.
+7. **No-terminal output of the phone transport.** Section 10.9: guidance printed once, no QR code
+   into an unseen stderr, the operation names of section 2 in `approve` and `approvals pending`.
+8. **Docs and skills.** `docs/features/phone-held-key.md` (its transcripts), `README.md`, the
+   `passlane` and `passlane-cli-verify` skills. Parts land with the PRs above; this issue is the
+   final pass.
+9. **Optional: path completion** in the location and keyfile prompts.
+
+Bugs found while reading and running the code, independent of the design. One issue each:
+
+- Every interactive prompt panics on Ctrl+C or Esc (`.prompt().unwrap()`), instead of ending the
+  command with a message.
+- Answering the new-vault location with a folder writes `<folder>/store.kdbx` without checking
+  whether that file exists, and replaces it.
+- A whitespace-only keyfile answer is taken as the current directory.
+- `Unlocking vault...` is printed on stdout (its session-agent variant is on stderr), so it mixes
+  with `--json` output.
+- Without a terminal, the phone transport's guidance is printed twice, once inside a warning that
+  blames the session agent's factors (10.9).
+- The message of `approvals link` for an unknown request contains a run of spaces (a missing line
+  continuation in `src/actions/approvals.rs`).
+- `README.md` still tells the reader to put the keyfile path in `~/.passlane/.keyfile_path`.
+
+## 12. Out of scope, and notes
+
+- **The QR code's size** follows from the approval envelope (about 830 characters of link, a code
+  of about 105 × 55 character cells). Making it smaller is a protocol question: a shorter envelope,
+  or a short link that the phone resolves. Not solved here; the narrow-terminal fallback is the
+  mitigation.
+- **The iOS app's screens**, including what the app calls an approval with a time limit. The CLI's
+  tip must use the app's own words once they are fixed.
+- **Bluetooth** (passlane-ios#7) removes the scan and the paste. The block of section 3 then loses
+  its QR code and prompt and keeps its heading and expiry; nothing in this design stands in its
+  way.
+- **The hardware-key (YubiKey) variants** of these flows get the same order, prompts and closing
+  summary. They were not captured: they need a physical key.
+- **Renaming commands or options** (`hwkey`, `approvals enroll`, `approvals pair`).
+
+## Open questions
+
+1. `--link` and `--no-qr`, or one option such as `--approve-with phone|page`?
+2. Narrow terminal: fall back to the link automatically (proposed), or only tell the person to
+   widen the window or use `--link`?
+3. Approval-page holders: show the link without the option (proposed), or require `--link`?
+4. The grace period and the request id leave the block with no `--verbose` to bring them back
+   (proposed). Enough?
+5. The separate tip is dropped in favour of the save block's second line and the enrollment's
+   closing line (proposed). Or keep a tip after every open?
+6. "Phone-held key" stays the name of the feature (proposed, it is in the docs, tests and issue
+   titles), or becomes "phone key"?
+7. Re-asking the factor question when pairing is cancelled or no hardware key is connected is a
+   small behaviour change beyond wording. In or out?
