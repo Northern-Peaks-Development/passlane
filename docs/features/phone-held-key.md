@@ -425,7 +425,18 @@ already added without a second factor, how to add the phone, and that
 deleted by passlane). One case takes the entry out again: a file that
 was replaced while the key-creation approval was pending is no longer
 the vault that was added, so it is left untouched and unregistered, and
-the error says so.
+the error says so. The same holds for a file that changed between
+its creation and the moment a factor is added: the file is recognized
+by its KDF seed, not by whether the master password opens it, and a
+file that is not the one the setup wrote is never saved over.
+
+If the command is killed in the instant between the re-key of the file
+and the registry write that records the factor — the window
+`passlane hwkey add` has too — the vault is registered without the
+factor its file now needs, and opening it fails as if the password were
+wrong. `passlane vault remove <name>` followed by
+`passlane vault add <name>` (choose `Existing`, then the factor) puts
+the registry right; nothing in the file is lost.
 
 The setup ends with a closing summary — where the vault is, what it
 opens with, whether it is the active vault and whether its master
