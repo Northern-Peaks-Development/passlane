@@ -647,7 +647,14 @@ pub(crate) fn run_setup(
             &added_without_factor_note(&name, &path),
             || -> Result<Protection, Error> {
                 loop {
-                    match env.ask_new_second_factor() {
+                    let answer = env.ask_new_second_factor();
+                    // The question may have stood open for minutes, and a
+                    // factor that could not be used brings it back: on
+                    // every answer, `None` included, the file must still
+                    // be the one this run wrote, or the entry would end
+                    // up naming whatever a sync client put there.
+                    still_the_written_file(&dir, &name, &path, &written)?;
+                    match answer {
                         SecondFactor::None => return Ok(Protection::None),
                         SecondFactor::HardwareKey => {
                             let (factor, config) = match env.hardware_key() {
@@ -760,7 +767,7 @@ pub(crate) fn run_setup(
     // closing questions says so ("Cancelled." alone would read as nothing
     // having been added).
     let (active, password_stored) =
-        crate::ui::cancel::noting(&added_before_cancel_note(&name), || {
+        crate::ui::cancel::noting(&added_before_cancel_note(&name, &protection), || {
             let active = env.ask_make_active(&name);
             if active {
                 vault_registry::set_active_to(&dir, &name)?;
@@ -935,18 +942,7 @@ pub(crate) fn closing_summary(summary: &SetupSummary, styled: bool) -> String {
     // The recovery command names the vault unless it is the active one:
     // 'hwkey remove' works on the vault the command targets, and a plain
     // command would reach another vault.
-    let recover = command_for(name, summary.active, "hwkey remove --secret");
-    let warning = match &summary.protection {
-        Protection::None => None,
-        Protection::Phone { .. } => Some(format!(
-            "Keep the recovery sheet offline. Without your phone it is the only way into this \
-             vault\n  ('{recover}')."
-        )),
-        Protection::HardwareKey { .. } => Some(format!(
-            "Keep a copy of the slot's secret offline. Without your hardware key it is the only \
-             way into\n  this vault ('{recover}')."
-        )),
-    };
+    let warning = recovery_warning(name, summary.active, &summary.protection);
     if let Some(warning) = warning {
         lines.push(String::new());
         lines.push(style::paint(Role::Warning, &warning, styled));
@@ -961,14 +957,41 @@ pub(crate) fn closing_summary(summary: &SetupSummary, styled: bool) -> String {
     lines.join("\n")
 }
 
+/// The warning a vault with a second factor ends its setup with: what
+/// to keep offline, and the command that uses it. `None` for a vault
+/// without a second factor.
+fn recovery_warning(name: &str, active: bool, protection: &Protection) -> Option<String> {
+    let recover = command_for(name, active, "hwkey remove --secret");
+    match protection {
+        Protection::None => None,
+        Protection::Phone { .. } => Some(format!(
+            "Keep the recovery sheet offline. Without your phone it is the only way into this \
+             vault\n  ('{recover}')."
+        )),
+        Protection::HardwareKey { .. } => Some(format!(
+            "Keep a copy of the slot's secret offline. Without your hardware key it is the only \
+             way into\n  this vault ('{recover}')."
+        )),
+    }
+}
+
 /// What a cancel at the closing questions of a setup adds to
 /// "Cancelled.": the vault is complete, only the questions were skipped.
-fn added_before_cancel_note(name: &str) -> String {
-    format!(
+/// For a vault with a second factor it carries the recovery warning too:
+/// the closing summary that would have shown it is not reached.
+fn added_before_cancel_note(name: &str, protection: &Protection) -> String {
+    let mut note = format!(
         "Vault '{name}' is already added; only the remaining setup questions were skipped. \
          'passlane vault use {name}' makes it the active vault, 'passlane --vault {name} unlock' \
          stores its master password in the keychain."
-    )
+    );
+    // The command names the vault: whether it became the active one
+    // depends on where the cancel fell, and '--vault' is right either way.
+    if let Some(warning) = recovery_warning(name, false, protection) {
+        note.push(' ');
+        note.push_str(&warning.replace("\n  ", " "));
+    }
+    note
 }
 
 /// The link transport for a vault's holder — the one piece both setup
@@ -2410,6 +2433,130 @@ mod tests {
         assert!(KeepassVault::open("master-pw", &env.location, None, None).is_ok());
     }
 
+    /// A setup whose hardware-key lookup is the moment a sync client
+    /// puts another vault at the new vault's path.
+    struct ReplacingAtTheKey<'a> {
+        env: &'a Scripted,
+        replacement: std::path::PathBuf,
+    }
+
+    impl SetupEnv for ReplacingAtTheKey<'_> {
+        fn section(&self, title: &str) {
+            self.env.section(title)
+        }
+        fn note(&self, line: &str) {
+            self.env.note(line)
+        }
+        fn ask_name(&self) -> String {
+            self.env.ask_name()
+        }
+        fn ask_open_existing(&self) -> bool {
+            self.env.ask_open_existing()
+        }
+        fn ask_new_location(&self, default_path: &str, vault_name: &str) -> String {
+            self.env.ask_new_location(default_path, vault_name)
+        }
+        fn ask_existing_location(&self) -> String {
+            self.env.ask_existing_location()
+        }
+        fn ask_new_master_password(&self) -> String {
+            self.env.ask_new_master_password()
+        }
+        fn ask_master_password(&self) -> String {
+            self.env.ask_master_password()
+        }
+        fn ask_keyfile(&self) -> Option<String> {
+            self.env.ask_keyfile()
+        }
+        fn ask_new_second_factor(&self) -> SecondFactor {
+            self.env.ask_new_second_factor()
+        }
+        fn ask_existing_second_factor(&self) -> SecondFactor {
+            self.env.ask_existing_second_factor()
+        }
+        fn ask_make_active(&self, vault_name: &str) -> bool {
+            self.env.ask_make_active(vault_name)
+        }
+        fn ask_store_password(&self, unlock_command: &str) -> bool {
+            self.env.ask_store_password(unlock_command)
+        }
+        fn phone_for_new_vault(&self, vault_name: &str) -> Result<SetupPhone, Error> {
+            self.env.phone_for_new_vault(vault_name)
+        }
+        fn phone_of_existing_vault(&self) -> Result<SetupPhone, Error> {
+            self.env.phone_of_existing_vault()
+        }
+        fn hardware_key(&self) -> Result<(ChallengeFactor, HwKeyConfig), Error> {
+            // The sync client lands its file while the key is looked up.
+            std::fs::copy(&self.replacement, &self.env.location).unwrap();
+            self.env.hardware_key()
+        }
+        fn registry_dir(&self) -> std::path::PathBuf {
+            self.env.registry_dir()
+        }
+        fn store_master_password(&self, name: &str, password: &str) -> Result<(), Error> {
+            self.env.store_master_password(name, password)
+        }
+    }
+
+    #[test]
+    fn a_cancel_at_the_closing_questions_of_a_protected_vault_keeps_the_recovery_warning() {
+        let plain = added_before_cancel_note("work", &Protection::None);
+        assert!(!plain.contains("offline"), "{plain}");
+
+        let phone = added_before_cancel_note(
+            "work",
+            &Protection::Phone {
+                label: "iPhone".to_string(),
+            },
+        );
+        assert!(phone.contains("Keep the recovery sheet offline"), "{phone}");
+        assert!(
+            phone.contains("'passlane --vault work hwkey remove --secret'"),
+            "{phone}"
+        );
+        assert!(
+            !phone.contains('\n'),
+            "one line under 'Cancelled.': {phone}"
+        );
+
+        let key = added_before_cancel_note("work", &Protection::HardwareKey { slot: 2 });
+        assert!(
+            key.contains("Keep a copy of the slot's secret offline"),
+            "{key}"
+        );
+    }
+
+    #[test]
+    fn a_file_replaced_before_none_is_answered_is_not_kept_as_the_new_vault() {
+        // A factor that cannot be used brings the question back; a sync
+        // client lands its file meanwhile; 'None' must not finish the
+        // setup with that file registered under this run's name.
+        let dir = tempfile::tempdir().unwrap();
+        let replacement = dir.path().join("replacement.kdbx");
+        KeepassVault::new(replacement.to_str().unwrap(), "master-pw", None, None).unwrap();
+        let env = Scripted::new(
+            dir.path(),
+            false,
+            &[SecondFactor::HardwareKey, SecondFactor::None],
+        )
+        .with_hardware_key(Err(Error::new("No hardware key is connected.")));
+        let replacing = ReplacingAtTheKey {
+            env: &env,
+            replacement,
+        };
+
+        let err = run_setup(Some("work".to_string()), &replacing).unwrap_err();
+
+        assert!(
+            err.message.contains("changed after this command wrote it"),
+            "{}",
+            err.message
+        );
+        assert!(env.recorded().is_empty(), "the entry is taken out again");
+        assert!(KeepassVault::open("master-pw", &env.location, None, None).is_ok());
+    }
+
     #[test]
     fn a_same_password_replacement_is_not_taken_for_the_written_file() {
         // A sync client puts another vault at the path while the approval
@@ -2465,10 +2612,6 @@ mod tests {
         // Replaced while the factor question was open, before any factor:
         // the hardware key is not added to this run's stale copy, the
         // replacement stands, and the entry is taken out again.
-        struct ReplacingAtTheKey<'a> {
-            env: &'a Scripted,
-            replacement: std::path::PathBuf,
-        }
         let dir = tempfile::tempdir().unwrap();
         let replacement = dir.path().join("replacement.kdbx");
         KeepassVault::new(replacement.to_str().unwrap(), "master-pw", None, None).unwrap();
@@ -2478,65 +2621,6 @@ mod tests {
             env: &env,
             replacement,
         };
-        impl SetupEnv for ReplacingAtTheKey<'_> {
-            fn section(&self, title: &str) {
-                self.env.section(title)
-            }
-            fn note(&self, line: &str) {
-                self.env.note(line)
-            }
-            fn ask_name(&self) -> String {
-                self.env.ask_name()
-            }
-            fn ask_open_existing(&self) -> bool {
-                self.env.ask_open_existing()
-            }
-            fn ask_new_location(&self, default_path: &str, vault_name: &str) -> String {
-                self.env.ask_new_location(default_path, vault_name)
-            }
-            fn ask_existing_location(&self) -> String {
-                self.env.ask_existing_location()
-            }
-            fn ask_new_master_password(&self) -> String {
-                self.env.ask_new_master_password()
-            }
-            fn ask_master_password(&self) -> String {
-                self.env.ask_master_password()
-            }
-            fn ask_keyfile(&self) -> Option<String> {
-                self.env.ask_keyfile()
-            }
-            fn ask_new_second_factor(&self) -> SecondFactor {
-                self.env.ask_new_second_factor()
-            }
-            fn ask_existing_second_factor(&self) -> SecondFactor {
-                self.env.ask_existing_second_factor()
-            }
-            fn ask_make_active(&self, vault_name: &str) -> bool {
-                self.env.ask_make_active(vault_name)
-            }
-            fn ask_store_password(&self, unlock_command: &str) -> bool {
-                self.env.ask_store_password(unlock_command)
-            }
-            fn phone_for_new_vault(&self, vault_name: &str) -> Result<SetupPhone, Error> {
-                self.env.phone_for_new_vault(vault_name)
-            }
-            fn phone_of_existing_vault(&self) -> Result<SetupPhone, Error> {
-                self.env.phone_of_existing_vault()
-            }
-            fn hardware_key(&self) -> Result<(ChallengeFactor, HwKeyConfig), Error> {
-                // The sync client lands its file while the key is looked up.
-                std::fs::copy(&self.replacement, &self.env.location).unwrap();
-                self.env.hardware_key()
-            }
-            fn registry_dir(&self) -> std::path::PathBuf {
-                self.env.registry_dir()
-            }
-            fn store_master_password(&self, name: &str, password: &str) -> Result<(), Error> {
-                self.env.store_master_password(name, password)
-            }
-        }
-
         let err = run_setup(Some("work".to_string()), &replacing).unwrap_err();
 
         assert!(
@@ -2603,7 +2687,7 @@ mod tests {
 
     #[test]
     fn a_cancel_at_the_closing_questions_says_the_vault_is_added() {
-        let note = added_before_cancel_note("work");
+        let note = added_before_cancel_note("work", &Protection::None);
         assert!(note.starts_with("Vault 'work' is already added"), "{note}");
         assert!(note.contains("'passlane vault use work'"), "{note}");
         assert!(note.contains("'passlane --vault work unlock'"), "{note}");
