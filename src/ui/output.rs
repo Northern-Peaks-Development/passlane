@@ -1,5 +1,7 @@
 use comfy_table::*;
 
+use super::style;
+
 use passlane_core::vault::entities::{AgentPolicy, Credential, Note, PaymentCard, Totp};
 
 /// Secret cell text for a cleartext table. `ask` entries stay redacted
@@ -33,7 +35,7 @@ pub fn show_credentials_table(
 ) {
     let mut table = Table::new();
     apply_plain(&mut table, plain);
-    let header_cell = |label: String| -> Cell { Cell::new(label).fg(Color::Green) };
+    let header_cell = |label: String| -> Cell { coloured(Cell::new(label), Color::Green) };
     let headers = if show_password {
         vec!["", "Title", "Username/email", "Password"]
     } else {
@@ -83,14 +85,14 @@ pub fn show_credentials_table(
         let title_cell = lines.join("\n");
         let columns = if show_password {
             vec![
-                Cell::new(index.to_string()).fg(Color::Yellow),
+                coloured(Cell::new(index.to_string()), Color::Yellow),
                 Cell::new(title_cell),
                 Cell::new(String::from(creds.username())),
                 Cell::new(table_secret(creds.password(), creds.agent_policy())),
             ]
         } else {
             vec![
-                Cell::new(index.to_string()).fg(Color::Yellow),
+                coloured(Cell::new(index.to_string()), Color::Yellow),
                 Cell::new(title_cell),
                 Cell::new(String::from(creds.username())),
             ]
@@ -106,7 +108,7 @@ pub fn show_credential(credential: &Credential, show_password: bool, plain: bool
     let mut table = Table::new();
     apply_plain(&mut table, plain);
     let mut add_row = |label: &str, value: String| {
-        table.add_row(vec![Cell::new(label).fg(Color::Yellow), Cell::new(value)]);
+        table.add_row(vec![coloured(Cell::new(label), Color::Yellow), Cell::new(value)]);
     };
     add_row("Title", credential.title().to_string());
     add_row("URL", credential.url().unwrap_or("-").to_string());
@@ -143,8 +145,19 @@ pub fn show_credential(credential: &Credential, show_password: bool, plain: bool
     println!("{table}");
 }
 
+/// A cell in `color` when stdout may carry colour, the bare cell when it
+/// may not. comfy-table itself only checks that stdout is a terminal;
+/// this adds `NO_COLOR` and `TERM=dumb` (the switch of `ui::style`).
+fn coloured(cell: Cell, color: Color) -> Cell {
+    coloured_if(cell, color, style::enabled(style::Stream::Stdout))
+}
+
+fn coloured_if(cell: Cell, color: Color, enabled: bool) -> Cell {
+    if enabled { cell.fg(color) } else { cell }
+}
+
 fn header_cell(label: String) -> Cell {
-    Cell::new(label).fg(Color::Green)
+    coloured(Cell::new(label), Color::Green)
 }
 
 fn apply_plain(table: &mut Table, plain: bool) {
@@ -180,7 +193,7 @@ pub fn show_payment_cards_table(cards: &Vec<PaymentCard>, show_cleartext: bool, 
     for (index, card) in (0_i16..).zip(cards.iter()) {
         let columns = if show_cleartext {
             vec![
-                Cell::new(index.to_string()).fg(Color::Yellow),
+                coloured(Cell::new(index.to_string()), Color::Yellow),
                 Cell::new(String::from(card.name())),
                 Cell::new(String::from(if let Some(color) = card.color() {
                     &color
@@ -195,7 +208,7 @@ pub fn show_payment_cards_table(cards: &Vec<PaymentCard>, show_cleartext: bool, 
             ]
         } else {
             vec![
-                Cell::new(index.to_string()).fg(Color::Yellow),
+                coloured(Cell::new(index.to_string()), Color::Yellow),
                 Cell::new(String::from(card.name())),
                 Cell::new(card.last4()),
                 Cell::new(card.color_str()),
@@ -212,11 +225,7 @@ pub fn show_card(card: &PaymentCard) {
     let mut table = Table::new();
     let mut add_row = |label: &str, value: &str, color: Option<comfy_table::Color>| {
         table.add_row(vec![
-            Cell::new(label).fg(if let Some(col) = color {
-                col
-            } else {
-                Color::Yellow
-            }),
+            coloured(Cell::new(label), color.unwrap_or(Color::Yellow)),
             Cell::new(value),
         ]);
     };
@@ -256,14 +265,14 @@ pub(crate) fn show_notes_table(notes: &[Note], show_cleartext: bool, plain: bool
     for (index, note) in notes.iter().enumerate() {
         let columns = if show_cleartext {
             vec![
-                Cell::new(index.to_string()).fg(Color::Yellow),
+                coloured(Cell::new(index.to_string()), Color::Yellow),
                 Cell::new(note.title()),
                 Cell::new(table_secret(note.content(), note.agent_policy())),
                 Cell::new(&note.last_modified().format("%Y-%m-%d %H:%M:%S").to_string()),
             ]
         } else {
             vec![
-                Cell::new(index.to_string()).fg(Color::Yellow),
+                coloured(Cell::new(index.to_string()), Color::Yellow),
                 Cell::new(&note.title()),
                 Cell::new(&note.last_modified().format("%Y-%m-%d %H:%M:%S").to_string()),
             ]
@@ -295,7 +304,7 @@ pub(crate) fn show_totp_table(totps: &[Totp], plain: bool) {
     );
     for (index, totp) in totps.iter().enumerate() {
         table.add_row(vec![
-            Cell::new(index.to_string()).fg(Color::Yellow),
+            coloured(Cell::new(index.to_string()), Color::Yellow),
             Cell::new(totp.label().to_string()),
             Cell::new(totp.issuer().to_string()),
             Cell::new(totp.last_modified().format("%d.%m.%Y %H:%M").to_string()),
@@ -329,6 +338,27 @@ mod tests {
         assert!(table_note_visible(AgentPolicy::Allow, false));
         assert!(table_note_visible(AgentPolicy::Never, false));
         assert!(!table_note_visible(AgentPolicy::Never, true));
+    }
+
+    // comfy-table styles a cell whenever stdout is a terminal (forced
+    // here with enforce_styling); the switch decides whether a cell has
+    // a colour to begin with.
+    #[test]
+    fn a_table_carries_colour_only_when_the_switch_is_on() {
+        let render = |enabled: bool| {
+            let mut table = Table::new();
+            table.enforce_styling();
+            table.set_header(vec![coloured_if(Cell::new("Title"), Color::Green, enabled)]);
+            table.add_row(vec![
+                coloured_if(Cell::new("0"), Color::Yellow, enabled),
+                Cell::new("GitHub"),
+            ]);
+            table.to_string()
+        };
+        let plain = render(false);
+        assert!(!plain.contains('\x1b'), "{plain:?}");
+        assert!(plain.contains("Title") && plain.contains("GitHub"));
+        assert!(render(true).contains('\x1b'));
     }
 
     // Renders without panicking; run with --nocapture to eyeball the layout.

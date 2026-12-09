@@ -50,6 +50,9 @@ percent-encoding = "2.3.1"
 rustyline-derive = "0.10.0"
 rustyline = "14.0.0"
 inquire = "0.7.5"
+# Text attributes for ui::style, the one module that produces escape
+# codes. Already in the tree: the 0.25 line is the one inquire uses.
+crossterm = "0.25"
 ctrlc = "3.4"
 zeroize = "1.8"
 # Exclusive file locking for the append-only approval log (same version as

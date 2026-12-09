@@ -109,7 +109,8 @@ src/                     # The passlane CLI package
 │   └── enroll.rs       #   The enrollment sequence (sheet scan-back gates the re-key)
 └── ui/                 # User interface components
     ├── input.rs        # Interactive prompts and input handling
-    └── output.rs       # Formatted output and table rendering
+    ├── output.rs       # Formatted output and table rendering
+    └── style.rs        # Text roles and the one colour switch (NO_COLOR, TERM=dumb, not a terminal)
 ```
 
 ### Multiple Vaults
