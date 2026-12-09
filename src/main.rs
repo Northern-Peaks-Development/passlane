@@ -397,6 +397,15 @@ fn error_line(error: &dyn std::fmt::Display) -> String {
 }
 
 fn main() {
+    // A prompt that got no answer — Ctrl+C, Esc, no terminal — ends the
+    // command here: one line on stderr and the stop's exit code.
+    if let Err(stop) = ui::cancel::catch(run) {
+        eprintln!("{}", error_line(&stop.message()));
+        std::process::exit(stop.exit_code());
+    }
+}
+
+fn run() {
     env_logger::init();
     let matches = cli().get_matches();
     // One colour switch for every prompt (NO_COLOR, TERM=dumb, stderr not

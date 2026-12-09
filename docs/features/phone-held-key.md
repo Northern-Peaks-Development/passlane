@@ -396,27 +396,36 @@ the phone nor a hardware key is involved until the file exists.
 Choosing the phone pairs it inline (the SPEC §5 ceremony, when no
 approver is pinned yet) and runs the enrollment ceremony — the recovery
 sheet and its scan-back, then the one approval whose answer re-keys the
-vault — **before the vault is
-registered**: the re-key rides that
+vault: the re-key rides that
 single create-key approval (this machine never sees the secret), and the
-registry entry is recorded together with the factor only once the vault
+factor is recorded in the registry only once the vault
 opens with the holder's answer. A ceremony that is refused or expires
-registers nothing; the file the setup had created — an empty, password-only
-vault — is left in place, never deleted (whether the path still holds
+records no factor; the vault stays the password-only vault that was
+written, and nothing is ever deleted (whether the path still holds
 that untouched creation cannot be proven race-free, and deleting
 anything but our own empty vault is the worse failure). A registry
 write that fails rolls the re-key back — the same failure semantics a
-hardware key gets at creation.
+hardware key gets.
 
 A chosen factor that **cannot be used** — the pairing is cancelled, no
-hardware key is connected — does not end the command: the reason is
-printed and the second-factor question is asked again, with every
-earlier answer kept. `None` is then still available for a new vault,
-and the closing summary says how to add the phone later
-(`passlane hwkey add --phone`). This covers a factor that could
-not be reached; once the phone has been asked to create the key, a
-refused, expired or cancelled approval ends the command as described
-above.
+hardware key is connected, or the phone refuses the key creation (or
+its approval expires or is cancelled) — does not end the command: the
+reason is printed and the second-factor question is asked again, with
+every earlier answer kept. `None` is then still available for a new
+vault, and the closing summary says how to add the phone later
+(`passlane hwkey add --phone`).
+
+**The new vault is in the registry from the moment its file exists**,
+as the password-only vault it is; the factor chosen next is recorded on
+that entry. A vault file is therefore never without its registry entry,
+whatever ends the command at the second-factor step. Ctrl+C or Esc
+there ends it with `Cancelled.` and a line saying that the vault is
+already added without a second factor, how to add the phone, and that
+`passlane vault remove <name>` takes it out again (the file is never
+deleted by passlane). One case takes the entry out again: a file that
+was replaced while the key-creation approval was pending is no longer
+the vault that was added, so it is left untouched and unregistered, and
+the error says so.
 
 The setup ends with a closing summary — where the vault is, what it
 opens with, whether it is the active vault and whether its master
