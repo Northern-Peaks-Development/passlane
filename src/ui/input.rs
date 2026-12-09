@@ -101,10 +101,9 @@ pub fn ask_multiline_with_initial(question: &str, default_answer: Option<&str>) 
                     return String::new();
                 }
             }
-            Err(err) => {
-                println!("Error: {:?}", err);
-                return String::new();
-            }
+            // Any other failure ends the command too: an empty answer
+            // would be saved as the note's content.
+            Err(err) => cancel::stop(Stop::Failed(err.to_string())),
         }
     }
     full_input.trim_end().to_string()

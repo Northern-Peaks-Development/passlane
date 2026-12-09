@@ -71,9 +71,12 @@ pub fn start_repl() {
     if vaults.is_empty() {
         println!("Welcome to Passlane! No vault configured — let's set one up.\n");
         let init = InitAction {};
-        match init.run() {
-            Ok(msg) => println!("{}", msg),
-            Err(e) => eprintln!("Init error: {}", e),
+        // A prompt cancelled during the setup ends the setup, not the
+        // REPL — like a setup that fails.
+        match crate::ui::cancel::catch(|| init.run()) {
+            Ok(Ok(msg)) => println!("{}", msg),
+            Ok(Err(e)) => eprintln!("Init error: {}", e),
+            Err(stop) => eprintln!("{}", stop.message()),
         }
         // The session was resolved before the first vault existed; pick up
         // the vault init just created so the following commands work on it.
