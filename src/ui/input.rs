@@ -709,10 +709,11 @@ const VAULT_HELP_MESSAGE: &str = "You can specify your Dropbox folder here to ma
 /// and keeps what was typed for editing; as the formatter it shows the
 /// resolved path as the answer.
 ///
-/// inquire lets an empty answer with a default skip the validators, so the
-/// answer is resolved once more after the prompt returns: a default that
-/// does not pass — a file already at the proposed location — is reported
-/// and asked again, never used unchecked.
+/// The default answer goes through the validator like a typed one: a file
+/// already at the proposed location is reported under the prompt. The
+/// answer is resolved once more after the prompt returns, which is what
+/// yields the value; should that ever fail, the message is printed and the
+/// prompt asked again — an unchecked answer is never used.
 fn ask_path_until_valid<T: 'static>(
     question: &str,
     default_answer: Option<&str>,
