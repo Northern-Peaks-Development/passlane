@@ -425,12 +425,21 @@ fn short(rid: &str) -> &str {
 /// wrong string for this prompt — the secret's destination is the phone,
 /// never here. Shown as a note while the prompt stays live; the next
 /// paste can be the response the prompt waits for. Never echoes the
-/// pasted secret: it is key material.
-fn sheet_secret_guidance() -> &'static str {
-    "That looks like a recovery secret (the 40 characters on the recovery sheet), not an approval \
-     response. It belongs on your phone: where the app asks for the sheet back, or when you \
-     restore the key from the sheet. Paste the approval response the app copies after you \
-     approve."
+/// pasted secret: it is key material. Worded for the holder, like the
+/// block above the prompt: a vault whose key is held by the approval
+/// page is sent to the page, not to an app it does not use.
+fn sheet_secret_guidance(held_by_page: bool) -> &'static str {
+    if held_by_page {
+        "That looks like a recovery secret (the 40 characters on the recovery sheet), not an \
+         approval response. It belongs on the approval page: where the page asks for the \
+         sheet's secret back, or when you restore the key from the sheet. Paste the approval \
+         response the page shows after you approve."
+    } else {
+        "That looks like a recovery secret (the 40 characters on the recovery sheet), not an \
+         approval response. It belongs on your phone: where the app asks for the sheet back, or \
+         when you restore the key from the sheet. Paste the approval response the app copies \
+         after you approve."
+    }
 }
 
 /// What to tell the person who pasted a request link at a response
@@ -438,11 +447,18 @@ fn sheet_secret_guidance() -> &'static str {
 /// ceremony paste long opaque values — this prompt's own command
 /// printed that link a moment ago, and it goes the other way, into the
 /// phone app. Shown as a note while the prompt stays live; the next
-/// paste can be the response the prompt waits for.
-fn request_link_guidance() -> &'static str {
-    "That looks like the approval link, not an approval response. The link goes to your phone. \
-     Paste the approval response the app copies after you approve (one long run of letters and \
-     digits, not a link)."
+/// paste can be the response the prompt waits for. Worded for the
+/// holder, like [`sheet_secret_guidance`].
+fn request_link_guidance(held_by_page: bool) -> &'static str {
+    if held_by_page {
+        "That looks like the approval link, not an approval response. The link opens the \
+         approval page. Paste the approval response the page shows after you approve (one long \
+         run of letters and digits, not a link)."
+    } else {
+        "That looks like the approval link, not an approval response. The link goes to your \
+         phone. Paste the approval response the app copies after you approve (one long run of \
+         letters and digits, not a link)."
+    }
 }
 
 /// The second line of a save block (passlane#94): the save after the
@@ -933,11 +949,13 @@ impl LinkTransport {
                 return Err(ResponseError::Unavailable(CANCELLED.into()));
             };
             if looks_like_sheet_secret(&blob) {
-                self.terminal.note(sheet_secret_guidance());
+                self.terminal
+                    .note(sheet_secret_guidance(self.holder.webauthn.is_some()));
                 continue;
             }
             if looks_like_request_link(&blob) {
-                self.terminal.note(request_link_guidance());
+                self.terminal
+                    .note(request_link_guidance(self.holder.webauthn.is_some()));
                 continue;
             }
             break blob;
@@ -1818,18 +1836,15 @@ pub(crate) mod tests {
         for note in &notes {
             assert!(note.contains("recovery secret"), "{note}");
             assert!(note.contains("not an approval response"), "{note}");
-            assert!(note.contains("It belongs on your phone"), "{note}");
+            // The rig's holder is the approval page: the guidance
+            // sends the secret there, not to an app.
+            assert_eq!(note, sheet_secret_guidance(true));
+            assert!(note.contains("It belongs on the approval page"), "{note}");
             assert!(
-                note.contains(
-                    "where the app asks for the sheet back, or when you restore the key from \
-                     the sheet"
-                ),
+                note.contains("Paste the approval response the page shows after you approve"),
                 "{note}"
             );
-            assert!(
-                note.contains("Paste the approval response the app copies after you approve"),
-                "{note}"
-            );
+            assert!(!note.contains("phone") && !note.contains("the app "), "{note}");
             assert!(
                 !note.contains(SHEET_SECRET),
                 "the secret is never echoed: {note}"
@@ -1884,14 +1899,16 @@ pub(crate) mod tests {
         assert_eq!(notes.len(), 2, "{notes:?}");
         for note in &notes {
             assert!(note.contains("the approval link, not an approval response"), "{note}");
-            assert!(note.contains("The link goes to your phone"), "{note}");
+            assert_eq!(note, request_link_guidance(true));
+            assert!(note.contains("The link opens the approval page"), "{note}");
             assert!(
                 note.contains(
-                    "the approval response the app copies after you approve (one long run of \
+                    "the approval response the page shows after you approve (one long run of \
                      letters and digits, not a link)"
                 ),
                 "{note}"
             );
+            assert!(!note.contains("phone") && !note.contains("the app "), "{note}");
         }
         // The refusals spent nothing: one request, consumed by the one
         // real response.
@@ -2207,6 +2224,32 @@ pub(crate) mod tests {
         assert_eq!(line(61), "Expires 08:01 (2 min).");
         assert_eq!(line(900), "Expires 08:15 (15 min).");
         assert_eq!(expiry_line(now - 5, now, &chrono::Utc).unwrap(), "Expires 07:59 (0 min).");
+    }
+
+    /// The guidance for a wrong paste names the holder the block above
+    /// the prompt named: the app on a phone, or the approval page.
+    #[test]
+    fn the_wrong_paste_guidance_follows_the_holder() {
+        let app = sheet_secret_guidance(false);
+        assert!(app.contains("It belongs on your phone: where the app asks"), "{app}");
+        assert!(app.contains("the approval response the app copies"), "{app}");
+        let page = sheet_secret_guidance(true);
+        assert!(page.contains("It belongs on the approval page: where the page asks"), "{page}");
+        assert!(!page.contains("phone") && !page.contains(" app "), "{page}");
+
+        let app = request_link_guidance(false);
+        assert!(app.contains("The link goes to your phone."), "{app}");
+        let page = request_link_guidance(true);
+        assert!(page.contains("The link opens the approval page."), "{page}");
+        assert!(!page.contains("phone") && !page.contains(" app "), "{page}");
+        for text in [
+            sheet_secret_guidance(false),
+            sheet_secret_guidance(true),
+            request_link_guidance(false),
+            request_link_guidance(true),
+        ] {
+            assert!(text.contains("not an approval response"), "{text}");
+        }
     }
 
     /// The operations as the block and its messages name them.

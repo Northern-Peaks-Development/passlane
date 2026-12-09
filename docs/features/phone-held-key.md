@@ -102,13 +102,13 @@ needs it:
   keeps waiting for the response the phone app copies after approving:
   - the recovery sheet's **secret** — 40 hex characters, bare or as the
     versioned `passlane-vkey:v=1;k=…` payload a scan of the sheet's QR
-    gives — refused with guidance naming the phone as the secret's
-    destination: where the app asks for the sheet back, or a restore of
-    the key from the sheet (#88);
+    gives — refused with guidance naming the holder (the phone, or the
+    approval page) as the secret's destination: where it asks for the
+    sheet back, or a restore of the key from the sheet (#88);
   - the **approval link** — this command's own link pasted back at the
     prompt, in scheme form (`https://…/approve.html#…`) or the domain
     form a stripped-scheme hand-off leaves — refused with guidance
-    naming the phone as the link's destination and the approval
+    naming the holder as the link's destination and the approval
     response this prompt wants instead (#92).
 
   An empty paste cancels: `The approval was cancelled: nothing was
