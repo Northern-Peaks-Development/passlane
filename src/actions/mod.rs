@@ -526,6 +526,8 @@ fn unlock_with<T>(
         let source = candidate.source;
         let factors = candidate.into_factors(config, sources, key)?;
         (sources.announce)(source);
+        // Whether an approval is left pending describes one open: this one.
+        crate::phone_key::take_approval_left_pending();
         match open(&factors) {
             Ok(vault) => {
                 return Ok(Unlocked {
@@ -533,6 +535,15 @@ fn unlock_with<T>(
                     source,
                     factors,
                 });
+            }
+            // Without a terminal, a phone-held key does not answer inside
+            // the command: the request is out, and the error says where
+            // the link is and what to do with it. These factors were not
+            // shown to be wrong, and the next source's would only ask the
+            // phone again, so the chain ends here and that guidance is
+            // the whole error, said once (passlane#120).
+            Err(error) if crate::phone_key::take_approval_left_pending() => {
+                return Err(error);
             }
             Err(error) => {
                 if source == PasswordSource::SessionAgent {
@@ -1066,6 +1077,102 @@ mod tests {
                 secret_hex: SLOT_SECRET.to_string(),
             })
         }
+    }
+
+    /// A phone that cannot answer inside this command: the request is
+    /// out and the refusal is the guidance for it, as the link transport
+    /// gives it without a terminal. Counts how often it was asked.
+    struct ApprovalElsewhere {
+        asked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        pending: bool,
+    }
+
+    impl crate::phone_key::ResponseSource for ApprovalElsewhere {
+        fn respond(
+            &self,
+            _: &crate::phone_key::PhoneRequest,
+        ) -> Result<crate::phone_key::Answer, crate::phone_key::ResponseError> {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.pending {
+                crate::phone_key::note_approval_left_pending();
+            }
+            Err(crate::phone_key::ResponseError::Unavailable(
+                "Approve on your phone, then re-run this command.".into(),
+            ))
+        }
+    }
+
+    fn approval_elsewhere(
+        asked: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        pending: bool,
+    ) -> impl Fn(&VaultConfig) -> Result<ChallengeFactor, Error> {
+        let asked = asked.clone();
+        move |config| {
+            crate::phone_key::open_key(
+                config,
+                std::sync::Arc::new(ApprovalElsewhere {
+                    asked: asked.clone(),
+                    pending,
+                }),
+            )
+        }
+    }
+
+    /// passlane#120: without a terminal, a phone-held key answers with
+    /// "approve, then re-run". That ends the chain: the error is that
+    /// guidance alone — not wrapped in "Also tried", not followed by the
+    /// no-terminal error of the prompt — and the phone is asked once,
+    /// although the keychain holds a password too.
+    #[test]
+    fn an_approval_left_pending_ends_the_chain_with_its_guidance_alone() {
+        let _guard = use_vault_as(false, true);
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sources = UnlockSources {
+            interactive: false,
+            keychain: &stored(PASSWORD),
+            session: &session_with(false),
+            hardware_key: &|_| panic!("a phone-gated vault has no device"),
+            phone_answer: &no_phone_answer(),
+            phone_transport: &approval_elsewhere(&asked, true),
+            prompt: &no_prompt(),
+            announce: &nothing_announced(),
+        };
+        let error = unlock_error(&sources, "nobody approved");
+        assert_eq!(
+            error.message,
+            "Approve on your phone, then re-run this command."
+        );
+        assert_eq!(
+            asked.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the keychain's password does not ask the phone a second time"
+        );
+        assert!(
+            !crate::phone_key::take_approval_left_pending(),
+            "the chain read the mark"
+        );
+    }
+
+    /// The control: a phone that refuses for another reason leaves the
+    /// chain as it was — the next source has its turn, and the error
+    /// that ends the chain says what was tried.
+    #[test]
+    fn a_phone_refusal_that_leaves_nothing_pending_does_not_end_the_chain() {
+        let _guard = use_vault_as(false, true);
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sources = UnlockSources {
+            interactive: false,
+            keychain: &stored(PASSWORD),
+            session: &session_with(false),
+            hardware_key: &|_| panic!("a phone-gated vault has no device"),
+            phone_answer: &no_phone_answer(),
+            phone_transport: &approval_elsewhere(&asked, false),
+            prompt: &no_prompt(),
+            announce: &nothing_announced(),
+        };
+        let error = unlock_error(&sources, "nobody approved");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(error.message.contains("Also tried: "), "{}", error.message);
     }
 
     #[test]

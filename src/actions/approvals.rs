@@ -227,15 +227,17 @@ pub(crate) fn describe_request(record: &PendingRequest) -> String {
             "reveal '{}' of '{}' (vault {})",
             record.field, record.entry, record.vault
         ),
-        RequestKind::Unlock => {
-            format!("open vault '{}' with its phone-held key", record.vault)
-        }
-        RequestKind::Save => {
-            format!("save vault '{}' with its phone-held key", record.vault)
-        }
-        RequestKind::EnrollKey => {
-            format!("create a phone-held key for vault '{}'", record.vault)
-        }
+        // The operation names every message of the phone-held key uses
+        // (passlane#120), with what kind of approval it is: this list
+        // mixes them with reveals.
+        RequestKind::Unlock | RequestKind::Save => format!(
+            "{} with its phone-held key",
+            crate::phone_key::action_name(record.kind, &record.vault)
+        ),
+        RequestKind::EnrollKey => format!(
+            "{} (a phone-held key)",
+            crate::phone_key::action_name(record.kind, &record.vault)
+        ),
     }
 }
 
@@ -498,5 +500,51 @@ mod link_tests {
             assert!(!message.contains("  "), "{message:?}");
             assert!(message.starts_with("request abc is "), "{message:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod pending_tests {
+    use super::*;
+
+    fn record(kind: RequestKind) -> PendingRequest {
+        PendingRequest {
+            rid: "0123456789abcdef".into(),
+            vault: "work".into(),
+            entry_id: "uuid".into(),
+            entry: "example.com".into(),
+            field: "password".into(),
+            created: 1000,
+            exp: 1300,
+            requested_timed: None,
+            kind,
+            challenge: None,
+            link: None,
+            holder_kid: None,
+            state: RequestState::Pending,
+        }
+    }
+
+    /// `approvals pending` names a phone-held key's requests with the
+    /// words the approval block uses for them (passlane#120): open, save,
+    /// create the key for.
+    #[test]
+    fn pending_requests_are_named_as_the_approval_block_names_them() {
+        assert_eq!(
+            describe_request(&record(RequestKind::Unlock)),
+            "open vault 'work' with its phone-held key"
+        );
+        assert_eq!(
+            describe_request(&record(RequestKind::Save)),
+            "save vault 'work' with its phone-held key"
+        );
+        assert_eq!(
+            describe_request(&record(RequestKind::EnrollKey)),
+            "create the key for vault 'work' (a phone-held key)"
+        );
+        assert_eq!(
+            describe_request(&record(RequestKind::Reveal)),
+            "reveal 'password' of 'example.com' (vault work)"
+        );
     }
 }

@@ -135,12 +135,28 @@ approval: the challenge is the vault's KDF seed, which sits in the kdbx
 outer header in cleartext, so a request can be minted while the vault is
 locked — and it rotates on every save, which is why saving asks too.
 
+Without a terminal the command cannot take the response itself. It
+prints the link on stdout, says once on stderr what to do, and exits
+with status 1; the approval goes to the session agent, and the same
+command run again opens the vault:
+
 ```
-$ passlane show github
-Approval needed to opening vault 'work' …  ← scan/approve, then
-$ passlane approve --response @blob
-$ passlane show github                     ← re-run: the vault opens
+$ passlane show github < /dev/null
+Approval needed: open vault 'work' (request ecfd8127…): https://…/approve.html#…
+Vault 'work' needs its phone-held key to open (request ecfd8127…). The link is on stdout: open
+it on your phone and approve, then run 'passlane approve --response <response>' and re-run this
+command.
+$ passlane approve --response @response
+Approved: open vault 'work' (request ecfd8127…). …
+$ passlane show github < /dev/null         ← re-run: the vault opens
 ```
+
+The first line is stdout, the second stderr. The link is the last word
+of its line, one whitespace-separated word containing `/approve.html#`.
+No QR code is drawn unless stderr is a terminal. A save or an enrollment
+without a terminal prints the same stdout line and waits instead of
+exiting: its stderr line ends with `This command waits for it until
+HH:MM.`
 
 ## Where the answer lives
 

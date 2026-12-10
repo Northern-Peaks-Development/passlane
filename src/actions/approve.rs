@@ -183,29 +183,7 @@ impl Action for ApproveAction {
                     ));
                 }
                 log.log_challenge_decision(&rid, &vault, verified.kind.label(), true);
-                let target = match verified.kind {
-                    RequestKind::Save => format!("saving vault '{vault}'"),
-                    RequestKind::EnrollKey => {
-                        format!("enrolling a phone-held key for vault '{vault}'")
-                    }
-                    _ => format!("opening vault '{vault}'"),
-                };
-                let next = match verified.kind {
-                    // The command that is saving is still running, waiting.
-                    RequestKind::Save => "The command that is saving continues now.",
-                    // The command that is enrolling is running and waiting
-                    // too (passlane#89: its single approval is minted
-                    // inside the re-key write, so it cannot exit and be
-                    // re-run — the deposit continues it).
-                    RequestKind::EnrollKey => "The command that is enrolling continues now.",
-                    // Commands that could not wait have exited: re-run them.
-                    _ => "Re-run the command to proceed; the answer is used once.",
-                };
-                Ok(format!(
-                    "Approved: {target} (request {}…). The answer is held in memory by the \
-                     session agent — nowhere else. {next}",
-                    rid_short(&rid)
-                ))
+                Ok(approved_message(verified.kind, &vault, &rid))
             }
             ApproveOutcome::Denied {
                 rid,
@@ -225,20 +203,48 @@ impl Action for ApproveAction {
                 }
                 log.log_challenge_decision(&rid, &vault, verified.kind.label(), false);
                 let why = reason.map(|r| format!(" Reason: {r}.")).unwrap_or_default();
-                Err(Error::new(&format!(
-                    "The approver denied {} (request {}…). Nothing was opened or saved.{why}",
-                    match verified.kind {
-                        RequestKind::Save => format!("saving vault '{vault}'"),
-                        RequestKind::EnrollKey => {
-                            format!("enrolling a phone-held key for vault '{vault}'")
-                        }
-                        _ => format!("opening vault '{vault}'"),
-                    },
-                    rid_short(&rid)
+                Err(Error::new(&denied_message(
+                    verified.kind,
+                    &vault,
+                    &rid,
+                    &why,
                 )))
             }
         }
     }
+}
+
+/// What `passlane approve` says after an approval for a phone-held key:
+/// what was approved, in the words of the approval block (passlane#120),
+/// where the answer is, and what happens next.
+fn approved_message(kind: RequestKind, vault: &str, rid: &str) -> String {
+    let next = match kind {
+        // The command that is saving is still running, waiting.
+        RequestKind::Save => "The command that is saving continues now.",
+        // The command that creates the key is running and waiting too
+        // (passlane#89: its single approval is minted inside the re-key
+        // write, so it cannot exit and be re-run — the deposit continues
+        // it).
+        RequestKind::EnrollKey => "The command that is creating the key continues now.",
+        // Commands that could not wait have exited: re-run them.
+        _ => "Re-run the command to proceed; the answer is used once.",
+    };
+    format!(
+        "Approved: {} (request {}…). The answer is held in memory by the session agent — \
+         nowhere else. {next}",
+        crate::phone_key::action_name(kind, vault),
+        rid_short(rid)
+    )
+}
+
+/// The error of `passlane approve` for a refusal of a phone-held key's
+/// request. `why` is the approver's reason as a sentence, or empty.
+fn denied_message(kind: RequestKind, vault: &str, rid: &str, why: &str) -> String {
+    format!(
+        "Denied: {} (request {}…). Nothing was opened or saved.{why}",
+        crate::phone_key::action_name(kind, vault),
+        rid_short(rid)
+    )
 }
 
 #[cfg(test)]
@@ -247,6 +253,40 @@ mod tests {
 
     fn no_paste() -> Option<String> {
         panic!("no prompt may be shown here")
+    }
+
+    /// The three approvals of a phone-held key are named as the approval
+    /// block names them (passlane#120), and only an open is re-run.
+    #[test]
+    fn an_approval_is_reported_in_the_words_of_the_approval_block() {
+        let rid = "0123456789abcdef";
+        assert_eq!(
+            approved_message(RequestKind::Unlock, "work", rid),
+            "Approved: open vault 'work' (request 01234567…). The answer is held in memory by \
+             the session agent — nowhere else. Re-run the command to proceed; the answer is \
+             used once."
+        );
+        assert_eq!(
+            approved_message(RequestKind::Save, "work", rid),
+            "Approved: save vault 'work' (request 01234567…). The answer is held in memory by \
+             the session agent — nowhere else. The command that is saving continues now."
+        );
+        assert_eq!(
+            approved_message(RequestKind::EnrollKey, "work", rid),
+            "Approved: create the key for vault 'work' (request 01234567…). The answer is held \
+             in memory by the session agent — nowhere else. The command that is creating the \
+             key continues now."
+        );
+        assert_eq!(
+            denied_message(RequestKind::Save, "work", rid, " Reason: no."),
+            "Denied: save vault 'work' (request 01234567…). Nothing was opened or saved. \
+             Reason: no."
+        );
+        assert_eq!(
+            denied_message(RequestKind::EnrollKey, "work", rid, ""),
+            "Denied: create the key for vault 'work' (request 01234567…). Nothing was opened \
+             or saved."
+        );
     }
 
     #[test]

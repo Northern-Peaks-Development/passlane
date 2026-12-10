@@ -43,6 +43,7 @@ use passlane_core::challenge::ChallengeFactor;
 use passlane_core::vault::entities::Error;
 use zeroize::Zeroizing;
 
+use crate::approvals::pending::RequestKind;
 use crate::vault_registry::VaultConfig;
 
 /// The HMAC-SHA1 answer a phone-held key gives: 20 bytes.
@@ -71,29 +72,27 @@ impl PhoneRequest {
         passlane_approval::encoding::hex_encode(&self.challenge)
     }
 
-    /// What an approval is for, as the approval block and its messages
-    /// say it: "open vault 'work'", after "Approve on your phone:" and in
-    /// "The approval for … expired".
+    /// What an approval is for, in the words every message uses for it
+    /// (see [`action_name`]): after "Approve on your phone:", in "The
+    /// approval for … expired", and on the no-terminal link line.
     pub(crate) fn action(&self) -> String {
-        match self.operation {
-            Operation::Unlock => format!("open vault '{}'", self.vault_name),
-            Operation::Save => format!("save vault '{}'", self.vault_name),
-            Operation::EnrollKey => format!("create the key for vault '{}'", self.vault_name),
-            Operation::Reveal { .. } => format!("use vault '{}'", self.vault_name),
-        }
+        action_name(
+            RequestKind::from_operation(&self.operation),
+            &self.vault_name,
+        )
     }
+}
 
-    /// One line for a person: what is being asked, for which vault — the
-    /// wording of the no-terminal output and of `passlane approve`.
-    pub(crate) fn describe(&self) -> String {
-        match self.operation {
-            Operation::Unlock => format!("opening vault '{}'", self.vault_name),
-            Operation::Save => format!("saving vault '{}'", self.vault_name),
-            Operation::EnrollKey => {
-                format!("creating a phone-held key for vault '{}'", self.vault_name)
-            }
-            Operation::Reveal { .. } => format!("vault '{}'", self.vault_name),
-        }
+/// What an approval is for, said the same way wherever it is named: the
+/// approval block, the no-terminal output, `passlane approve` and
+/// `approvals pending` — "open vault 'work'", "save vault 'work'",
+/// "create the key for vault 'work'".
+pub(crate) fn action_name(kind: RequestKind, vault: &str) -> String {
+    match kind {
+        RequestKind::Unlock => format!("open vault '{vault}'"),
+        RequestKind::Save => format!("save vault '{vault}'"),
+        RequestKind::EnrollKey => format!("create the key for vault '{vault}'"),
+        RequestKind::Reveal => format!("use vault '{vault}'"),
     }
 }
 
@@ -190,8 +189,8 @@ impl ResponseSource for FixedAnswer {
             })
         } else {
             Err(ResponseError::Unavailable(format!(
-                "this answer is for one challenge only, not {}",
-                request.describe()
+                "this answer is for one challenge only, not to {}",
+                request.action()
             )))
         }
     }
@@ -206,6 +205,29 @@ impl ResponseSource for FixedAnswer {
 thread_local! {
     static LAST_OPEN_ANSWER: std::cell::RefCell<Option<(PhoneRequest, Answer)>> =
         const { std::cell::RefCell::new(None) };
+}
+
+// Whether the link transport, on this thread, put a request out and
+// then refused with the guidance for it: there is no terminal to take
+// the answer at, so the person approves elsewhere and runs the command
+// again (passlane#120). keepass-ng hands the unlock chain only the
+// refusal's text; this tells the chain that the factors it tried were
+// not wrong — an approval is pending — so it stops there, and neither
+// blames those factors nor asks the phone again with the next source's.
+thread_local! {
+    static APPROVAL_LEFT_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Record that this thread's open ended with a request out and the
+/// guidance for it as its error.
+pub(crate) fn note_approval_left_pending() {
+    APPROVAL_LEFT_PENDING.with(|flag| flag.set(true));
+}
+
+/// Whether the open that just failed on this thread left an approval
+/// pending. Reading clears it: it describes one open.
+pub(crate) fn take_approval_left_pending() -> bool {
+    APPROVAL_LEFT_PENDING.with(|flag| flag.replace(false))
 }
 
 /// Take the answer that last opened a phone-gated vault on this thread.
@@ -895,19 +917,19 @@ pub(crate) mod tests {
             challenge: [0xab; 32],
         };
         assert_eq!(request.challenge_hex(), "ab".repeat(32));
-        assert_eq!(request.describe(), "saving vault 'work'");
+        assert_eq!(request.action(), "save vault 'work'");
         request.operation = Operation::Unlock;
-        assert_eq!(request.describe(), "opening vault 'work'");
+        assert_eq!(request.action(), "open vault 'work'");
         request.operation = Operation::EnrollKey;
-        assert_eq!(
-            request.describe(),
-            "creating a phone-held key for vault 'work'"
-        );
+        assert_eq!(request.action(), "create the key for vault 'work'");
         request.operation = Operation::Reveal {
             entry: String::new(),
             field: String::new(),
         };
-        assert_eq!(request.describe(), "vault 'work'");
+        assert_eq!(request.action(), "use vault 'work'");
+        // One name per kind, whoever asks: a request in hand, or a
+        // record of one (`approve`, `approvals pending`).
+        assert_eq!(action_name(RequestKind::Save, "work"), "save vault 'work'");
         assert_eq!(
             ResponseError::Denied("no".into()).to_string(),
             "refused by the approver: no"

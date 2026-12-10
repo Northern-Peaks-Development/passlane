@@ -587,7 +587,7 @@ impl World {
         // stdout starts with the line that carries the link. Which phone
         // is used is said on stderr.
         assert!(
-            before.starts_with("Approval needed to"),
+            before.starts_with("Approval needed: create the key for vault "),
             "nothing precedes the request on stdout: {}",
             before.chars().take(200).collect::<String>()
         );
@@ -608,14 +608,14 @@ impl World {
         self.phone.scan_back();
         let approved = self.approve_ok(&link);
         assert!(
-            approved.contains("enrolling a phone-held key"),
+            approved.contains("Approved: create the key for vault "),
             "{approved}"
         );
         // The deposit continues the *waiting* command — the enrollment
         // never exited, so the guidance must not tell the owner to
         // re-run it (that would start a fresh enrollment and refuse).
         assert!(
-            approved.contains("The command that is enrolling continues now"),
+            approved.contains("The command that is creating the key continues now"),
             "{approved}"
         );
         assert!(
@@ -889,7 +889,13 @@ fn an_enrollment_without_the_scan_back_leaves_the_vault_unchanged() {
     // The request is still pending, waiting for an answer that will not
     // come; it expires on its own.
     let pending = world.run_ok(&["approvals", "pending"]);
-    assert!(pending.contains("create a phone-held key"), "{pending}");
+    assert!(
+        pending.contains(&format!(
+            "create the key for vault '{}' (a phone-held key)",
+            world.vault_name
+        )),
+        "{pending}"
+    );
     assert!(pending.contains("awaiting the approver"), "{pending}");
 }
 
@@ -905,7 +911,7 @@ fn a_denied_enrollment_leaves_the_vault_unchanged() {
     assert!(!out.status.success());
     let denied_out = String::from_utf8_lossy(&out.stderr);
     assert!(
-        denied_out.contains("denied enrolling a phone-held key"),
+        denied_out.contains("Denied: create the key for vault "),
         "{denied_out}"
     );
 
@@ -945,7 +951,7 @@ fn opening_without_a_terminal_is_approved_remotely_and_used_once() {
     // The owner approves from anywhere; the answer is kept in memory by
     // the session agent — nowhere else.
     let approved = world.approve_ok(&link);
-    assert!(approved.contains("opening vault"), "{approved}");
+    assert!(approved.contains("Approved: open vault "), "{approved}");
     assert!(approved.contains("held in memory"), "{approved}");
 
     // The re-run opens the vault and lists (an empty vault).
@@ -988,7 +994,7 @@ fn saving_without_a_terminal_waits_for_its_approval() {
     let mut reader = BufReader::new(child.stdout.take().unwrap());
     let save = read_until_link(&mut reader);
     let approved = world.approve_ok(&save);
-    assert!(approved.contains("saving vault"), "{approved}");
+    assert!(approved.contains("Approved: save vault "), "{approved}");
     assert!(
         approved.contains("The command that is saving continues now"),
         "{approved}"
@@ -1045,7 +1051,7 @@ fn a_denied_save_waits_it_out_and_changes_nothing() {
         String::from_utf8_lossy(&done.stderr)
     );
     let denied_out = String::from_utf8_lossy(&denied.stderr);
-    assert!(denied_out.contains("denied saving vault"), "{denied_out}");
+    assert!(denied_out.contains("Denied: save vault "), "{denied_out}");
     assert!(denied_out.contains("not now"), "{denied_out}");
     assert_eq!(std::fs::read(&world.vault_path).unwrap(), before);
 }
@@ -1086,7 +1092,7 @@ fn with_no_agent_to_keep_it_the_answer_is_refused_and_still_presentable() {
         )
         .unwrap();
     let approved = world.approve_ok(&link);
-    assert!(approved.contains("opening vault"), "{approved}");
+    assert!(approved.contains("Approved: open vault "), "{approved}");
     world.run_ok(&["list"]);
 }
 
@@ -1921,8 +1927,16 @@ fn without_a_terminal_the_link_is_on_stdout_whatever_the_options_say() {
             .find(|line| line.contains("/approve.html#"))
             .unwrap_or_else(|| panic!("{args:?}: the link is on stdout: {stdout}"));
         assert!(
-            line.starts_with("Approval needed to ") && line.contains("(request "),
-            "{args:?}: the line carries the request id: {line}"
+            line.starts_with(&format!(
+                "Approval needed: open vault '{}' (request ",
+                world.vault_name
+            )),
+            "{args:?}: the line says what for and carries the request id: {line}"
+        );
+        assert_eq!(
+            line.split_whitespace().last(),
+            first_link(line).as_deref(),
+            "{args:?}: the link ends the line: {line}"
         );
         assert!(
             first_link(line).is_some(),
@@ -1936,10 +1950,45 @@ fn without_a_terminal_the_link_is_on_stdout_whatever_the_options_say() {
             !stderr.contains('█') && !stderr.contains('▀') && !stderr.contains('▄'),
             "{args:?}: no QR code on a stderr that is not a terminal: {stderr}"
         );
-        assert!(
-            stderr.contains("'passlane approve --response"),
-            "{args:?}: the guidance stays: {stderr}"
+        // The guidance, once (passlane#120, design section 10.9): it is
+        // the error the command ends with, and nothing else repeats or
+        // wraps it. The world runs a session agent, so these two
+        // sentences are all of it.
+        let rid = line
+            .split("(request ")
+            .nth(1)
+            .and_then(|rest| rest.split('…').next())
+            .unwrap();
+        let guidance = format!(
+            "Vault '{}' needs its phone-held key to open (request {rid}…). The link is on \
+             stdout: open it on your phone and approve, then run 'passlane approve --response \
+             <response>' and re-run this command.",
+            world.vault_name
         );
+        assert!(
+            stderr.trim_end().ends_with(&guidance),
+            "{args:?}: the guidance ends the output: {stderr}"
+        );
+        assert_eq!(
+            stderr.matches("'passlane approve --response").count(),
+            1,
+            "{args:?}: the guidance is printed once: {stderr}"
+        );
+        for gone in [
+            "Scan the QR code",
+            "paste the response below",
+            "The request expires at",
+            "accepted until",
+            "Also tried",
+            "Warning: the session agent's factors",
+            "is locked and this command is running without a terminal",
+            "<blob-from-the-holder>",
+        ] {
+            assert!(
+                !stderr.contains(gone),
+                "{args:?}: {gone:?} is gone: {stderr}"
+            );
+        }
     }
 }
 

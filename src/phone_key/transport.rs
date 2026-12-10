@@ -7,15 +7,16 @@
 //! - **Interactive terminal** — the response is pasted into this process,
 //!   verified, and used at once.
 //! - **Opening a vault without a terminal** — the link is printed (stdout,
-//!   for an agent to relay) and the command exits with guidance. The owner
-//!   approves; `passlane approve --response` hands the answer to the session
-//!   agent; re-running the command finds it there.
+//!   for an agent to relay) and the command exits with guidance, said
+//!   once (passlane#120). The owner approves; `passlane approve
+//!   --response` hands the answer to the session agent; re-running the
+//!   command finds it there.
 //! - **Saving, or enrolling a phone-held key, without a terminal** — the
 //!   seed each needs only exists inside its write (the enrollment's one
 //!   approval is minted there, passlane#89), so the command cannot exit
-//!   and resume. It prints the link and waits for `passlane approve
-//!   --response` to deposit the answer with the session agent, until the
-//!   request expires.
+//!   and resume. It prints the link, says once on stderr what to do and
+//!   until when it waits, and waits for `passlane approve --response` to
+//!   deposit the answer with the session agent.
 //!
 //! In every case the answer exists only in memory: here, or in the agent.
 
@@ -121,10 +122,6 @@ pub(crate) struct Shown<'a> {
     pub rid: &'a str,
     /// Unix seconds after which the request can no longer be approved.
     pub exp: u64,
-    /// Unix seconds until a response to this request can still be
-    /// redeemed (SPEC §4's total-lifetime bound): the approver decides
-    /// inside the window, the relay round trip may take longer.
-    pub redeem_until: u64,
     /// The link belongs on stdout (an agent relays it) rather than stderr.
     pub link_on_stdout: bool,
     /// The vault's key is held by the approval page, not by the app on a
@@ -436,51 +433,35 @@ impl Terminal for RealTerminal {
 }
 
 impl RealTerminal {
-    /// What a run without a terminal on stdin prints: the link on stdout
-    /// for an agent to relay, the QR code and the instructions on
-    /// stderr. Unchanged by the compact block; its rewrite is
-    /// passlane#120. The QR code follows the rules of every other one
-    /// (passlane#116): none with `--no-qr`, none into a stderr that is
-    /// not a terminal, none wider than the terminal.
+    /// What a run without a terminal on stdin prints (passlane#120): the
+    /// link on stdout for a script or an agent to relay, and nothing
+    /// else — no instruction to paste at a prompt that does not exist.
+    /// What to do is said once, by the transport: as the error the
+    /// command ends with, or as its notice before it waits. The QR code
+    /// is drawn only where it can be seen and scanned (passlane#116):
+    /// not with `--no-qr`, not into a stderr that is not a terminal, not
+    /// wider than the terminal. Why a code is missing is not said here:
+    /// the link is on stdout either way.
     fn show_without_a_prompt(&self, shown: &Shown<'_>) {
-        let request = shown.request;
-        println!(
-            "Approval needed to {} (request {}…): {}",
-            request.describe(),
-            short(shown.rid),
-            shown.link
-        );
-        match &shown.qr {
-            Qr::Drawn(qr) => eprintln!("{qr}"),
-            Qr::TooNarrow { columns, needed } => {
-                eprintln!("{}", display::too_narrow_line(*columns, *needed))
-            }
-            Qr::Failed(e) => eprintln!("(no QR: {e})"),
-            Qr::Off | Qr::Unseen => {}
-        }
-        eprintln!(
-            "Scan the QR code with the device that holds the key for vault '{}' (or open the \
-             link there), approve the request, and paste the response below.",
-            request.vault_name
-        );
-        // How long the person has, in the terms they think in: the
-        // approver must decide by the expiry, the pasted answer is
-        // accepted until the redemption bound.
-        let left = shown.exp.saturating_sub(crate::approvals::now_secs());
-        if let Some(at) = chrono::DateTime::from_timestamp(shown.exp as i64, 0) {
-            eprintln!(
-                "The request expires at {} (in about {} minute(s)).",
-                at.with_timezone(&chrono::Local).format("%H:%M:%S"),
-                left.div_ceil(60)
-            );
-        }
-        if let Some(at) = chrono::DateTime::from_timestamp(shown.redeem_until as i64, 0) {
-            eprintln!(
-                "An answer approved in time is accepted until {} even if it arrives later.",
-                at.with_timezone(&chrono::Local).format("%H:%M:%S")
-            );
+        println!("{}", link_line(shown));
+        if let Qr::Drawn(qr) = &shown.qr {
+            eprintln!("{qr}");
         }
     }
+}
+
+/// The stdout line of a run without a terminal: what the approval is
+/// for, the request id that `passlane approve` and `passlane approvals
+/// pending` name it by, and the link as the line's last word — one
+/// whitespace-separated word containing `/approve.html#`, which is what
+/// scripts and agents take it by.
+fn link_line(shown: &Shown<'_>) -> String {
+    format!(
+        "Approval needed: {} (request {}…): {}",
+        shown.request.action(),
+        short(shown.rid),
+        shown.link
+    )
 }
 
 fn short(rid: &str) -> &str {
@@ -800,7 +781,8 @@ impl ResponseSource for LinkTransport {
         // approval page, where the link is the way in.
         let held_by_page = self.holder.webauthn.is_some();
         let qr = self.terminal.qr(&emitted.link);
-        let plan = display::link_plan(self.options, held_by_page, qr.is_drawn());
+        let qr_drawn = qr.is_drawn();
+        let plan = display::link_plan(self.options, held_by_page, qr_drawn);
         // The exact link, on the clipboard the moment it is printed
         // (passlane#93): a person never needs a terminal selection to
         // get it to the approval page. Only with a link that was asked
@@ -813,7 +795,6 @@ impl ResponseSource for LinkTransport {
             link: &emitted.link,
             rid: &emitted.rid,
             exp: emitted.exp,
-            redeem_until: emitted.redeem_until,
             link_on_stdout: !self.interactive,
             held_by_page,
             link_shown: plan.shown,
@@ -859,11 +840,22 @@ impl ResponseSource for LinkTransport {
                 // write is the same kind of step (its one approval is
                 // minted there, passlane#89).
                 Operation::Save | Operation::EnrollKey => {
-                    self.answered_from_elsewhere(request, &emitted)
+                    self.answered_from_elsewhere(request, &emitted, qr_drawn)
                 }
-                _ => Err(ResponseError::Unavailable(
-                    self.relay_guidance(request, &emitted),
-                )),
+                // An open exits and is run again once the approval is
+                // in. The guidance is the command's error, and its only
+                // copy: the unlock chain is told that an approval is
+                // pending, so it ends there instead of wrapping this in
+                // a warning about the factors it tried and asking the
+                // phone again with the next source's (passlane#120).
+                _ => {
+                    super::note_approval_left_pending();
+                    Err(ResponseError::Unavailable(format!(
+                        "{}{}",
+                        self.relay_guidance(request, &emitted, qr_drawn),
+                        self.no_agent_note()
+                    )))
+                }
             }
         };
 
@@ -1153,32 +1145,43 @@ impl LinkTransport {
     }
 
     /// Someone elsewhere approves and runs `passlane approve --response`;
-    /// the answer is deposited with the session agent. Wait for it.
+    /// the answer is deposited with the session agent. Say so once, and
+    /// wait for it.
     fn answered_from_elsewhere(
         &self,
         request: &PhoneRequest,
         emitted: &EmittedRequest,
+        qr_drawn: bool,
     ) -> Result<Answer, ResponseError> {
         if !self.store.is_running() {
             // What cannot exit and be re-run, and why: the seed the
             // request answers only exists during this command's own
-            // write, so an approval given to it dies with it.
+            // write, so an approval given to it dies with it. Approving
+            // would lead nowhere, so the message does not ask for it.
             let (what, when) = match request.operation {
                 Operation::Save => ("Saving", "during the save"),
                 // EnrollKey is the only other operation that gets here.
-                _ => ("Enrolling", "during the re-key write"),
+                _ => ("Creating the key", "during the re-key write"),
             };
             return Err(ResponseError::Unavailable(format!(
-                "{} {} needs a response to a seed that only exists {}, so this command \
-                 cannot exit and be re-run: start 'passlane-agent' (see \
-                 docs/features/session-agent.md) so 'passlane approve --response' can hand the \
-                 answer over, then run the command again — or run it in an interactive \
-                 terminal.",
-                self.relay_guidance(request, emitted),
-                what,
-                when
+                "{} There is no terminal to paste the approval response at and the session \
+                 agent is not running, so the response has nowhere to go. {what} needs a \
+                 response to a seed that only exists {when}, so this command cannot exit and \
+                 be re-run: start 'passlane-agent' (see docs/features/session-agent.md) so \
+                 'passlane approve --response' can hand the answer over, then run the command \
+                 again — or run it in an interactive terminal.",
+                need(request, emitted),
             )));
         }
+        // The one copy of the guidance for a command that waits: nothing
+        // else on stderr says what the link on stdout is for.
+        let until = clock_time(emitted.redeem_until, &chrono::Local)
+            .map(|at| format!(" until {at}"))
+            .unwrap_or_default();
+        self.terminal.note(&format!(
+            "{} This command waits for it{until}.",
+            self.relay_guidance(request, emitted, qr_drawn)
+        ));
         // Wait as long as an answer can still be redeemed: the approver
         // decides inside the request window, but the relay round trip —
         // and `passlane approve --response` — may land after it, until
@@ -1221,38 +1224,70 @@ impl LinkTransport {
     }
 
     /// What to do when the link is out and this command cannot take the
-    /// answer itself.
-    fn relay_guidance(&self, request: &PhoneRequest, emitted: &EmittedRequest) -> String {
-        let verb = match request.operation {
-            Operation::Unlock => "open",
-            Operation::Save => "save",
-            Operation::EnrollKey => "enroll the phone-held key for",
-            Operation::Reveal { .. } => "proceed with",
+    /// answer itself: where the link is, where to approve, and how the
+    /// answer gets back. One sentence pair, printed once per request.
+    fn relay_guidance(
+        &self,
+        request: &PhoneRequest,
+        emitted: &EmittedRequest,
+        qr_drawn: bool,
+    ) -> String {
+        let link = if qr_drawn {
+            "The link is on stdout and in the QR code above"
+        } else {
+            "The link is on stdout"
+        };
+        let approve = if self.holder.webauthn.is_some() {
+            "open it and approve on the approval page"
+        } else {
+            "open it on your phone and approve"
         };
         // A request minted inside this command's own write cannot be
         // answered by a re-run — the next run mints a fresh challenge —
         // so only an open (or reveal) tells the owner to re-run; the
-        // write-shaped ones point at the agent instead (the caller
-        // prefixes the same message with why).
+        // write-shaped ones wait, and their caller says until when.
         let resume = match request.operation {
             Operation::Save | Operation::EnrollKey => "",
             _ => " and re-run this command",
         };
-        let mut text = format!(
-            "Vault '{}' needs its phone-held key to {verb} it (request {}…). The approval \
-             request has been emitted: scan the QR code or relay the link to the holder, \
-             approve it there, then run 'passlane approve --response <blob-from-the-holder>'{resume}.",
-            request.vault_name,
-            short(&emitted.rid)
-        );
-        if !self.store.is_running() {
-            text.push_str(
-                " The session agent is not running, so there is nowhere to keep that answer: \
-                 start 'passlane-agent', or run this command in an interactive terminal and \
-                 paste the response at its prompt.",
-            );
+        format!(
+            "{} {link}: {approve}, then run 'passlane approve --response <response>'{resume}.",
+            need(request, emitted)
+        )
+    }
+
+    /// What a command that exits adds when no session agent is running:
+    /// `passlane approve --response` would have nowhere to put the
+    /// answer.
+    fn no_agent_note(&self) -> &'static str {
+        if self.store.is_running() {
+            ""
+        } else {
+            " The session agent is not running, so there is nowhere to keep that answer: \
+             start 'passlane-agent', or run this command in an interactive terminal and \
+             paste the response at its prompt."
         }
-        text
+    }
+}
+
+/// The first sentence of the no-terminal guidance: which vault needs
+/// what, and the id of the request for it.
+fn need(request: &PhoneRequest, emitted: &EmittedRequest) -> String {
+    let vault = &request.vault_name;
+    let rid = short(&emitted.rid);
+    match request.operation {
+        Operation::Unlock => {
+            format!("Vault '{vault}' needs its phone-held key to open (request {rid}…).")
+        }
+        Operation::Save => {
+            format!("Vault '{vault}' needs its phone-held key to save (request {rid}…).")
+        }
+        Operation::EnrollKey => {
+            format!("Creating the key for vault '{vault}' needs an approval (request {rid}…).")
+        }
+        Operation::Reveal { .. } => {
+            format!("Vault '{vault}' needs an approval (request {rid}…).")
+        }
     }
 }
 
@@ -1448,7 +1483,8 @@ pub(crate) mod tests {
     /// What a scripted terminal was shown, without borrows.
     #[derive(Debug, Clone)]
     struct ShownRecord {
-        describe: String,
+        /// The stdout line of a run without a terminal.
+        link_line: String,
         link: String,
         rid: String,
         link_on_stdout: bool,
@@ -1545,7 +1581,7 @@ pub(crate) mod tests {
     impl Terminal for ScriptedTerminal {
         fn show(&self, shown: &Shown<'_>) {
             let record = ShownRecord {
-                describe: shown.request.describe().to_string(),
+                link_line: link_line(shown),
                 link: shown.link.to_string(),
                 rid: shown.rid.to_string(),
                 link_on_stdout: shown.link_on_stdout,
@@ -1837,7 +1873,10 @@ pub(crate) mod tests {
         // The person was told what for, given the link and the QR target.
         let shown = rig.terminal().shown();
         assert_eq!(shown.len(), 1);
-        assert_eq!(shown[0].describe, "opening vault 'work'");
+        assert_eq!(
+            shown[0].block.heading,
+            "Approve on the approval page: open vault 'work'"
+        );
         assert!(shown[0].link.contains("/approve.html#"));
         assert!(
             !shown[0].link_on_stdout,
@@ -2144,7 +2183,6 @@ pub(crate) mod tests {
             link,
             rid: "0123456789abcdef0123456789abcdef",
             exp: 1_800_000_000 + 290,
-            redeem_until: 1_800_000_000 + 590,
             link_on_stdout: false,
             held_by_page: false,
             link_shown: true,
@@ -3531,7 +3569,7 @@ pub(crate) mod tests {
         let pending = rig.pending();
         assert!(message.contains(&pending[0].rid[..8]), "{message}");
         assert!(
-            message.contains("'passlane approve --response <blob-from-the-holder>'"),
+            message.contains("'passlane approve --response <response>'"),
             "{message}"
         );
         assert!(message.contains("re-run this command"), "{message}");
@@ -3539,18 +3577,105 @@ pub(crate) mod tests {
             message.contains("session agent is not running"),
             "no agent: the owner is told what that means: {message}"
         );
+        // The whole guidance, once (design section 10.9), in the words
+        // of the approval block: the rig's holder is the approval page,
+        // and its terminal draws the QR code.
+        let rid = &pending[0].rid[..8];
+        assert_eq!(
+            message,
+            &format!(
+                "Vault 'work' needs its phone-held key to open (request {rid}…). The link is \
+                 on stdout and in the QR code above: open it and approve on the approval page, \
+                 then run 'passlane approve --response <response>' and re-run this command. \
+                 The session agent is \
+                 not running, so there is nowhere to keep that answer: start 'passlane-agent', \
+                 or run this command in an interactive terminal and paste the response at its \
+                 prompt."
+            )
+        );
+        // The chain is told that this refusal is a pending approval, not
+        // factors that failed. Reading it clears it.
+        assert!(crate::phone_key::take_approval_left_pending());
+        assert!(!crate::phone_key::take_approval_left_pending());
+        // Nothing else is said: no instruction to paste at a prompt that
+        // is not there, no second copy as a note.
+        assert!(
+            rig.terminal().notes().is_empty(),
+            "{:?}",
+            rig.terminal().notes()
+        );
 
         // The link is on stdout for an agent to relay, and nothing is
         // consumed: the request simply waits for the approval.
         let shown = rig.terminal().shown();
         assert!(shown[0].link_on_stdout);
         assert_eq!(shown[0].rid, pending[0].rid);
+        // The stdout line: what for, the request id, and the link as
+        // the last word, which is how scripts and agents take it.
+        assert_eq!(
+            shown[0].link_line,
+            format!(
+                "Approval needed: open vault 'work' (request {rid}…): {}",
+                shown[0].link
+            )
+        );
+        assert!(
+            shown[0].link.contains("/approve.html#"),
+            "{}",
+            shown[0].link
+        );
+        assert_eq!(
+            shown[0].link_line.split_whitespace().last(),
+            Some(shown[0].link.as_str()),
+            "the link is one whitespace-separated word"
+        );
         assert_eq!(pending[0].kind, RequestKind::Unlock);
         assert_eq!(pending[0].state, RequestState::Pending);
         assert_eq!(
             pending[0].challenge.as_deref(),
             Some("5a".repeat(32).as_str())
         );
+    }
+
+    /// The case of design section 10.9: the key is on a phone, stderr is
+    /// not a terminal (no QR code is drawn into it), and a session agent
+    /// runs. The guidance is the two sentences of the design and nothing
+    /// more; it does not point at a QR code that was not drawn.
+    #[test]
+    fn non_interactive_open_of_a_phone_held_vault_says_what_to_do_once() {
+        for (qr, link_is) in [
+            (Qr::Unseen, "The link is on stdout"),
+            (Qr::Off, "The link is on stdout"),
+            (
+                Qr::TooNarrow {
+                    columns: 80,
+                    needed: 105,
+                },
+                "The link is on stdout",
+            ),
+            (
+                Qr::Drawn("(QR code)\n".into()),
+                "The link is on stdout and in the QR code above",
+            ),
+        ] {
+            let mut rig = Rig::new(false, true, pasting(|_, _| None));
+            rig.transport.holder.webauthn = None;
+            *rig.terminal.qr.lock().unwrap() = qr.clone();
+            let err = rig.ask(Operation::Unlock).unwrap_err();
+            let rid = &rig.pending()[0].rid[..8];
+            assert_eq!(
+                err,
+                ResponseError::Unavailable(format!(
+                    "Vault 'work' needs its phone-held key to open (request {rid}…). {link_is}: \
+                     open it on your phone and approve, then run 'passlane approve --response \
+                     <response>' and re-run this command."
+                )),
+                "{qr:?}"
+            );
+            assert!(crate::phone_key::take_approval_left_pending(), "{qr:?}");
+            assert!(rig.terminal().notes().is_empty(), "{qr:?}");
+            assert_eq!(rig.terminal().shown()[0].qr_drawn, qr.is_drawn());
+        }
     }
 
     #[test]
@@ -3577,7 +3702,32 @@ pub(crate) mod tests {
         let answer = rig.ask(Operation::Save).unwrap();
         assert_eq!(answer.response.as_slice(), ANSWER);
         assert_eq!(answer.origin, AnswerOrigin::SessionAgent);
-        assert!(rig.terminal().shown()[0].link_on_stdout);
+        let shown = rig.terminal().shown();
+        assert!(shown[0].link_on_stdout);
+        assert!(
+            shown[0]
+                .link_line
+                .starts_with("Approval needed: save vault 'work' (request "),
+            "{}",
+            shown[0].link_line
+        );
+        // A command that waits says once, on stderr, what the link is
+        // for and until when it waits. It is not told to be re-run, and
+        // that an approval is pending is no business of the unlock chain.
+        let notes = rig.terminal().notes();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let rid = &rig.pending()[0].rid[..8];
+        assert!(
+            notes[0].starts_with(&format!(
+                "Vault 'work' needs its phone-held key to save (request {rid}…). The link is \
+                 on stdout and in the QR code above: open it and approve on the approval page, \
+                 then run 'passlane approve --response <response>'. This command waits for it \
+                 until "
+            )),
+            "{notes:?}"
+        );
+        assert!(!notes[0].contains("re-run"), "{notes:?}");
+        assert!(!crate::phone_key::take_approval_left_pending());
         // The approval left the request granted (the depositor's doing).
         assert!(matches!(
             rig.pending()[0].state,
@@ -3607,7 +3757,25 @@ pub(crate) mod tests {
         let answer = rig.ask(Operation::EnrollKey).unwrap();
         assert_eq!(answer.response.as_slice(), ANSWER);
         assert_eq!(answer.origin, AnswerOrigin::SessionAgent);
-        assert!(rig.terminal().shown()[0].link_on_stdout);
+        let shown = rig.terminal().shown();
+        assert!(shown[0].link_on_stdout);
+        assert!(
+            shown[0]
+                .link_line
+                .starts_with("Approval needed: create the key for vault 'work' (request "),
+            "{}",
+            shown[0].link_line
+        );
+        let notes = rig.terminal().notes();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].starts_with("Creating the key for vault 'work' needs an approval (request "),
+            "{notes:?}"
+        );
+        assert!(
+            notes[0].contains("This command waits for it until "),
+            "{notes:?}"
+        );
         assert_eq!(
             rig.pending()[0].kind, RequestKind::EnrollKey,
             "the wait was for the create-key approval"
@@ -3633,6 +3801,17 @@ pub(crate) mod tests {
         assert!(
             !message.contains("re-run this command"),
             "the enrollment cannot resume; the guidance must not say to re-run: {message}"
+        );
+        // Said once: the agent and the terminal are each named one time.
+        assert_eq!(message.matches("'passlane-agent'").count(), 1, "{message}");
+        assert_eq!(
+            message.matches("interactive terminal").count(),
+            1,
+            "{message}"
+        );
+        assert!(
+            rig.terminal().notes().is_empty(),
+            "the error is the only copy"
         );
         assert_eq!(rig.terminal().shown().len(), 1, "the link is still shown");
     }
@@ -3672,6 +3851,23 @@ pub(crate) mod tests {
         assert!(message.contains("only exists during the save"), "{message}");
         assert!(message.contains("'passlane-agent'"), "{message}");
         assert!(message.contains("interactive terminal"), "{message}");
+        let rid = &rig.pending()[0].rid[..8];
+        assert_eq!(
+            message,
+            &format!(
+                "Vault 'work' needs its phone-held key to save (request {rid}…). There is no \
+                 terminal to paste the approval response at and the session agent is not \
+                 running, so the response has nowhere to go. Saving needs a response to a seed \
+                 that only exists during the save, so this command cannot exit and be re-run: \
+                 start 'passlane-agent' (see docs/features/session-agent.md) so 'passlane \
+                 approve --response' can hand the answer over, then run the command again — or \
+                 run it in an interactive terminal."
+            )
+        );
+        assert!(
+            rig.terminal().notes().is_empty(),
+            "the error is the only copy"
+        );
         assert_eq!(rig.terminal().shown().len(), 1, "the link is still shown");
     }
 
