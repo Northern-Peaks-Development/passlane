@@ -177,10 +177,12 @@ Run the init command to create a new vault file, or to link passlane to an exist
 passlane init
 ```
 
-The questions come in three groups, the same for a new and an existing vault, and `passlane vault add` asks them
-too: **Vault** (`Name:`, new or existing, `Location:`), **Protection** (`Master password:`, `Keyfile (optional):`,
-`Second factor:` — your phone, a hardware key, or none) and **Finish** (make it the active vault, store the master
-password in the keychain). The location may be a file or a folder, and a path with `~`, quotes or `\ ` (as a
+The questions come in three groups, in the same order for a new and an existing vault, and `passlane vault add`
+asks them too: **Vault** (`Name:`, new or existing, `Location:`), **Protection** (the master password, `Keyfile
+(optional):`, the second factor — your phone, a hardware key, or none) and **Finish** (make it the active vault,
+store the master password in the keychain). Two prompts differ by path: a new vault asks `Master password:` and
+then `Repeat master password:`, and `Second factor:`; an existing vault asks for the master password once, and
+`Second factor this vault opens with:`. The location may be a file or a folder, and a path with `~`, quotes or `\ ` (as a
 terminal writes a dragged file) is accepted. The command ends with a summary of the vault:
 
 ```

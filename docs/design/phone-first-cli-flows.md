@@ -1,7 +1,9 @@
 # Phone-first CLI flows
 
 Design for issue #111. Status: **agreed** (2026-12-09) and **implemented** (2026-12-10) by the
-issues of [section 11](#11-implementation-issues), #114 to #121. The open questions are answered in
+issues of [section 11](#11-implementation-issues), #114 to #121, with one part still open: the
+no-terminal output of the phone transport (item 7, issue #120, [section 10.9](#109-show-without-a-terminal)),
+whose "after" transcript is still the design's text. The open questions are answered in
 [Decisions](#decisions). Where the implementation corrected the design, the section says so; the
 "Today" columns and the "before" transcripts describe the CLI as it was at `77df467`.
 
@@ -478,7 +480,8 @@ approval-page approver named `approval-page`. With the iOS app as the phone, the
 (`'iPhone'`) and the tip line reads "Approve with a timed session to skip re-asking while it lasts."
 
 **After** transcripts were written by hand from this design and, once it was implemented, checked
-against the CLI built from master and run the same way (#121), with the test suite's simulated
+against the CLI built from the branch of #121 (master at `adb3950` plus that issue's change of the
+unlock prompt) and run the same way, with the repository's simulated
 Passlane app as the phone. They are edited like the before transcripts, and the phone's name is
 written `'iPhone'` where the simulator's was printed. What the check changed: the commands of a
 closing summary carry `--vault <name>` for a vault that is not the active one (10.1 to 10.4), and
