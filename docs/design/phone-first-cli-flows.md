@@ -300,10 +300,13 @@ Vault 'work' added.
 
 ! Keep the recovery sheet offline. Without your phone it is the only way into this vault
   ('passlane hwkey remove --secret').
+Tip: a save always asks. To skip the open in later commands, choose a time limit when you
+  approve it.
 ```
 
 The warning appears only for a vault with a second factor (the hardware-key variant names the
-slot's secret instead of the sheet).
+slot's secret instead of the sheet). The tip appears only for a phone-keyed vault
+([section 6](#6-enrollment)).
 
 `init` prints the same block and one more line: `Passlane is set up. 'passlane add' stores your
 first entry.`
@@ -322,11 +325,26 @@ first entry.`
    Vault 'work' now needs your phone 'iPhone' to open and save.
    ! Keep the recovery sheet offline. Without your phone it is the only way into this vault
      ('passlane hwkey remove --secret').
-   Tip: choose a time limit when you approve, and commands in that time do not ask again.
+   Tip: a save always asks. To skip the open in later commands, choose a time limit when you
+     approve it.
    ```
 
-   In `vault add` the first two lines are part of the closing summary instead, so they are not said
-   twice.
+   In `vault add` the warning and the tip are part of the closing summary instead, and its
+   `Opens with` row is the first line, so nothing is said twice.
+
+The tip was corrected while implementing #119 (2026-12-10), as the save block's second line was in
+#115: a save rotates the seed and always needs its own approval, so no time limit makes commands
+"not ask again". The first wording said "Tip: choose a time limit when you approve, and commands in
+that time do not ask again."
+
+**When the key is held by the approval page**, the three lines name the page, and the tip names the
+command, since the page has no choice of a time limit (as in the save block of section 3):
+`Using the approval page 'approval-page'.`, `Vault 'work' now needs the approval page
+'approval-page' to open and save.`, `Without the approval page it is the only way into this vault`,
+and `Tip: a save always asks. To skip the open in later commands, run 'passlane unlock --session'
+first.`
+
+The commands in the warning and the tip carry `--vault <name>` unless the vault is the active one.
 
 Removed: "The pinned approver 'iPhone' will hold the key for this vault.", "Asking 'iPhone' to
 create the key…", "This enrollment needs one approval from that device…", and the paragraph
@@ -334,8 +352,14 @@ create the key…", "This enrollment needs one approval from that device…", an
 2026-12-08)…". The sentence "Paste only the response the terminal is waiting for; a response from
 an earlier request is refused" moves into the error a stale response already gets.
 
-In `hwkey add --phone` the master-password prompt stays where it is (first), since nothing is
-explained before it any more.
+In `hwkey add --phone` the master-password prompt is first, since nothing is explained before it
+any more: what can be refused without a prompt (no phone paired and no terminal to pair at, an
+unknown `--approver`) is refused before it, and the phone is named, paired or chosen after it.
+
+Before the pairing of a first enrollment one line says why it starts: `No phone is paired yet, so
+pair first: the Passlane app you pair now will hold the key for this vault. (No app? Cancel here,
+run 'passlane approvals enroll' to use the approval page, then run this command again.)` After a
+pairing, `Using your phone …` is not printed: the pairing has just named the phone.
 
 ## 7. Formatting and colour
 
@@ -534,6 +558,8 @@ Vault 'work' added.
 
 ! Keep the recovery sheet offline. Without your phone it is the only way into this vault
   ('passlane hwkey remove --secret').
+Tip: a save always asks. To skip the open in later commands, choose a time limit when you
+  approve it.
 ```
 
 ### 10.2 `vault add`: new vault, no second factor
@@ -665,6 +691,8 @@ Vault 'work' added.
 
 ! Keep the recovery sheet offline. Without your phone it is the only way into this vault
   ('passlane hwkey remove --secret').
+Tip: a save always asks. To skip the open in later commands, choose a time limit when you
+  approve it.
 ```
 
 ### 10.4 `vault add`: existing vault, no second factor
@@ -774,6 +802,8 @@ Vault 'default' added.
 
 ! Keep the recovery sheet offline. Without your phone it is the only way into this vault
   ('passlane hwkey remove --secret').
+Tip: a save always asks. To skip the open in later commands, choose a time limit when you
+  approve it.
 
 Passlane is set up. 'passlane add' stores your first entry.
 ```
@@ -833,8 +863,9 @@ Received 1008 characters.
 
 Vault 'plain' now needs your phone 'iPhone' to open and save.
 ! Keep the recovery sheet offline. Without your phone it is the only way into this vault
-  ('passlane hwkey remove --secret').
-Tip: choose a time limit when you approve, and commands in that time do not ask again.
+  ('passlane --vault plain hwkey remove --secret').
+Tip: a save always asks. To skip the open in later commands, choose a time limit when you
+  approve it.
 ```
 
 ### 10.7 `show` on a phone-keyed vault

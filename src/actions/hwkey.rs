@@ -6,7 +6,6 @@ use keepass_ng::ChallengeResponseKey;
 use passlane_core::challenge::ChallengeFactor;
 use passlane_core::hwkey::HwKeyConfig;
 use passlane_core::vault::keepass_vault::KeepassVault;
-use zeroize::Zeroize;
 
 use crate::actions::{
     Action, ChallengeKey, at_a_terminal, hardware_key_needs_a_terminal, unlock_keepass,
@@ -15,6 +14,7 @@ use crate::hwkey;
 use crate::phone_key::ResponseSource;
 use crate::phone_key::transport::LinkTransport;
 use crate::session_agent::{SessionFactors, session_factors};
+use crate::ui::style::{self, Role, Stream};
 use crate::vault_registry::{self, PhoneKeyConfig, VaultConfig};
 use passlane_core::vault::entities::Error;
 
@@ -168,19 +168,23 @@ impl HwKeyAction {
             return Err(enrolled.already_enrolled(&config.name));
         }
 
-        // 1. Who holds the key. An already-pinned approver is used unless
-        //    told otherwise; with none pinned, pair first.
-        let holder = choose_holder(add.approver.as_deref(), add.page.as_deref())?;
+        // 1. Who holds the key. An already-paired phone is used unless
+        //    told otherwise. Everything that can be refused without a
+        //    prompt is refused here, before the master password is asked
+        //    for; the phone is named, paired or chosen after it (design
+        //    section 6: nothing is said ahead of the password prompt).
+        let choice = resolve_holder(add.approver.as_deref())?;
+
+        // 2. Open the vault on the factors it has today — through the
+        //    unlock chain, like any command.
+        let unlocked = unlock_keepass(ChallengeKey::Given(None))?;
+        let password = zeroize::Zeroizing::new(unlocked.factors.master_password.to_string());
+
+        let holder = settle_holder(choice, add.page.as_deref())?;
+        let held = Holder::of(&holder);
         let holder_kid = holder
             .enc_kid()
             .map_err(|e| Error::new(&format!("the pinned approver's key is unusable: {e}")))?;
-        println!(
-            "Asking '{}' to create the key for vault '{}'. On that device: print or save the \
-             recovery sheet it shows, then scan or type the secret back from that copy — the \
-             key is not enrolled until you do.",
-            holder.label, config.name
-        );
-        println!("{}", enrollment_approval_notice());
 
         let dir = crate::approvals::state_dir();
         let source = Arc::new(LinkTransport::new(
@@ -190,34 +194,28 @@ impl HwKeyAction {
             Arc::new(crate::session_agent::AgentAnswerStore),
         ));
 
-        // 2. Open the vault on the factors it has today — through the
-        //    unlock chain, like any command — then re-key in one
-        //    approval: the save's own fresh seed is the create-key
-        //    request, and its answer re-keys the vault (gated on the
-        //    recovery sheet's scan-back).
-        let unlocked = unlock_keepass(ChallengeKey::Given(None))?;
-        let mut password = unlocked.factors.master_password.to_string();
-        let recorded = enroll_and_record(
+        // 3. Re-key in one approval: the save's own fresh seed is the
+        //    create-key request, and its answer re-keys the vault (gated
+        //    on the recovery sheet's scan-back). The approval block is
+        //    the one place that says what happens on the phone.
+        enroll_and_record(
             &config,
             &password,
             &mut { unlocked }.vault,
             holder_kid,
             source,
             &|entry| vault_registry::set_phone_key(&config.name, entry),
-        );
-        password.zeroize();
-        let enrolled = recorded?;
+        )?;
 
-        Ok(format!(
-            "Phone-held key enrolled for vault '{}' ({}). Every open and save now asks that \
-             device for an approval; 'passlane unlock --session <secs>' holds one approval in \
-             the session agent for repeated use. Keep the recovery sheet offline: without \
-             that device, it is the only way in ('passlane hwkey remove --secret').",
-            config.name,
-            crate::actions::approvals::describe_holder(
-                &enrolled,
-                crate::approvals::load_peers_pinned(&crate::approvals::state_dir()),
-            )
+        // The approval block ends on stderr; a blank line there sets the
+        // result apart from it without putting one into stdout.
+        eprintln!();
+        let active = vault_registry::get_active().as_deref() == Some(config.name.as_str());
+        Ok(enrolled_statement(
+            &config.name,
+            &held,
+            active,
+            style::enabled(Stream::Stdout),
         ))
     }
 
@@ -365,17 +363,112 @@ impl HwKeyAction {
     }
 }
 
-/// The enrollment ceremony's approval count, announced before the first
-/// request goes out (passlane#72): an approval's link arriving
-/// unannounced is when users lose track of which response is current, so
-/// what the one request does is named up front — and passlane#89 made it
-/// one request: the create-key approval answers the very challenge the
-/// re-key write uses, so no second approval exists.
-pub(crate) fn enrollment_approval_notice() -> &'static str {
-    "This enrollment needs one approval from that device: create the key on it (print or save \
-     the recovery sheet, then scan it back) — answering that request also re-keys the vault \
-     with the key. Paste only the response the terminal is waiting for; a response from an \
-     earlier request is refused."
+/// Who holds a vault's key, in the words the messages use for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Holder {
+    /// The name it was paired under.
+    pub label: String,
+    /// The approval page holds the key, not the app on a phone.
+    pub page: bool,
+}
+
+impl Holder {
+    pub(crate) fn of(pin: &passlane_approval::keys::PeerPin) -> Self {
+        Self {
+            label: pin.label.clone(),
+            page: pin.webauthn.is_some(),
+        }
+    }
+
+    /// `your phone 'iPhone'`, or `the approval page 'approval-page'`.
+    pub(crate) fn phrase(&self) -> String {
+        if self.page {
+            format!("the approval page '{}'", self.label)
+        } else {
+            format!("your phone '{}'", self.label)
+        }
+    }
+
+    /// The half line under the factor answer that names the holder
+    /// (design section 6): the only thing said between the answer and the
+    /// approval block.
+    pub(crate) fn using_line(&self) -> String {
+        if self.page {
+            format!("Using the approval page '{}'.", self.label)
+        } else {
+            format!("Using your phone '{}'.", self.label)
+        }
+    }
+}
+
+/// What to keep for the day the holder is lost, and the command that
+/// uses it. `recover` is that command for the vault in question.
+pub(crate) fn recovery_sheet_warning(page: bool, recover: &str) -> String {
+    if page {
+        format!(
+            "Keep the recovery sheet offline. Without the approval page it is the only way into \
+             this\n  vault ('{recover}')."
+        )
+    } else {
+        format!(
+            "Keep the recovery sheet offline. Without your phone it is the only way into this \
+             vault\n  ('{recover}')."
+        )
+    }
+}
+
+/// The advice an enrollment ends with, in the terms of the holder's own
+/// approval screen: the app has the choice of a time limit; the approval
+/// page answers once only, so its users get the command that needs no
+/// such choice. It promises what a time limit gives and no more: a save
+/// rotates the seed, so it always asks. `unlock_session` is `passlane
+/// unlock --session` for the vault in question.
+pub(crate) fn time_limit_tip(page: bool, unlock_session: &str) -> String {
+    if page {
+        format!(
+            "Tip: a save always asks. To skip the open in later commands, run\n  \
+             '{unlock_session}' first."
+        )
+    } else {
+        "Tip: a save always asks. To skip the open in later commands, choose a time limit when \
+         you\n  approve it."
+            .to_string()
+    }
+}
+
+/// The one statement `hwkey add --phone` ends with (design section 6):
+/// the result, what to keep, and the advice. `vault add` says the same
+/// three things inside its closing summary. The commands it names carry
+/// `--vault` unless the vault is the active one.
+fn enrolled_statement(vault: &str, holder: &Holder, active: bool, styled: bool) -> String {
+    let command = |command: &str| {
+        if active {
+            format!("passlane {command}")
+        } else {
+            format!("passlane --vault {vault} {command}")
+        }
+    };
+    [
+        style::paint(
+            Role::Success,
+            &format!(
+                "Vault '{vault}' now needs {} to open and save.",
+                holder.phrase()
+            ),
+            styled,
+        ),
+        style::paint(
+            Role::Warning,
+            &recovery_sheet_warning(holder.page, &command("hwkey remove --secret")),
+            styled,
+        ),
+        style::paint(
+            Role::Dim,
+            &time_limit_tip(holder.page, &command("unlock --session")),
+            styled,
+        ),
+    ]
+    .join("\n")
 }
 
 /// Record (or clear) the vault's enrolled factor in the registry.
@@ -432,25 +525,33 @@ pub(crate) fn choose_registered_holder(
              fresh pairing is a new device identity that holds no key for this vault.",
         )),
         [one] => {
-            println!(
-                "The pinned approver '{}' will be asked for the vault's key (it must be the \
-                 device the vault was enrolled with).",
-                one.label
-            );
+            eprintln!("{}", Holder::of(one).using_line());
             Ok(one.clone())
         }
         many => {
             let labels: Vec<&str> = many.iter().map(|peer| peer.label.as_str()).collect();
-            let choice =
-                inquire::Select::new("Which device holds the key for this vault?", labels.clone())
-                    .prompt()
-                    .map_err(|_| Error::new("registration aborted: no device was chosen"))?;
+            let choice = inquire::Select::new("Which phone?", labels.clone())
+                .with_help_message("The phone this vault's key was created on.")
+                .prompt()
+                .map_err(|_| Error::new("registration aborted: no device was chosen"))?;
             many.iter()
                 .find(|peer| peer.label == choice)
                 .cloned()
                 .ok_or_else(|| Error::new("internal: the chosen approver disappeared"))
         }
     }
+}
+
+/// How the holder of a new key is settled, once everything that can be
+/// refused without a prompt has been.
+#[derive(Debug)]
+pub(crate) enum HolderChoice {
+    /// The one named by `--approver`, or the only one paired.
+    Known(passlane_approval::keys::PeerPin),
+    /// Nothing is paired: the app pairing runs first (passlane#84).
+    Pair,
+    /// Several are paired: the person chooses.
+    Among(Vec<passlane_approval::keys::PeerPin>),
 }
 
 /// The pinned approver that will hold the vault's key: the one named by
@@ -465,13 +566,32 @@ pub(crate) fn choose_registered_holder(
 /// `--approver`), everything else — the holder's answers and, through
 /// the session agent, even the password — can arrive without a terminal,
 /// so enrollment works over SSH or from an agent platform too.
+///
+/// What it says is one half line, `Using your phone 'iPhone'.` (or the
+/// pairing, or `Which phone?`): what happens on the phone is said once,
+/// by the approval block.
 pub(crate) fn choose_holder(
     approver: Option<&str>,
     page: Option<&str>,
 ) -> Result<passlane_approval::keys::PeerPin, Error> {
+    settle_holder(resolve_holder(approver)?, page)
+}
+
+/// The first half of [`choose_holder`]: no prompt and no output, only
+/// the refusals — so a command can make them before it asks for
+/// anything else.
+pub(crate) fn resolve_holder(approver: Option<&str>) -> Result<HolderChoice, Error> {
     let peers = crate::approvals::load_peers_pinned(&crate::approvals::state_dir())
         .map_err(|e| Error::new(&e))?;
-    if approver.is_none() && peers.len() != 1 && !std::io::stdin().is_terminal() {
+    holder_choice(approver, peers, std::io::stdin().is_terminal())
+}
+
+fn holder_choice(
+    approver: Option<&str>,
+    mut peers: Vec<passlane_approval::keys::PeerPin>,
+    at_a_terminal: bool,
+) -> Result<HolderChoice, Error> {
+    if approver.is_none() && peers.len() != 1 && !at_a_terminal {
         return Err(Error::new(&match peers.as_slice() {
             [] => "nothing is pinned yet, and pairing needs an interactive terminal: run \
                    'passlane approvals pair' at a terminal — or 'passlane approvals enroll' \
@@ -492,6 +612,7 @@ pub(crate) fn choose_holder(
             .iter()
             .find(|peer| peer.label == label)
             .cloned()
+            .map(HolderChoice::Known)
             .ok_or_else(|| {
                 let known: Vec<&str> = peers.iter().map(|peer| peer.label.as_str()).collect();
                 Error::new(&format!(
@@ -506,30 +627,41 @@ pub(crate) fn choose_holder(
                 ))
             });
     }
-    match peers.as_slice() {
-        [] => {
-            println!(
-                "No approver is pinned yet, so pair first: the iOS app you pair now will hold \
-                 the key for this vault. (No app? Cancel here, run 'passlane approvals enroll' \
-                 to pin the approval page, then re-run this command.)"
-            );
+    Ok(match peers.len() {
+        0 => HolderChoice::Pair,
+        1 => HolderChoice::Known(peers.remove(0)),
+        _ => HolderChoice::Among(peers),
+    })
+}
+
+/// What is said before the pairing a first enrollment starts with.
+const PAIR_FIRST: &str = "No phone is paired yet, so pair first: the Passlane app you pair now \
+                          will hold the key for this vault. (No app? Cancel here, run 'passlane \
+                          approvals enroll' to use the approval page, then run this command \
+                          again.)";
+
+/// The second half of [`choose_holder`]: name the holder, or pair, or
+/// ask which. Everything it prints is for the person at the terminal, so
+/// it goes to stderr.
+pub(crate) fn settle_holder(
+    choice: HolderChoice,
+    page: Option<&str>,
+) -> Result<passlane_approval::keys::PeerPin, Error> {
+    match choice {
+        HolderChoice::Known(one) => {
+            eprintln!("{}", Holder::of(&one).using_line());
+            Ok(one)
+        }
+        HolderChoice::Pair => {
+            eprintln!("{PAIR_FIRST}");
             Ok(crate::actions::approvals::pair_approver(page)?)
         }
-        [one] => {
-            println!(
-                "The pinned approver '{}' will hold the key for this vault.",
-                one.label
-            );
-            Ok(one.clone())
-        }
-        many => {
+        HolderChoice::Among(many) => {
             let labels: Vec<&str> = many.iter().map(|peer| peer.label.as_str()).collect();
-            let choice = inquire::Select::new(
-                "Which device should hold the key for this vault?",
-                labels.clone(),
-            )
-            .prompt()
-            .map_err(|_| Error::new("enrollment aborted: no device was chosen"))?;
+            let choice = inquire::Select::new("Which phone?", labels.clone())
+                .with_help_message("The phone that will hold the key for this vault.")
+                .prompt()
+                .map_err(|_| Error::new("enrollment aborted: no device was chosen"))?;
             many.iter()
                 .find(|peer| peer.label == choice)
                 .cloned()
@@ -953,25 +1085,157 @@ mod tests {
     }
 
     #[test]
-    fn the_enrollment_announces_its_approval_sequence_up_front() {
-        // passlane#72: the ceremony's approvals must be countable by the
-        // user — the count (one, passlane#89), what the one request does,
-        // and the one-paste rule.
-        let notice = enrollment_approval_notice();
-        assert!(notice.contains("one approval"), "{notice}");
-        assert!(notice.contains("create the key"), "{notice}");
-        assert!(
-            notice.contains("re-keys the vault"),
-            "it says the one request is the re-key too: {notice}"
+    fn the_enrollment_ends_with_one_statement() {
+        // Design section 6: the result, what to keep, and the advice —
+        // nothing about the holder's date or the session agent.
+        let phone = Holder {
+            label: "iPhone".into(),
+            page: false,
+        };
+        assert_eq!(
+            enrolled_statement("work", &phone, true, false),
+            "Vault 'work' now needs your phone 'iPhone' to open and save.\n\
+             ! Keep the recovery sheet offline. Without your phone it is the only way into this vault\n\
+             \x20 ('passlane hwkey remove --secret').\n\
+             Tip: a save always asks. To skip the open in later commands, choose a time limit when you\n\
+             \x20 approve it."
         );
+    }
+
+    #[test]
+    fn the_closing_statement_names_the_vault_its_commands_reach() {
+        // 'hwkey remove' works on the vault the command targets: for a
+        // vault that is not the active one a plain command would reach
+        // another vault.
+        let phone = Holder {
+            label: "iPhone".into(),
+            page: false,
+        };
+        let text = enrolled_statement("work", &phone, false, false);
         assert!(
-            notice.contains("only the response the terminal is waiting for"),
-            "{notice}"
+            text.contains("('passlane --vault work hwkey remove --secret')"),
+            "{text}"
         );
+    }
+
+    #[test]
+    fn the_closing_statement_promises_no_more_than_a_time_limit_gives() {
+        // A save rotates the seed, so it always asks: the tip must not
+        // say that commands "do not ask again" during a time limit.
+        for page in [false, true] {
+            let tip = time_limit_tip(page, "passlane unlock --session");
+            assert!(tip.starts_with("Tip: a save always asks."), "{tip}");
+            assert!(tip.contains("To skip the open in later commands"), "{tip}");
+            assert!(!tip.contains("do not ask again"), "{tip}");
+        }
+    }
+
+    #[test]
+    fn a_key_held_by_the_approval_page_is_not_called_a_phone() {
+        // The page has no choice of a time limit, so its users are given
+        // the command instead — as in the save block.
+        let page = Holder {
+            label: "approval-page".into(),
+            page: true,
+        };
+        assert_eq!(
+            page.using_line(),
+            "Using the approval page 'approval-page'."
+        );
+        assert_eq!(
+            enrolled_statement("work", &page, false, false),
+            "Vault 'work' now needs the approval page 'approval-page' to open and save.\n\
+             ! Keep the recovery sheet offline. Without the approval page it is the only way into this\n\
+             \x20 vault ('passlane --vault work hwkey remove --secret').\n\
+             Tip: a save always asks. To skip the open in later commands, run\n\
+             \x20 'passlane --vault work unlock --session' first."
+        );
+    }
+
+    #[test]
+    fn the_closing_statement_is_the_same_text_with_and_without_colour() {
+        let phone = Holder {
+            label: "iPhone".into(),
+            page: false,
+        };
+        let plain = enrolled_statement("work", &phone, true, false);
+        let styled = enrolled_statement("work", &phone, true, true);
+        assert!(!plain.contains('\x1b'));
+        assert!(styled.contains('\x1b'));
+        for line in plain.lines() {
+            let text = line.trim_start_matches("! ");
+            assert!(styled.contains(text), "{text} is in: {styled}");
+        }
+    }
+
+    #[test]
+    fn the_holder_is_named_in_half_a_line() {
+        let one = pin("iPhone");
+        assert_eq!(Holder::of(&one).using_line(), "Using your phone 'iPhone'.");
+        let mut page = pin("approval-page");
+        page.webauthn = Some(passlane_approval::keys::WebauthnPin {
+            rp_id: "page.test".into(),
+            origin: "https://page.test".into(),
+        });
+        assert!(Holder::of(&page).page);
+    }
+
+    #[test]
+    fn the_holder_is_settled_without_a_prompt_where_it_can_be() {
+        // The only one paired, at a terminal or not.
+        for terminal in [true, false] {
+            match holder_choice(None, vec![pin("iPhone")], terminal).unwrap() {
+                HolderChoice::Known(one) => assert_eq!(one.label, "iPhone"),
+                other => panic!("the only phone is the holder: {other:?}"),
+            }
+        }
+        // The one named, among several, without a terminal.
+        match holder_choice(Some("b"), vec![pin("a"), pin("b")], false).unwrap() {
+            HolderChoice::Known(one) => assert_eq!(one.label, "b"),
+            other => panic!("the named phone is the holder: {other:?}"),
+        }
+        // At a terminal: pairing with none, the question with several.
+        assert!(matches!(
+            holder_choice(None, vec![], true).unwrap(),
+            HolderChoice::Pair
+        ));
+        assert!(matches!(
+            holder_choice(None, vec![pin("a"), pin("b")], true).unwrap(),
+            HolderChoice::Among(many) if many.len() == 2
+        ));
+    }
+
+    #[test]
+    fn a_holder_that_needs_a_prompt_is_refused_without_a_terminal() {
+        // Refused before anything is asked or opened; the wording is the
+        // one scripts and the skill match.
+        let none = holder_choice(None, vec![], false).unwrap_err().message;
         assert!(
-            notice.contains("refused"),
-            "it warns that an earlier request's response does not pass: {notice}"
+            none.contains("'passlane approvals pair' at a terminal"),
+            "{none}"
         );
+        assert!(none.contains("re-run this command"), "{none}");
+        let several = holder_choice(None, vec![pin("a"), pin("b")], false)
+            .unwrap_err()
+            .message;
+        assert!(several.contains("--approver <label>"), "{several}");
+        let unknown = holder_choice(Some("c"), vec![pin("a")], true)
+            .unwrap_err()
+            .message;
+        assert!(
+            unknown.contains("No pinned approver labeled 'c'"),
+            "{unknown}"
+        );
+    }
+
+    #[test]
+    fn the_pairing_note_uses_the_words_of_the_design() {
+        assert!(
+            PAIR_FIRST.starts_with("No phone is paired yet"),
+            "{PAIR_FIRST}"
+        );
+        assert!(!PAIR_FIRST.contains("pinned"), "{PAIR_FIRST}");
+        assert!(!PAIR_FIRST.contains("approver"), "{PAIR_FIRST}");
     }
 
     #[test]

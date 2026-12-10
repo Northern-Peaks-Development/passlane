@@ -489,14 +489,14 @@ impl World {
         let mut reader = BufReader::new(child.stdout.take().unwrap());
         let (before, link) = read_output_until_link(&mut reader);
         assert!(link.contains("approve.html#"), "{link}");
-        // The ceremony is announced as one approval, and the request it
-        // waits for is the create-key one — there is no second approval.
-        assert!(before.contains("one approval"), "{before}");
+        // Nothing is announced ahead of the request (design section 6):
+        // stdout starts with the line that carries the link. Which phone
+        // is used is said on stderr.
         assert!(
-            before.contains("re-keys the vault"),
-            "the announcement says what the one request does: {before}"
+            before.starts_with("Approval needed to"),
+            "nothing precedes the request on stdout: {}",
+            before.chars().take(200).collect::<String>()
         );
-        assert!(before.contains("recovery sheet"), "{before}");
 
         // Nothing has happened to the vault yet: no key exists, no factor
         // is recorded, the file is byte for byte as it was — the write
@@ -538,8 +538,29 @@ impl World {
             String::from_utf8_lossy(&rest.stderr)
         );
         let out = String::from_utf8_lossy(&rest.stdout);
-        assert!(out.contains("Phone-held key enrolled"), "{out}");
-        assert!(out.contains("recovery sheet"), "{out}");
+        // The one closing statement: the result, what to keep, and the
+        // advice — in the words for this rig's holder, the approval page.
+        assert!(
+            out.contains(&format!(
+                "Vault '{}' now needs the approval page 'approval-page' to open and save.",
+                self.vault_name
+            )),
+            "{out}"
+        );
+        assert!(out.contains("! Keep the recovery sheet offline."), "{out}");
+        assert!(out.contains("Tip: a save always asks."), "{out}");
+        assert!(!out.contains("do not ask again"), "{out}");
+        let stderr = String::from_utf8_lossy(&rest.stderr);
+        assert!(
+            stderr.contains("Using the approval page 'approval-page'."),
+            "{stderr}"
+        );
+        for announcement in ["will hold the key", "Asking '", "one approval"] {
+            assert!(
+                !out.contains(announcement) && !stderr.contains(announcement),
+                "the enrollment announcements are gone: {out}\n{stderr}"
+            );
+        }
 
         let phone_key = self.phone_key().expect("the factor is recorded");
         assert_eq!(phone_key["holder_kid"], self.phone.kid());
@@ -1371,9 +1392,39 @@ Received N characters.
         without_the_clipboard_notice(&create).contains(block),
         "{create}"
     );
-    for gone in ["(request ", "accepted until", "Tip:", "Approval needed"] {
+    for gone in ["(request ", "accepted until", "Approval needed"] {
         assert!(!create.contains(gone), "'{gone}' left the block: {create}");
     }
+    // The enrollment texts (design section 6): one half line names the
+    // holder before the block, nothing else is announced, and one
+    // statement closes the command — the only place the tip is given.
+    let named = "Using the approval page 'approval-page'.\n\nApprove on the approval page:";
+    assert!(create.contains(named), "{create}");
+    let announcements = [
+        "will hold the key",
+        "Asking '",
+        "one approval",
+        "Phone-held key enrolled",
+    ];
+    for gone in announcements {
+        assert!(
+            !create.contains(gone),
+            "'{gone}' is still announced: {create}"
+        );
+    }
+    let closing = "Received N characters.\n\n\
+Vault 'work' now needs the approval page 'approval-page' to open and save.\n\
+! Keep the recovery sheet offline. Without the approval page it is the only way into this\n";
+    assert!(create.contains(closing), "{create}");
+    assert!(
+        create.contains("Tip: a save always asks. To skip the open in later commands, run\n"),
+        "{create}"
+    );
+    assert_eq!(create.matches("Tip:").count(), 1, "{create}");
+    assert!(
+        create.find("Tip:") > create.find("Received N characters."),
+        "the tip closes the command, it is not in the block: {create}"
+    );
 
     // A command that saves: the open, then the save as the command's
     // second approval. The offer to skip the approver is declined, so

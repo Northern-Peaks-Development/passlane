@@ -12,9 +12,9 @@ the recovery sheet works everywhere KeePass works.
 
 ```
 $ passlane hwkey add --phone
-No approver is pinned yet, so pair first: the iOS app you pair now will
+No phone is paired yet, so pair first: the Passlane app you pair now will
 hold the key for this vault. (No app? Cancel here, run 'passlane
-approvals enroll' to pin the approval page, then re-run this command.)
+approvals enroll' to use the approval page, then run this command again.)
 Pair with the passlane app — open this link there (scan or paste it):
 https://approve.northernpeaks.dev/pair.html#s=…&e=…   ← link (stdout)
 █████▀▀█▀ …                                          ← QR (stderr)
@@ -23,13 +23,6 @@ Confirmation code: 123456-789012 — the app must show the same code …
 Received 1068 characters.
 Mutual confirmation code: 987654-321098 — does the app show the same
 code? y
-Asking 'anssi-iphone' to create the key for vault 'work'. On that device:
-print or save the recovery sheet it shows, then scan or type the secret
-back from that copy — the key is not enrolled until you do.
-This enrollment needs one approval from that device: create the key on it
-(print or save the recovery sheet, then scan it back) — answering that
-request also re-keys the vault with the key. Paste only the response the
-terminal is waiting for; a response from an earlier request is refused.
 
 Approve on your phone: create the key for vault 'work'
 https://approve.northernpeaks.dev/approve.html#UExBUA…
@@ -51,6 +44,14 @@ block naming the page (`Approve on the approval page: …`). The block
 goes to stderr; without a terminal on stdin the link is printed on
 stdout instead, with the request id, for an agent to relay.
 
+Nothing is explained ahead of the block: its instruction is the one
+statement of what happens on the phone. With a phone already paired, the
+only line before it names the phone — `Using your phone 'iPhone'.` (with
+several paired, the question `Which phone?`). The master password is
+asked for before that, and what can be refused without a prompt — no
+phone paired and no terminal to pair at, an unknown `--approver` — is
+refused before the password.
+
 On the phone (or the approval page in its browser): the request appears,
 the key is created, and the recovery sheet is shown. **The sheet is
 printed or written down**, and its secret typed back from that copy —
@@ -63,8 +64,19 @@ no second approval — and the command that asked completes:
 ```
 $ passlane hwkey add --phone
 … (one approval, then)
-Phone-held key enrolled for vault 'work'.
+Vault 'work' now needs your phone 'iPhone' to open and save.
+! Keep the recovery sheet offline. Without your phone it is the only way into this vault
+  ('passlane hwkey remove --secret').
+Tip: a save always asks. To skip the open in later commands, choose a time limit when you
+  approve it.
 ```
+
+That closing statement is the command's result, on stdout. `vault add`
+and `init` say the same three things in their closing summary. For a
+vault whose key is held by the approval page the lines name the page, and
+the tip names `passlane unlock --session` instead: the page has no choice
+of a time limit. The commands carry `--vault <name>` unless the vault is
+the active one.
 
 Approved from anywhere else, the answer reaches the waiting command
 through the session agent (`passlane approve --response` deposits it)
@@ -136,9 +148,9 @@ needs it:
   is done through termios. A non-Unix build (Windows) has no such
   path and keeps the line-editor prompt: there the paste is echoed,
   redrawn as before, and lands in scrollback.
-  Ceremonies announce their approval count up front (an enrollment is
-  "one approval: create the key — answering it re-keys the vault"), and
-  the approval page labels each response with the request it answers and
+  A response to another request — an earlier command's, or one that
+  expired — is refused with a message that names both requests, and the
+  approval page labels each response with the request it answers and
   expires it visually once that request lapses, so the current response
   is always identifiable on both ends.
 - **Anywhere else** (`passlane approve --response` from another shell,
