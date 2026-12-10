@@ -530,8 +530,8 @@ pub(crate) fn choose_registered_holder(
         }
         many => {
             let labels: Vec<&str> = many.iter().map(|peer| peer.label.as_str()).collect();
-            let choice = inquire::Select::new("Which phone?", labels.clone())
-                .with_help_message("The phone this vault's key was created on.")
+            let choice = inquire::Select::new(which_holder(many), labels.clone())
+                .with_help_message("The one this vault's key was created on.")
                 .prompt()
                 .map_err(|_| Error::new("registration aborted: no device was chosen"))?;
             many.iter()
@@ -634,6 +634,16 @@ fn holder_choice(
     })
 }
 
+/// The question when several holders are paired: `Which phone?`, unless
+/// one of them is the approval page, which is not a phone.
+fn which_holder(paired: &[passlane_approval::keys::PeerPin]) -> &'static str {
+    if paired.iter().any(|peer| peer.webauthn.is_some()) {
+        "Which phone or approval page?"
+    } else {
+        "Which phone?"
+    }
+}
+
 /// What is said before the pairing a first enrollment starts with.
 const PAIR_FIRST: &str = "No phone is paired yet, so pair first: the Passlane app you pair now \
                           will hold the key for this vault. (No app? Cancel here, run 'passlane \
@@ -658,8 +668,8 @@ pub(crate) fn settle_holder(
         }
         HolderChoice::Among(many) => {
             let labels: Vec<&str> = many.iter().map(|peer| peer.label.as_str()).collect();
-            let choice = inquire::Select::new("Which phone?", labels.clone())
-                .with_help_message("The phone that will hold the key for this vault.")
+            let choice = inquire::Select::new(which_holder(&many), labels.clone())
+                .with_help_message("The one that will hold the key for this vault.")
                 .prompt()
                 .map_err(|_| Error::new("enrollment aborted: no device was chosen"))?;
             many.iter()
@@ -1225,6 +1235,20 @@ mod tests {
         assert!(
             unknown.contains("No pinned approver labeled 'c'"),
             "{unknown}"
+        );
+    }
+
+    #[test]
+    fn the_question_among_several_holders_does_not_call_the_page_a_phone() {
+        let mut page = pin("approval-page");
+        page.webauthn = Some(passlane_approval::keys::WebauthnPin {
+            rp_id: "page.test".into(),
+            origin: "https://page.test".into(),
+        });
+        assert_eq!(which_holder(&[pin("a"), pin("b")]), "Which phone?");
+        assert_eq!(
+            which_holder(&[pin("a"), page]),
+            "Which phone or approval page?"
         );
     }
 

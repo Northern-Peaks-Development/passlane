@@ -346,6 +346,9 @@ first.`
 
 The commands in the warning and the tip carry `--vault <name>` unless the vault is the active one.
 
+With several holders paired and the approval page among them, the question is `Which phone or
+approval page?`
+
 Removed: "The pinned approver 'iPhone' will hold the key for this vault.", "Asking 'iPhone' to
 create the key…", "This enrollment needs one approval from that device…", and the paragraph
 "Every open and save of vault … now asks the phone holding its key (held by 'iPhone', since
