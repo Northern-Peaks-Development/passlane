@@ -787,9 +787,10 @@ where
                 ) {
                     Ok(emitted) => {
                         println!("{}", emitted.link);
-                        if let Ok(qr) = crate::approvals::render_qr(&emitted.link) {
-                            eprintln!("{qr}");
-                        }
+                        // Not with --no-qr, not into a stderr that is
+                        // not a terminal, not wider than the terminal
+                        // (passlane#116).
+                        crate::approvals::display::print_qr_beside_its_link(&emitted.link);
                         log.log_request_for(
                             &emitted.rid,
                             &vault,

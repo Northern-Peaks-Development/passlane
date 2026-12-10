@@ -31,6 +31,7 @@ use zeroize::Zeroizing;
 
 use super::sheet::looks_like_sheet_secret;
 use super::{Answer, AnswerGrant, AnswerOrigin, PhoneRequest, ResponseError, ResponseSource};
+use crate::approvals::display::{self, DisplayOptions, Qr};
 use crate::approvals::pending::{PendingStore, RequestKind, RequestState};
 use crate::approvals::{self, ApproveOutcome, Disposition, EmittedRequest, RequestTarget};
 
@@ -129,10 +130,12 @@ pub(crate) struct Shown<'a> {
     /// The vault's key is held by the approval page, not by the app on a
     /// phone: the block names the page and leads with the link.
     pub held_by_page: bool,
-    /// The link is printed in the block. Always, for now: showing it only
-    /// when asked for (`--link`), or when the QR code cannot be shown, is
-    /// passlane#116.
+    /// The link is printed in the block: when it was asked for
+    /// (`--link`), when the QR code is not drawn, or when the key is held
+    /// by the approval page (passlane#116).
     pub link_shown: bool,
+    /// The QR code of the link, or why it is not drawn.
+    pub qr: Qr,
     /// The link was put on the clipboard, which the block says under it.
     pub link_copied: bool,
     /// This is the command's second approval (the save after the open)
@@ -153,6 +156,10 @@ pub(crate) struct ApprovalBlock {
     /// The second line of a save block: how one approval covers the open
     /// and the save.
     pub advice: Option<&'static str>,
+    /// Why there is no QR code, when the person did not ask for that: the
+    /// terminal is too narrow for it, or the link does not fit one. It
+    /// ends by pointing at the link under it.
+    pub qr_note: Option<String>,
     /// The link, on its own line under the heading.
     pub link: Option<String>,
     /// "Link copied to the clipboard.", under the link.
@@ -179,6 +186,19 @@ impl ApprovalBlock {
             "your phone"
         };
         let link = shown.link_shown.then(|| shown.link.to_string());
+        let qr_note = match &shown.qr {
+            Qr::TooNarrow { columns, needed } => Some(format!(
+                "{}\nWiden the window and run the command again, or open this link:",
+                display::too_narrow_line(*columns, *needed)
+            )),
+            Qr::Failed(e) => Some(format!("No QR code ({e}). Open this link:")),
+            Qr::Drawn(_) | Qr::Off | Qr::Unseen => None,
+        };
+        let way = match (shown.qr.is_drawn(), shown.link_shown) {
+            (true, false) => Way::Code,
+            (true, true) => Way::CodeOrLink,
+            (false, _) => Way::Link,
+        };
         Self {
             heading: format!("Approve on {approver}: {}", shown.request.action()),
             advice: shown
@@ -186,49 +206,76 @@ impl ApprovalBlock {
                 .then(|| second_approval_advice(shown.held_by_page)),
             clipboard_notice: (link.is_some() && shown.link_copied)
                 .then_some("Link copied to the clipboard."),
+            qr_note,
             link,
-            instruction: instruction(
-                &shown.request.operation,
-                shown.held_by_page,
-                shown.link_shown,
-            ),
+            instruction: instruction(&shown.request.operation, shown.held_by_page, way),
             expiry: expiry_line(shown.exp, now, zone),
         }
     }
 }
 
-/// The one sentence that says what to do with the QR code. Written for
-/// the Passlane app; a vault whose key is held by the approval page names
-/// the page instead, where the link is the way in. Creating the key is
-/// the one approval with more to it than approving, and this is the only
-/// place that says so.
-fn instruction(operation: &Operation, held_by_page: bool, link_shown: bool) -> &'static str {
+/// How a request reaches the approver: the QR code, the link, or either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    /// The QR code alone (the default).
+    Code,
+    /// The QR code and the link (`--link`, an approval-page holder).
+    CodeOrLink,
+    /// The link alone: the QR code is off or cannot be shown.
+    Link,
+}
+
+/// The one sentence that says what to do with the QR code or the link.
+/// Written for the Passlane app; a vault whose key is held by the
+/// approval page names the page instead, where the link is the way in.
+/// Creating the key is the one approval with more to it than approving,
+/// and this is the only place that says so.
+fn instruction(operation: &Operation, held_by_page: bool, way: Way) -> &'static str {
     let creates_key = *operation == Operation::EnrollKey;
-    match (held_by_page, creates_key, link_shown) {
-        (true, false, _) => {
+    match (held_by_page, creates_key, way) {
+        // A page holder's link is always shown, so its block never has
+        // the code alone.
+        (true, false, Way::Code | Way::CodeOrLink) => {
             "Open the link, or scan the code, and approve on the page. Then paste the response \
              here."
         }
-        (true, true, _) => {
+        (true, false, Way::Link) => {
+            "Open the link and approve on the page. Then paste the response here."
+        }
+        (true, true, Way::Code | Way::CodeOrLink) => {
             "Open the link, or scan the code. The page creates the key and shows a recovery sheet:\n\
              save or print the sheet, then type its secret back on the page. Paste the response \
              here."
         }
-        (false, false, false) => {
+        (true, true, Way::Link) => {
+            "Open the link. The page creates the key and shows a recovery sheet:\n\
+             save or print the sheet, then type its secret back on the page. Paste the response \
+             here."
+        }
+        (false, false, Way::Code) => {
             "Scan the code with the Passlane app and approve, then paste the response here."
         }
-        (false, false, true) => {
+        (false, false, Way::CodeOrLink) => {
             "Scan the code with the Passlane app, or open the link, and approve. Then paste the \
              response here."
         }
-        (false, true, false) => {
+        (false, false, Way::Link) => {
+            "Open the link on your phone and approve in the Passlane app, then paste the response \
+             here."
+        }
+        (false, true, Way::Code) => {
             "Scan the code with the Passlane app. It creates the key and shows a recovery sheet:\n\
              save or print the sheet, then scan it back in the app. Paste the response here."
         }
-        (false, true, true) => {
+        (false, true, Way::CodeOrLink) => {
             "Scan the code with the Passlane app, or open the link. The app creates the key and \
              shows a\nrecovery sheet: save or print the sheet, then scan it back in the app. \
              Paste the response here."
+        }
+        (false, true, Way::Link) => {
+            "Open the link on your phone. The Passlane app creates the key and shows a recovery \
+             sheet:\nsave or print the sheet, then scan it back in the app. Paste the response \
+             here."
         }
     }
 }
@@ -279,6 +326,10 @@ fn expired_message(request: &PhoneRequest, exp: u64) -> String {
 pub(crate) trait Terminal: Send + Sync {
     /// Show the request: a QR to scan, the link, and what to do.
     fn show(&self, shown: &Shown<'_>);
+    /// The QR code of `link` as this terminal can show it, or why it
+    /// cannot (passlane#116): `--no-qr`, a stderr nobody reads, a window
+    /// narrower than the code.
+    fn qr(&self, link: &str) -> Qr;
     /// The response pasted at the prompt. `None` cancels.
     fn read_response(&self, prompt: &str) -> Option<String>;
     /// Guidance for the person at the terminal that is not a prompt:
@@ -315,20 +366,30 @@ impl Terminal for RealTerminal {
         if let Some(advice) = block.advice {
             eprintln!("{advice}");
         }
+        if let Some(note) = &block.qr_note {
+            eprintln!("{note}");
+        }
         if let Some(link) = &block.link {
             eprintln!("{link}");
         }
         if let Some(notice) = block.clipboard_notice {
             eprintln!("{notice}");
         }
-        match approvals::render_qr(shown.link) {
-            Ok(qr) => eprintln!("{qr}"),
-            Err(e) => eprintln!("(no QR: {e})"),
+        match &shown.qr {
+            // The code ends with a line break: an empty line follows it.
+            Qr::Drawn(qr) => eprintln!("{qr}"),
+            // Without the code, the empty line alone sets the link apart
+            // from what to do with it.
+            _ => eprintln!(),
         }
         eprintln!("{}", block.instruction);
         if let Some(expiry) = &block.expiry {
             eprintln!("{}", style::dim(Stream::Stderr, expiry));
         }
+    }
+
+    fn qr(&self, link: &str) -> Qr {
+        display::qr_on_stderr(link)
     }
 
     fn read_response(&self, prompt: &str) -> Option<String> {
@@ -378,7 +439,9 @@ impl RealTerminal {
     /// What a run without a terminal on stdin prints: the link on stdout
     /// for an agent to relay, the QR code and the instructions on
     /// stderr. Unchanged by the compact block; its rewrite is
-    /// passlane#120.
+    /// passlane#120. The QR code follows the rules of every other one
+    /// (passlane#116): none with `--no-qr`, none into a stderr that is
+    /// not a terminal, none wider than the terminal.
     fn show_without_a_prompt(&self, shown: &Shown<'_>) {
         let request = shown.request;
         println!(
@@ -387,9 +450,13 @@ impl RealTerminal {
             short(shown.rid),
             shown.link
         );
-        match approvals::render_qr(shown.link) {
-            Ok(qr) => eprintln!("{qr}"),
-            Err(e) => eprintln!("(no QR: {e})"),
+        match &shown.qr {
+            Qr::Drawn(qr) => eprintln!("{qr}"),
+            Qr::TooNarrow { columns, needed } => {
+                eprintln!("{}", display::too_narrow_line(*columns, *needed))
+            }
+            Qr::Failed(e) => eprintln!("(no QR: {e})"),
+            Qr::Off | Qr::Unseen => {}
         }
         eprintln!(
             "Scan the QR code with the device that holds the key for vault '{}' (or open the \
@@ -590,6 +657,8 @@ pub(crate) struct LinkTransport {
     requester: String,
     /// Whether a person can be prompted.
     interactive: bool,
+    /// `--link` and `--no-qr` (passlane#116).
+    options: DisplayOptions,
     store: Arc<dyn AnswerStore>,
     terminal: Arc<dyn Terminal>,
     /// Whether an agent could be auto-started (passlane#77) — asked
@@ -635,6 +704,7 @@ impl LinkTransport {
             holder,
             requester: requester.into(),
             interactive: std::io::stdin().is_terminal(),
+            options: display::options(),
             store,
             terminal: Arc::new(RealTerminal),
             could_autostart: crate::session_agent::autostart_ready(),
@@ -724,13 +794,20 @@ impl ResponseSource for LinkTransport {
             && !self.timed_seen.load(std::sync::atomic::Ordering::SeqCst)
             && !self.session_held.load(std::sync::atomic::Ordering::SeqCst);
 
+        // What the person is shown (passlane#116): the QR code for the
+        // app by default; the link when it was asked for (`--link`),
+        // when the code cannot be shown, or when the key is held by the
+        // approval page, where the link is the way in.
+        let held_by_page = self.holder.webauthn.is_some();
+        let qr = self.terminal.qr(&emitted.link);
+        let plan = display::link_plan(self.options, held_by_page, qr.is_drawn());
         // The exact link, on the clipboard the moment it is printed
         // (passlane#93): a person never needs a terminal selection to
-        // get it to the phone. Interactive runs only — a headless
-        // command's link is relayed, not pasted, and its clipboard is
-        // not ours to touch. Copied first, so the block can say so under
-        // the link.
-        let link_copied = self.interactive && self.terminal.copy_link(&emitted.link);
+        // get it to the approval page. Only with a link that was asked
+        // for, and in interactive runs only — a headless command's link
+        // is relayed, not pasted, and its clipboard is not ours to
+        // touch. Copied first, so the block can say so under the link.
+        let link_copied = self.interactive && plan.copied && self.terminal.copy_link(&emitted.link);
         self.terminal.show(&Shown {
             request,
             link: &emitted.link,
@@ -738,8 +815,9 @@ impl ResponseSource for LinkTransport {
             exp: emitted.exp,
             redeem_until: emitted.redeem_until,
             link_on_stdout: !self.interactive,
-            held_by_page: self.holder.webauthn.is_some(),
-            link_shown: true,
+            held_by_page,
+            link_shown: plan.shown,
+            qr,
             link_copied,
             second_approval,
         });
@@ -1374,6 +1452,8 @@ pub(crate) mod tests {
         link: String,
         rid: String,
         link_on_stdout: bool,
+        /// Whether the QR code is drawn.
+        qr_drawn: bool,
         /// The block an interactive run prints for this request.
         block: ApprovalBlock,
     }
@@ -1397,6 +1477,9 @@ pub(crate) mod tests {
         confirm_answers: Mutex<std::collections::VecDeque<bool>>,
         /// The links offered to the clipboard (passlane#93).
         copied: Mutex<Vec<String>>,
+        /// What this terminal can do with a QR code: draws it, unless a
+        /// test says otherwise (passlane#116).
+        qr: Mutex<Qr>,
         on_show: Mutex<Option<OnShow>>,
         on_read: OnRead,
     }
@@ -1416,6 +1499,7 @@ pub(crate) mod tests {
                 questions: Mutex::new(Vec::new()),
                 confirm_answers: Mutex::new(std::collections::VecDeque::new()),
                 copied: Mutex::new(Vec::new()),
+                qr: Mutex::new(Qr::Drawn("(QR code)\n".into())),
                 on_show: Mutex::new(on_show),
                 on_read,
             }
@@ -1465,12 +1549,17 @@ pub(crate) mod tests {
                 link: shown.link.to_string(),
                 rid: shown.rid.to_string(),
                 link_on_stdout: shown.link_on_stdout,
+                qr_drawn: shown.qr.is_drawn(),
                 block: ApprovalBlock::new(shown, crate::approvals::now_secs()),
             };
             self.shown.lock().unwrap().push(record.clone());
             if let Some(on_show) = self.on_show.lock().unwrap().take() {
                 on_show(&record);
             }
+        }
+
+        fn qr(&self, _link: &str) -> Qr {
+            self.qr.lock().unwrap().clone()
         }
 
         fn read_response(&self, prompt: &str) -> Option<String> {
@@ -1602,6 +1691,7 @@ pub(crate) mod tests {
                 holder: pin,
                 requester: "tester".into(),
                 interactive,
+                options: DisplayOptions::default(),
                 store,
                 terminal,
                 could_autostart: false,
@@ -2058,6 +2148,7 @@ pub(crate) mod tests {
             link_on_stdout: false,
             held_by_page: false,
             link_shown: true,
+            qr: Qr::Drawn("(QR code)\n".into()),
             link_copied: true,
             second_approval: false,
         }
@@ -2088,6 +2179,7 @@ pub(crate) mod tests {
             ApprovalBlock {
                 heading: "Approve on your phone: open vault 'work'".into(),
                 advice: None,
+                qr_note: None,
                 link: Some(LINK.into()),
                 clipboard_notice: Some("Link copied to the clipboard."),
                 instruction: "Scan the code with the Passlane app, or open the link, and \
@@ -2113,7 +2205,7 @@ pub(crate) mod tests {
         assert_eq!(block.advice, None);
         assert_eq!(
             block.instruction,
-            instruction(&Operation::Unlock, false, true),
+            instruction(&Operation::Unlock, false, Way::CodeOrLink),
             "approving a save is approving an open"
         );
 
@@ -2298,13 +2390,295 @@ pub(crate) mod tests {
         }
     }
 
+
+    // -- passlane#116: when the QR code and the link are shown --
+
+    /// What a person at the terminal is shown for an open, with the
+    /// given options, holder and terminal: the request is emitted, the
+    /// paste is cancelled, and what the terminal was handed is returned
+    /// with the links the clipboard got.
+    fn shown_at_a_terminal(
+        options: DisplayOptions,
+        held_by_page: bool,
+        qr: Option<Qr>,
+    ) -> (ShownRecord, Vec<String>) {
+        let mut rig = Rig::new(true, false, pasting(|_, _| None));
+        rig.transport.options = options;
+        if !held_by_page {
+            // The app on a phone: a pin without the page's passkey.
+            rig.transport.holder.webauthn = None;
+        }
+        if let Some(qr) = qr {
+            *rig.terminal.qr.lock().unwrap() = qr;
+        }
+        rig.ask(Operation::Unlock).unwrap_err();
+        let shown = rig.terminal().shown();
+        assert_eq!(shown.len(), 1);
+        (shown[0].clone(), rig.terminal().copied_links())
+    }
+
+    const NARROW: Qr = Qr::TooNarrow {
+        columns: 80,
+        needed: 105,
+    };
+
+    /// The default: a terminal, the key on a phone. The QR code, no
+    /// link anywhere in the block, the clipboard untouched.
+    #[test]
+    fn by_default_the_block_is_the_qr_code_without_the_link() {
+        let (shown, copied) = shown_at_a_terminal(DisplayOptions::default(), false, None);
+        assert!(shown.qr_drawn);
+        assert_eq!(
+            shown.block.heading,
+            "Approve on your phone: open vault 'work'"
+        );
+        assert_eq!(shown.block.link, None);
+        assert_eq!(shown.block.qr_note, None);
+        assert_eq!(shown.block.clipboard_notice, None);
+        assert_eq!(
+            shown.block.instruction,
+            "Scan the code with the Passlane app and approve, then paste the response here."
+        );
+        assert!(
+            copied.is_empty(),
+            "the clipboard is touched only with the link"
+        );
+        assert!(
+            !format!("{:?}", shown.block).contains("approve.html"),
+            "no link in the block: {:?}",
+            shown.block
+        );
+    }
+
+    /// `--link`: the QR code, the link under the heading, the link on
+    /// the clipboard and the block saying so.
+    #[test]
+    fn with_link_the_block_adds_the_link_and_copies_it() {
+        let options = DisplayOptions {
+            link: true,
+            no_qr: false,
+        };
+        let (shown, copied) = shown_at_a_terminal(options, false, None);
+        assert!(shown.qr_drawn);
+        assert_eq!(shown.block.link.as_deref(), Some(shown.link.as_str()));
+        assert_eq!(
+            shown.block.clipboard_notice,
+            Some("Link copied to the clipboard.")
+        );
+        assert_eq!(
+            shown.block.instruction,
+            "Scan the code with the Passlane app, or open the link, and approve. Then paste the \
+             response here."
+        );
+        assert_eq!(
+            copied,
+            vec![shown.link.clone()],
+            "byte-identical to the print"
+        );
+    }
+
+    /// `--no-qr`: no QR code, the link instead, and no copy — nobody
+    /// asked for the link itself. No line explains the missing code:
+    /// the person turned it off.
+    #[test]
+    fn with_no_qr_the_block_has_the_link_and_leaves_the_clipboard_alone() {
+        let options = DisplayOptions {
+            link: false,
+            no_qr: true,
+        };
+        let (shown, copied) = shown_at_a_terminal(options, false, Some(Qr::Off));
+        assert!(!shown.qr_drawn);
+        assert_eq!(shown.block.link.as_deref(), Some(shown.link.as_str()));
+        assert_eq!(shown.block.qr_note, None);
+        assert_eq!(shown.block.clipboard_notice, None);
+        assert_eq!(
+            shown.block.instruction,
+            "Open the link on your phone and approve in the Passlane app, then paste the \
+             response here."
+        );
+        assert!(copied.is_empty());
+    }
+
+    /// `--link --no-qr`: the link, copied, and no QR code.
+    #[test]
+    fn with_link_and_no_qr_the_link_is_shown_and_copied() {
+        let options = DisplayOptions {
+            link: true,
+            no_qr: true,
+        };
+        let (shown, copied) = shown_at_a_terminal(options, false, Some(Qr::Off));
+        assert!(!shown.qr_drawn);
+        assert_eq!(shown.block.link.as_deref(), Some(shown.link.as_str()));
+        assert_eq!(
+            shown.block.clipboard_notice,
+            Some("Link copied to the clipboard.")
+        );
+        assert_eq!(copied, vec![shown.link.clone()]);
+    }
+
+    /// A vault whose key is held by the approval page can only be
+    /// approved there: its link is shown and copied without `--link`.
+    #[test]
+    fn a_page_holder_gets_the_link_without_being_asked() {
+        let (shown, copied) = shown_at_a_terminal(DisplayOptions::default(), true, None);
+        assert!(shown.qr_drawn);
+        assert_eq!(
+            shown.block.heading,
+            "Approve on the approval page: open vault 'work'"
+        );
+        assert_eq!(shown.block.link.as_deref(), Some(shown.link.as_str()));
+        assert_eq!(
+            shown.block.clipboard_notice,
+            Some("Link copied to the clipboard.")
+        );
+        assert_eq!(copied, vec![shown.link.clone()]);
+
+        // Without the QR code the page's block is the link alone.
+        let options = DisplayOptions {
+            link: false,
+            no_qr: true,
+        };
+        let (shown, copied) = shown_at_a_terminal(options, true, Some(Qr::Off));
+        assert_eq!(
+            shown.block.instruction,
+            "Open the link and approve on the page. Then paste the response here."
+        );
+        assert_eq!(copied, vec![shown.link.clone()]);
+    }
+
+    /// A terminal narrower than the QR code: no code, one line saying
+    /// why, then the link — and no copy.
+    #[test]
+    fn a_narrow_terminal_gets_one_line_and_the_link() {
+        let (shown, copied) = shown_at_a_terminal(DisplayOptions::default(), false, Some(NARROW));
+        assert!(!shown.qr_drawn);
+        assert_eq!(
+            shown.block.qr_note.as_deref(),
+            Some(
+                "The terminal is 80 columns wide and the QR code needs 105.\n\
+                 Widen the window and run the command again, or open this link:"
+            )
+        );
+        assert_eq!(shown.block.link.as_deref(), Some(shown.link.as_str()));
+        assert_eq!(shown.block.clipboard_notice, None);
+        assert!(copied.is_empty());
+
+        // With --link as well, the link the person asked for is copied.
+        let options = DisplayOptions {
+            link: true,
+            no_qr: false,
+        };
+        let (shown, copied) = shown_at_a_terminal(options, false, Some(NARROW));
+        assert!(shown.block.qr_note.is_some());
+        assert_eq!(copied, vec![shown.link.clone()]);
+    }
+
+    /// stderr is not a terminal (redirected), stdin is: no QR code into
+    /// a file, the link in the block, no copy, and no line about a code
+    /// nobody was going to see.
+    #[test]
+    fn a_redirected_stderr_gets_the_link_and_no_qr_code() {
+        let (shown, copied) =
+            shown_at_a_terminal(DisplayOptions::default(), false, Some(Qr::Unseen));
+        assert!(!shown.qr_drawn);
+        assert!(
+            !shown.link_on_stdout,
+            "stdin is a terminal: the block is on stderr"
+        );
+        assert_eq!(shown.block.link.as_deref(), Some(shown.link.as_str()));
+        assert_eq!(shown.block.qr_note, None);
+        assert!(copied.is_empty());
+    }
+
+    /// stdin is not a terminal: the link is on stdout whatever the
+    /// options say, the QR code is drawn only where the terminal can
+    /// (stderr a terminal), and the clipboard is never touched —
+    /// `--link` included.
+    #[test]
+    fn without_a_terminal_the_link_stays_on_stdout_and_nothing_is_copied() {
+        for (options, qr) in [
+            (DisplayOptions::default(), Qr::Unseen),
+            (DisplayOptions::default(), Qr::Drawn("(QR code)\n".into())),
+            (
+                DisplayOptions {
+                    link: true,
+                    no_qr: false,
+                },
+                Qr::Unseen,
+            ),
+            (
+                DisplayOptions {
+                    link: true,
+                    no_qr: true,
+                },
+                Qr::Off,
+            ),
+        ] {
+            let mut rig = Rig::new(false, false, pasting(|_, _| None));
+            rig.transport.options = options;
+            rig.transport.holder.webauthn = None;
+            *rig.terminal.qr.lock().unwrap() = qr.clone();
+            rig.ask(Operation::Unlock).unwrap_err();
+            let shown = rig.terminal().shown();
+            assert!(shown[0].link_on_stdout, "{options:?}");
+            assert_eq!(shown[0].qr_drawn, qr.is_drawn(), "{options:?}");
+            assert!(rig.terminal().copied_links().is_empty(), "{options:?}");
+        }
+    }
+
+    /// A link that fits no QR code is still a way in: the block says
+    /// there is no code and shows the link.
+    #[test]
+    fn a_link_that_fits_no_qr_code_is_shown() {
+        let (shown, copied) = shown_at_a_terminal(
+            DisplayOptions::default(),
+            false,
+            Some(Qr::Failed(
+                "could not encode the QR code: data too long".into(),
+            )),
+        );
+        assert_eq!(
+            shown.block.qr_note.as_deref(),
+            Some("No QR code (could not encode the QR code: data too long). Open this link:")
+        );
+        assert_eq!(shown.block.link.as_deref(), Some(shown.link.as_str()));
+        assert!(copied.is_empty());
+    }
+
+    /// Creating the key, by each way the request can reach the approver.
+    #[test]
+    fn the_create_key_instruction_follows_the_way_in() {
+        let create = Operation::EnrollKey;
+        assert!(instruction(&create, false, Way::Code).starts_with("Scan the code with"));
+        assert_eq!(
+            instruction(&create, false, Way::Link),
+            "Open the link on your phone. The Passlane app creates the key and shows a recovery \
+             sheet:\nsave or print the sheet, then scan it back in the app. Paste the response \
+             here."
+        );
+        assert_eq!(
+            instruction(&create, true, Way::Link),
+            "Open the link. The page creates the key and shows a recovery sheet:\n\
+             save or print the sheet, then type its secret back on the page. Paste the response \
+             here."
+        );
+        // Only a block with the code talks about scanning it.
+        for held_by_page in [false, true] {
+            for operation in [Operation::Unlock, Operation::EnrollKey] {
+                let text = instruction(&operation, held_by_page, Way::Link);
+                assert!(!text.contains("the code"), "{text}");
+            }
+        }
+    }
+
     // -- passlane#93: the link on the clipboard at print time --
 
     #[test]
     fn an_interactive_run_puts_the_exact_link_on_the_clipboard() {
         // The clipboard copy fires where the paste-prompt does: with the
         // link the command just printed, byte-identical — the desk
-        // ceremony's paste path, no terminal selection involved.
+        // ceremony's paste path, no terminal selection involved. The
+        // rig's holder is the approval page, whose link is always shown.
         let rig = Rig::new(
             true,
             false,
@@ -2572,6 +2946,7 @@ pub(crate) mod tests {
             holder: pin,
             requester: "tester".into(),
             interactive: true,
+            options: DisplayOptions::default(),
             store: store.clone(),
             terminal,
             // The hold asks nothing of this gate: the approver already
@@ -2704,6 +3079,7 @@ pub(crate) mod tests {
                 holder: pin,
                 requester: "tester".into(),
                 interactive: true,
+                options: DisplayOptions::default(),
                 store: Arc::new(RefusedConnect(refusal.clone())),
                 terminal,
                 could_autostart: false,
@@ -3317,6 +3693,7 @@ pub(crate) mod tests {
             holder: pin,
             requester: "tester".into(),
             interactive: false,
+            options: DisplayOptions::default(),
             store: Arc::new(counting),
             terminal: Arc::new(ScriptedTerminal::new(None, Box::new(|_| None))),
             could_autostart: false,
@@ -3568,6 +3945,7 @@ pub(crate) mod tests {
             holder: pin,
             requester: "tester".into(),
             interactive: true,
+            options: DisplayOptions::default(),
             store: Arc::new(refusing),
             terminal: Arc::new(terminal),
             could_autostart: false,

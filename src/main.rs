@@ -45,6 +45,19 @@ pub fn cli() -> Command {
                 .global(true)
                 .env("PASSLANE_VAULT"),
         )
+        // The approval link and its QR code (passlane#116). The
+        // environment variables are read in `run`, not by clap: a value
+        // like `0` turns the option off instead of being an error.
+        .arg(
+            arg!(--link "When a command needs an approval, also print the approval link and copy it to the clipboard, for approving on the approval web page. Without it only the QR code for the Passlane app is shown. Also on with PASSLANE_APPROVAL_LINK=1.")
+                .global(true)
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            arg!(--"no-qr" "When a command needs an approval, do not draw the QR code; the approval link is printed instead. Also on with PASSLANE_NO_QR=1.")
+                .global(true)
+                .action(ArgAction::SetTrue),
+        )
         .subcommand(
             Command::new("init")
                 .about("Initialize passlane. Walks you through the configuration process.")
@@ -411,6 +424,13 @@ fn run() {
     // One colour switch for every prompt (NO_COLOR, TERM=dumb, stderr not
     // a terminal), set before anything can ask a question.
     ui::style::install();
+    // Whether approvals show their link and their QR code: --link and
+    // --no-qr, or their environment variables.
+    approvals::display::install(approvals::display::DisplayOptions::resolve(
+        matches.get_flag("link"),
+        matches.get_flag("no-qr"),
+        |name| env::var_os(name),
+    ));
 
     // Migrate the pre-multi-vault configuration before anything reads it.
     if let Err(e) = vault_registry::migrate_legacy() {

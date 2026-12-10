@@ -27,6 +27,7 @@
 //! - `approval_pending.json` — pending requests and grants
 
 pub mod cose;
+pub mod display;
 pub mod pairing;
 pub mod pending;
 

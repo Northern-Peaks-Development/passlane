@@ -143,7 +143,8 @@ pending requests (`approval_pending.json`). See
    and — when an approver is pinned — emits the request envelope over
    the link transport: the link goes to **stdout** (an agent can relay it
    in the chat the owner already uses), the QR to **stderr** (for the
-   human at the terminal to scan). The envelope rides the URL fragment
+   human at the terminal to scan — so only when stderr is a terminal
+   wide enough for it, and not with `--no-qr`). The envelope rides the URL fragment
    only, so the page's domain never sees it.
 2. At the terminal the owner can also answer the request themselves:
    `passlane show '<entry>'` and the approval prompt offers `Approve

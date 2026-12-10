@@ -65,6 +65,10 @@ struct MockPhone {
     /// A denial to answer the next request with, once.
     deny_next: Mutex<Option<String>>,
     asked: Mutex<Vec<Operation>>,
+    /// The approver is the Passlane app on a phone, not the approval
+    /// page (passlane#116): it is pinned without a passkey and signs its
+    /// answers with its own identity, as the app does.
+    is_app: bool,
 }
 
 impl MockPhone {
@@ -88,11 +92,28 @@ impl MockPhone {
             sheet_scanned_back: AtomicBool::new(false),
             deny_next: Mutex::new(None),
             asked: Mutex::new(Vec::new()),
+            is_app: false,
         }
     }
 
-    /// The pin the CLI holds of this page.
+    /// The Passlane app on a phone, instead of the approval page.
+    fn new_app(cli: &IdentityKeys) -> Self {
+        Self {
+            is_app: true,
+            ..Self::new(cli)
+        }
+    }
+
+    /// The pin the CLI holds of this page — or of this phone.
     fn pin(&self) -> PeerPin {
+        if self.is_app {
+            return PeerPin::new(
+                "iPhone",
+                PublicKey(self.page.encryption_public()),
+                PublicKey::from_bytes(&self.page.verifying_key().to_sec1_bytes()).unwrap(),
+                0,
+            );
+        }
         PeerPin {
             label: "approval-page".into(),
             enc_pub: passlane_approval::encoding::hex_encode(&self.page.encryption_public()),
@@ -205,6 +226,25 @@ impl MockPhone {
             }
             Decision::Deny { .. } => None,
         };
+
+        if self.is_app {
+            // The app signs with its own identity: no passkey assertion.
+            return passlane_approval::envelope::seal_reply(
+                &mut OsRng,
+                &self.page,
+                &cli_pin,
+                Body::ApprovalResponse {
+                    decision,
+                    scope: Scope::Once,
+                    response: answer.map(|a| SecretHex::from_bytes(&a)),
+                },
+                &envelope.header().rid,
+                now_secs(),
+                &Policy::default(),
+            )
+            .map(|envelope| envelope.to_base64url())
+            .map_err(|e| e.to_string());
+        }
 
         let (pending, webauthn_challenge) = passlane_approval::envelope::seal_webauthn(
             &mut OsRng,
@@ -320,6 +360,16 @@ struct World {
 
 impl World {
     fn new() -> Self {
+        Self::with_approver(false)
+    }
+
+    /// A world whose approver is the Passlane app on a phone, not the
+    /// approval page.
+    fn with_app_phone() -> Self {
+        Self::with_approver(true)
+    }
+
+    fn with_approver(is_app: bool) -> Self {
         let keeper = tempfile::tempdir().unwrap();
         let home = keeper.path().join("home");
         let passlane_dir = home.join(".passlane");
@@ -347,7 +397,11 @@ impl World {
         std::fs::create_dir_all(&approvals).unwrap();
         let cli = IdentityKeys::generate(&mut OsRng).unwrap();
         save_identity(&approvals, &cli).unwrap();
-        let phone = Arc::new(MockPhone::new(&cli));
+        let phone = Arc::new(if is_app {
+            MockPhone::new_app(&cli)
+        } else {
+            MockPhone::new(&cli)
+        });
         save_peers(&approvals, std::slice::from_ref(&phone.pin())).unwrap();
 
         // The session agent, and an unlock session holding the master
@@ -389,8 +443,29 @@ impl World {
                 self.approvals.join("approvals.log"),
             )
             .env("PASSLANE_AGENT_SOCK", self.agent.socket.to_str().unwrap())
-            .env_remove("PASSLANE_VAULT");
+            .env_remove("PASSLANE_VAULT")
+            // The developer's own shell must not decide what is shown.
+            .env_remove("PASSLANE_APPROVAL_LINK")
+            .env_remove("PASSLANE_NO_QR");
         command
+    }
+
+    /// The link of the one request that is waiting for the approver, as
+    /// `passlane approvals link` gives it: how a link that is not on
+    /// screen is reached (passlane#116). Run without a terminal, so
+    /// nothing is copied anywhere.
+    fn pending_link(&self) -> String {
+        let pending = self.run_ok(&["approvals", "pending"]);
+        let waiting: Vec<&str> = pending
+            .lines()
+            .filter(|line| line.contains("awaiting the approver"))
+            .filter_map(|line| line.split_whitespace().next())
+            .collect();
+        let [rid] = waiting.as_slice() else {
+            panic!("one request awaits the approver: {pending}");
+        };
+        let link = self.run_ok(&["approvals", "link", rid]);
+        first_link(&link).expect("approvals link prints the link")
     }
 
     /// A run that is expected to finish on its own.
@@ -476,6 +551,25 @@ impl World {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).to_string()
+    }
+
+    /// An enrollment with nothing asserted about its texts, for tests
+    /// that are about what comes after it: the command waits without a
+    /// terminal, the owner approves from elsewhere, and the vault is
+    /// phone-gated.
+    fn enroll_from_elsewhere(&self) {
+        let mut child = self.spawn(&["hwkey", "add", "--phone"]);
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let (_, link) = read_output_until_link(&mut reader);
+        self.phone.scan_back();
+        self.approve_ok(&link);
+        let rest = finish(child, reader);
+        assert!(
+            rest.status.success(),
+            "enrollment did not finish: {}",
+            String::from_utf8_lossy(&rest.stderr)
+        );
+        assert!(self.phone_key().is_some(), "the factor is recorded");
     }
 
     /// The full enrollment, the one-approval way (passlane#89): the
@@ -1136,13 +1230,27 @@ impl AtATerminal {
     /// Start `args` in `world`, at a terminal wide enough for the QR
     /// code. `styled` leaves colour and attributes on.
     fn start(world: &World, args: &[&str], styled: bool) -> Self {
+        Self::start_at(world, args, styled, 140, &[], None)
+    }
+
+    /// The same, at a terminal `columns` wide, with `env` set, and — when
+    /// `stderr_to` names a file — stderr redirected there, as
+    /// `2> file` does.
+    fn start_at(
+        world: &World,
+        args: &[&str],
+        styled: bool,
+        columns: u16,
+        env: &[(&str, &str)],
+        stderr_to: Option<&Path>,
+    ) -> Self {
         use std::os::fd::{FromRawFd, OwnedFd};
 
         let (master, slave) = {
             let (mut master, mut slave) = (0, 0);
             let size = libc::winsize {
                 ws_row: 80,
-                ws_col: 140,
+                ws_col: columns,
                 ws_xpixel: 0,
                 ws_ypixel: 0,
             };
@@ -1173,10 +1281,17 @@ impl AtATerminal {
         } else {
             command.env("NO_COLOR", "1");
         }
+        for (name, value) in env {
+            command.env(name, value);
+        }
+        let stderr = match stderr_to {
+            Some(path) => Stdio::from(std::fs::File::create(path).expect("the stderr file")),
+            None => end(&slave),
+        };
         let child = command
             .stdin(end(&slave))
             .stdout(end(&slave))
-            .stderr(end(&slave))
+            .stderr(stderr)
             .spawn()
             .expect("the passlane binary starts");
 
@@ -1242,6 +1357,19 @@ impl AtATerminal {
         let link = first_link(&block).expect("the block carries the link");
         let response = phone.approve_link(&link).expect("the phone answers");
         self.enter(&response);
+    }
+
+    /// The same for a block that shows no link (the phone scans the QR
+    /// code): the request the code carries is the one that is pending.
+    /// Returns the block.
+    fn approve_scanned(&mut self, world: &World) -> String {
+        let block = self.wait_for("[input is not shown]:");
+        let response = world
+            .phone
+            .approve_link(&world.pending_link())
+            .expect("the phone answers");
+        self.enter(&response);
+        block
     }
 
     /// Whether the command succeeded, and everything it wrote.
@@ -1487,4 +1615,341 @@ Received N characters.
         !cancelled.contains("External challenge-response failed"),
         "{cancelled}"
     );
+}
+
+/// The line [`transcript`] leaves in place of a QR code.
+#[cfg(unix)]
+const QR_CODE: &str = "    (QR code)";
+
+/// The web-page path at a terminal (passlane#116), the real binary with
+/// the Passlane app as the approver: by default the block is the QR code
+/// alone, with no link on screen and nothing copied; `--no-qr` and its
+/// environment variable print the link instead of the code; a window
+/// narrower than the code says so in one line and prints the link.
+///
+/// None of these runs asks for the link, so none touches the clipboard:
+/// the test runs everywhere.
+#[cfg(unix)]
+#[test]
+fn the_approval_block_shows_the_link_only_when_asked_or_needed() {
+    let world = World::with_app_phone();
+
+    // The default, creating the key: the code, and no link.
+    let mut run = AtATerminal::start(&world, &["hwkey", "add", "--phone"], false);
+    world.phone.scan_back();
+    run.approve_scanned(&world);
+    let (success, screen) = run.finish();
+    let create = transcript(&world, &screen);
+    println!("--- hwkey add --phone\n{create}\n");
+    assert!(success, "{create}");
+    let block = "\n\
+Approve on your phone: create the key for vault 'work'
+
+    (QR code)
+
+Scan the code with the Passlane app. It creates the key and shows a recovery sheet:
+save or print the sheet, then scan it back in the app. Paste the response here.
+Expires HH:MM (15 min).
+> Paste the approval response (empty to cancel) [input is not shown]:
+Received N characters.
+";
+    assert!(create.contains(block), "{create}");
+    assert!(
+        !create.contains("approve.html"),
+        "no link on screen: {create}"
+    );
+    assert!(
+        !create.contains("clipboard"),
+        "nothing was copied: {create}"
+    );
+
+    // The default, an open: three lines around the code.
+    let mut run = AtATerminal::start(&world, &["list"], false);
+    run.approve_scanned(&world);
+    run.wait_for("(y/N)");
+    run.enter("n");
+    let (success, screen) = run.finish();
+    let open = transcript(&world, &screen);
+    println!("--- list\n{open}\n");
+    assert!(success, "{open}");
+    let block = "\n\
+Approve on your phone: open vault 'work'
+
+    (QR code)
+
+Scan the code with the Passlane app and approve, then paste the response here.
+Expires HH:MM (5 min).
+> Paste the approval response (empty to cancel) [input is not shown]:
+Received N characters.
+";
+    assert!(open.contains(block), "{open}");
+    assert!(!open.contains("approve.html"), "no link on screen: {open}");
+    assert!(!open.contains("clipboard"), "nothing was copied: {open}");
+
+    // --no-qr, given after the subcommand as a global option may be: the
+    // link instead of the code, and still nothing copied.
+    let no_qr_block = "\n\
+Approve on your phone: open vault 'work'
+https://page.test/approve.html#…
+
+Open the link on your phone and approve in the Passlane app, then paste the response here.
+Expires HH:MM (5 min).
+> Paste the approval response (empty to cancel) [input is not shown]:
+Received N characters.
+";
+    let mut run = AtATerminal::start(&world, &["list", "--no-qr"], false);
+    run.approve_on(&world.phone);
+    run.wait_for("(y/N)");
+    run.enter("n");
+    let (success, screen) = run.finish();
+    let no_qr = transcript(&world, &screen);
+    println!("--- list --no-qr\n{no_qr}\n");
+    assert!(success, "{no_qr}");
+    assert!(no_qr.contains(no_qr_block), "{no_qr}");
+    assert!(!no_qr.contains(QR_CODE), "no code: {no_qr}");
+    assert!(!no_qr.contains("clipboard"), "nothing was copied: {no_qr}");
+
+    // PASSLANE_NO_QR=1 is the same option for a whole shell.
+    let mut run = AtATerminal::start_at(
+        &world,
+        &["list"],
+        false,
+        140,
+        &[("PASSLANE_NO_QR", "1")],
+        None,
+    );
+    run.approve_on(&world.phone);
+    run.wait_for("(y/N)");
+    run.enter("n");
+    let (success, screen) = run.finish();
+    let by_env = transcript(&world, &screen);
+    assert!(success, "{by_env}");
+    assert!(by_env.contains(no_qr_block), "{by_env}");
+    assert!(!by_env.contains(QR_CODE), "no code: {by_env}");
+
+    // ... and =0 turns it off for one command: the code is back, the
+    // link is gone.
+    let mut run = AtATerminal::start_at(
+        &world,
+        &["list"],
+        false,
+        140,
+        &[("PASSLANE_NO_QR", "0")],
+        None,
+    );
+    run.approve_scanned(&world);
+    run.wait_for("(y/N)");
+    run.enter("n");
+    let (success, screen) = run.finish();
+    let off = transcript(&world, &screen);
+    assert!(success, "{off}");
+    assert!(off.contains(block), "{off}");
+    assert!(!off.contains("approve.html"), "{off}");
+
+    // A window narrower than the code: one line says so, then the link.
+    let mut run = AtATerminal::start_at(&world, &["list"], false, 80, &[], None);
+    run.approve_on(&world.phone);
+    run.wait_for("(y/N)");
+    run.enter("n");
+    let (success, screen) = run.finish();
+    let narrow = transcript(&world, &screen);
+    println!("--- list, 80 columns\n{narrow}\n");
+    assert!(success, "{narrow}");
+    let needed: usize = narrow
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("The terminal is 80 columns wide and the QR code needs ")?
+                .strip_suffix('.')?
+                .parse()
+                .ok()
+        })
+        .unwrap_or_else(|| panic!("the line that says why there is no code: {narrow}"));
+    assert!(needed > 80, "{needed}");
+    let narrow_block = format!(
+        "\n\
+Approve on your phone: open vault 'work'
+The terminal is 80 columns wide and the QR code needs {needed}.
+Widen the window and run the command again, or open this link:
+https://page.test/approve.html#…
+
+Open the link on your phone and approve in the Passlane app, then paste the response here.
+Expires HH:MM (5 min).
+"
+    );
+    assert!(narrow.contains(&narrow_block), "{narrow}");
+    assert!(
+        !narrow.contains(QR_CODE),
+        "a wrapped code is not drawn: {narrow}"
+    );
+    assert!(
+        !narrow.contains("clipboard"),
+        "nothing was copied: {narrow}"
+    );
+}
+
+/// stderr redirected while a person is at the terminal (`2> file`): the
+/// block goes to the file with the link in it and no QR code — a code
+/// nobody sees is not drawn.
+#[cfg(unix)]
+#[test]
+fn a_redirected_stderr_gets_the_link_and_no_qr_code() {
+    let world = World::with_app_phone();
+    world.enroll_from_elsewhere();
+
+    let stderr_path = world.keeper.path().join("stderr.txt");
+    let mut run = AtATerminal::start_at(&world, &["list"], false, 140, &[], Some(&stderr_path));
+    // The prompts are on stderr too, so the file is what to watch.
+    let written_with = |text: &str| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let written = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            if written.contains(text) {
+                return written;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "'{text}' is not in the file: {written}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let block = written_with("[input is not shown]:");
+    let link = first_link(&block).expect("the link is in the redirected block");
+    let response = world.phone.approve_link(&link).expect("the phone answers");
+    run.enter(&response);
+    written_with("(y/N)");
+    run.enter("n");
+    let (success, screen) = run.finish();
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap();
+    assert!(success, "{screen}\n{stderr}");
+    assert!(
+        !stderr.contains('█') && !stderr.contains('▀') && !stderr.contains('▄'),
+        "no QR code in the file: {stderr}"
+    );
+    assert!(
+        stderr.contains("Approve on your phone: open vault"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("clipboard"),
+        "nothing was copied: {stderr}"
+    );
+    assert!(
+        !screen.contains("approve.html"),
+        "the block is not on the terminal: {screen}"
+    );
+}
+
+/// Without a terminal on stdin the output is what scripts and agents
+/// read today (passlane#116 changes none of it): the link on stdout, on
+/// the line that carries the request id, whatever the options say — and
+/// no QR code on a stderr that is not a terminal.
+#[test]
+fn without_a_terminal_the_link_is_on_stdout_whatever_the_options_say() {
+    let world = World::with_app_phone();
+    world.enroll_from_elsewhere();
+
+    for (args, env) in [
+        (vec!["list"], None),
+        (vec!["--link", "list"], None),
+        (vec!["--no-qr", "list"], None),
+        (vec!["--link", "--no-qr", "list"], None),
+        (vec!["list"], Some(("PASSLANE_APPROVAL_LINK", "1"))),
+        (vec!["list"], Some(("PASSLANE_NO_QR", "1"))),
+    ] {
+        let mut command = world.command(&args);
+        if let Some((name, value)) = env {
+            command.env(name, value);
+        }
+        let out = command.stdin(Stdio::null()).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {stdout}\n{stderr}");
+        let line = stdout
+            .lines()
+            .find(|line| line.contains("/approve.html#"))
+            .unwrap_or_else(|| panic!("{args:?}: the link is on stdout: {stdout}"));
+        assert!(
+            line.starts_with("Approval needed to ") && line.contains("(request "),
+            "{args:?}: the line carries the request id: {line}"
+        );
+        assert!(
+            first_link(line).is_some(),
+            "one whitespace-separated word: {line}"
+        );
+        assert!(
+            !stderr.contains("/approve.html#"),
+            "{args:?}: the link is not repeated on stderr: {stderr}"
+        );
+        assert!(
+            !stderr.contains('█') && !stderr.contains('▀') && !stderr.contains('▄'),
+            "{args:?}: no QR code on a stderr that is not a terminal: {stderr}"
+        );
+        assert!(
+            stderr.contains("'passlane approve --response"),
+            "{args:?}: the guidance stays: {stderr}"
+        );
+    }
+}
+
+/// `--link` at a terminal (passlane#116): the code, the link under the
+/// heading, and the link on the clipboard.
+///
+/// It copies a synthetic link to the clipboard of the machine it runs
+/// on, so it runs in CI and, elsewhere, when asked to
+/// (`PASSLANE_TEST_CLIPBOARD=1`), like the block test above.
+#[cfg(unix)]
+#[test]
+fn with_link_the_block_adds_the_link() {
+    if std::env::var_os("CI").is_none() && std::env::var_os("PASSLANE_TEST_CLIPBOARD").is_none() {
+        eprintln!(
+            "skipped: this test copies a synthetic approval link to the clipboard; set \
+             PASSLANE_TEST_CLIPBOARD=1 to run it here (CI always runs it)"
+        );
+        return;
+    }
+    let world = World::with_app_phone();
+    world.enroll_from_elsewhere();
+
+    let block = "\n\
+Approve on your phone: open vault 'work'
+https://page.test/approve.html#…
+
+    (QR code)
+
+Scan the code with the Passlane app, or open the link, and approve. Then paste the response here.
+Expires HH:MM (5 min).
+> Paste the approval response (empty to cancel) [input is not shown]:
+Received N characters.
+";
+    for (args, env) in [
+        (vec!["--link", "list"], None),
+        (vec!["list"], Some(("PASSLANE_APPROVAL_LINK", "true"))),
+    ] {
+        let env: Vec<(&str, &str)> = env.into_iter().collect();
+        let mut run = AtATerminal::start_at(&world, &args, false, 140, &env, None);
+        run.approve_on(&world.phone);
+        run.wait_for("(y/N)");
+        run.enter("n");
+        let (success, screen) = run.finish();
+        let with_link = transcript(&world, &screen);
+        println!("--- {args:?} {env:?}\n{with_link}\n");
+        assert!(success, "{with_link}");
+        assert!(
+            without_the_clipboard_notice(&with_link).contains(block),
+            "{with_link}"
+        );
+    }
+
+    // --link --no-qr: the link, and no code.
+    let mut run = AtATerminal::start(&world, &["--link", "--no-qr", "list"], false);
+    run.approve_on(&world.phone);
+    run.wait_for("(y/N)");
+    run.enter("n");
+    let (success, screen) = run.finish();
+    let both = transcript(&world, &screen);
+    println!("--- --link --no-qr list\n{both}\n");
+    assert!(success, "{both}");
+    assert!(both.contains("https://page.test/approve.html#…"), "{both}");
+    assert!(!both.contains(QR_CODE), "{both}");
 }

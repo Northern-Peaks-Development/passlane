@@ -254,6 +254,12 @@ anywhere:
 passlane hwkey add --phone
 ```
 
+An approval is shown as a QR code for the Passlane app. To approve on the approval web page instead, add the
+global `--link` option (or set `PASSLANE_APPROVAL_LINK=1`): the approval link is printed under the heading and
+copied to the clipboard. `--no-qr` (or `PASSLANE_NO_QR=1`) prints the link instead of the QR code. A terminal too
+narrow for the QR code gets the link without being asked, and a vault whose key is held by the approval page
+always gets it. See [docs/features/phone-held-key.md](docs/features/phone-held-key.md).
+
 The phone is also the **default second factor when creating a vault**: `passlane init` and
 `passlane vault add` offer it first — choosing it pairs the phone inline and runs the enrollment
 ceremony during setup. Registering an existing phone-protected vault (e.g. from another machine)
