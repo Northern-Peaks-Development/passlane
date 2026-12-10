@@ -417,10 +417,9 @@ pub(crate) fn describe_holder(
 /// The QR goes to stderr: it is for the human at the terminal, while the
 /// link on stdout may be captured and relayed by an agent.
 fn print_qr(data: &str) {
-    match approvals::render_qr(data) {
-        Ok(qr) => eprintln!("{qr}"),
-        Err(e) => eprintln!("(no QR: {e})"),
-    }
+    // Not with --no-qr, not into a stderr that is not a terminal, and
+    // not wider than the terminal (passlane#116).
+    approvals::display::print_qr_beside_its_link(data);
 }
 
 impl Action for ApprovalsAction {

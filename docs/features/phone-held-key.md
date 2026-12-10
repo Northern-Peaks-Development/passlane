@@ -15,8 +15,7 @@ $ passlane hwkey add --phone
 No phone is paired yet, so pair first: the Passlane app you pair now will
 hold the key for this vault. (No app? Cancel here, run 'passlane
 approvals enroll' to use the approval page, then run this command again.)
-Pair with the passlane app — open this link there (scan or paste it):
-https://approve.northernpeaks.dev/pair.html#s=…&e=…   ← link (stdout)
+Pair with the passlane app — scan this code there:
 █████▀▀█▀ …                                          ← QR (stderr)
 Confirmation code: 123456-789012 — the app must show the same code …
 > Paste the pairing response the app produced (leave empty to cancel) [input is not shown]:
@@ -25,13 +24,11 @@ Mutual confirmation code: 987654-321098 — does the app show the same
 code? y
 
 Approve on your phone: create the key for vault 'work'
-https://approve.northernpeaks.dev/approve.html#UExBUA…
-Link copied to the clipboard.
 
 █████▀▀█▀ …                                           ← QR
 
-Scan the code with the Passlane app, or open the link. The app creates the key and shows a
-recovery sheet: save or print the sheet, then scan it back in the app. Paste the response here.
+Scan the code with the Passlane app. It creates the key and shows a recovery sheet:
+save or print the sheet, then scan it back in the app. Paste the response here.
 Expires 08:13 (15 min).
 > Paste the approval response (empty to cancel) [input is not shown]:
 ```
@@ -40,9 +37,60 @@ That block — a heading that says what the approval is for, the QR code,
 one instruction and the expiry — is the same for the three approvals a
 phone-held key gives: **open**, **save** and **create the key**. A vault
 whose key is held by the approval page instead of the app gets the same
-block naming the page (`Approve on the approval page: …`). The block
-goes to stderr; without a terminal on stdin the link is printed on
-stdout instead, with the request id, for an agent to relay.
+block naming the page (`Approve on the approval page: …`), with the
+link under the heading. The block goes to stderr; without a terminal on
+stdin the link is printed on stdout instead, with the request id, for an
+agent to relay.
+
+### The link and the QR code: `--link`, `--no-qr`
+
+The phone is the default approval device, so a request is shown as a QR
+code for the Passlane app and the `https://…/approve.html#…` link is not
+printed. Two global options (usable with every command, like `--vault`)
+change that, each with an environment variable for a whole shell:
+
+| Option | Environment variable | Effect |
+|---|---|---|
+| `--link` | `PASSLANE_APPROVAL_LINK=1` | Also print the link, on its own line under the heading, and copy it to the clipboard. For approving on the approval web page. |
+| `--no-qr` | `PASSLANE_NO_QR=1` | Do not draw the QR code. The link is printed instead (not copied unless `--link` is also given). |
+
+A variable turns its option on when it is `1`, `true`, `yes` or `on`
+(any case). There are no negative options: to turn a variable off for
+one command, set it to `0` or to nothing (`PASSLANE_NO_QR=0 passlane
+show example`).
+
+| Situation | QR code | Link | Clipboard |
+|---|---|---|---|
+| Terminal, key on a phone (the default) | yes | no | no |
+| `--link` | yes | yes | yes |
+| `--no-qr` | no | yes | no |
+| `--link --no-qr` | no | yes | yes |
+| The vault's key is held by the approval page, not the app | yes | yes; the block names the page | yes |
+| Terminal narrower than the QR code | no; one line says why | yes | no |
+| stderr is not a terminal (redirected) | no | yes | no |
+| stdin is not a terminal (scripts, agents) | only if stderr is a terminal | yes, on stdout | no |
+
+- **Narrow terminal.** The QR code of a request is about 105 columns
+  wide. A wrapped code cannot be scanned, so a narrower terminal gets
+  `The terminal is 80 columns wide and the QR code needs 105.` `Widen
+  the window and run the command again, or open this link:` and the
+  link, without being asked.
+- **Approval-page holders.** A vault whose key was created on the
+  approval page can only be approved there, so its link is shown, and
+  copied, without `--link`.
+- **No terminal on stdin.** The link is on stdout as before, whatever
+  the options say, and the clipboard is never touched. The QR code is
+  drawn only on a stderr that is a terminal.
+- **Pairing** (`approvals pair`, and pairing inside `vault add`, `init`
+  and `hwkey add --phone`) follows the same table for its QR code and
+  link. `approvals enroll` is the approval page's own pairing command
+  and always prints its link; `approvals link <request>` exists to
+  print a link. Both draw their QR code under the same rules (not with
+  `--no-qr`, not on a stderr that is not a terminal, not wider than the
+  terminal), and so does the reveal request of `show`.
+- **The link of a request that is on screen without it** is one command
+  away, from another terminal: `passlane approvals pending` lists the
+  request, `passlane approvals link <request>` prints its link.
 
 Nothing is explained ahead of the block: its instruction is the one
 statement of what happens on the phone. With a phone already paired, the
@@ -162,11 +210,15 @@ needs it:
   repeated use until it expires. `passlane lock` drops it with
   everything else.
 
-The link the command prints goes to the **clipboard** at the same
-moment (#93) — request links and pairing links alike: one line says so,
-and the desk ceremony needs no terminal selection (wrapped lines,
-adjacent QR rows and two-line selections were the recurring failure
-class). Paste into the phone app, approve, paste the response back. The
+A link that was asked for — with `--link`, or because the vault's key
+is held by the approval page — goes to the **clipboard** at the moment
+it is printed (#93, #116) — request links and pairing links alike: one
+line says so, and the desk ceremony needs no terminal selection (wrapped
+lines, adjacent QR rows and two-line selections were the recurring
+failure class). Paste it where the approval happens, approve, paste the
+response back. A link printed only because the QR code could not be
+shown is not copied: the clipboard is touched only with a link that was
+asked for. The
 copy happens only where the paste-prompt does, at a real terminal; a
 headless run's link is stdout, for an agent to relay, and its clipboard
 is untouched. The clipboard handle lives as long as the command, so the

@@ -5,12 +5,17 @@
 //! same recovery-sheet gating, no UI.
 //!
 //! ```sh
-//! # Terminal A (a pty — pairing prompts): run 'passlane approvals pair',
-//! # give the printed link to the simulator, then paste the blob the
+//! # Terminal A (a pty — pairing prompts): run 'passlane approvals pair
+//! # --no-qr' (the link is printed only with --link or --no-qr; by
+//! # default the app scans the QR code), give the printed link to the
+//! # simulator, then paste the blob the
 //! # simulator prints back at the CLI's prompt.
 //! cargo run --example sim-app -- pair '<pair.html#s=…&e=… link>' --state sim.json
 //!
-//! # Answer an approval link the CLI emitted (approve.html#…). EnrollKey
+//! # Answer an approval link the CLI emitted (approve.html#…): run the
+//! # command with --link or --no-qr to have it printed, or take it from
+//! # 'passlane approvals link <request>' ('passlane approvals pending'
+//! # lists the requests). EnrollKey
 //! # demands the recovery sheet first: the secret is printed once, and
 //! # --scan-back acknowledges that a copy exists outside the screen.
 //! cargo run --example sim-app -- answer '<approve.html#… link>' --state sim.json [--scan-back]

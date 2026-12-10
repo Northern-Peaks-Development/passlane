@@ -34,7 +34,8 @@ use passlane_approval::policy::Policy;
 use passlane_approval::replay::{FileNonceStore, NonceStore};
 use rand::rngs::OsRng;
 
-use super::{load_identity, nonce_store_path, now_secs, page_url, pin_paired_app, render_qr};
+use super::display::{self, Qr};
+use super::{load_identity, nonce_store_path, now_secs, page_url, pin_paired_app};
 
 /// `<page>/pair.html#s=<secret hex>&e=<envelope>` — the pairing link
 /// (passlane#84). The app — not the page — consumes it: iOS routes the
@@ -71,23 +72,64 @@ pub trait PairingUi {
     fn confirm(&self, question: &str) -> bool;
 }
 
-/// The real terminal: the link on stdout, the QR, the codes and the
-/// instructions on stderr (stdout stays parseable), the response
-/// through a prompt.
+/// The lines around a pairing's QR code and link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PairingLines {
+    /// Why there is no QR code, when the person did not ask for that.
+    qr_note: Option<String>,
+    /// What to do with the code, the link, or either.
+    heading: &'static str,
+}
+
+impl PairingLines {
+    fn new(qr: &Qr, link_shown: bool) -> Self {
+        let qr_note = match qr {
+            Qr::TooNarrow { columns, needed } => Some(format!(
+                "{} Widen the window and run the command again, or use the link.",
+                display::too_narrow_line(*columns, *needed)
+            )),
+            Qr::Failed(e) => Some(format!("No QR code ({e}).")),
+            Qr::Drawn(_) | Qr::Off | Qr::Unseen => None,
+        };
+        let heading = match (qr.is_drawn(), link_shown) {
+            (true, false) => "Pair with the passlane app — scan this code there:",
+            (true, true) => "Pair with the passlane app — open this link there (scan or paste it):",
+            (false, _) => "Pair with the passlane app — open this link there:",
+        };
+        Self { qr_note, heading }
+    }
+}
+
+/// The real terminal: the heading and the link on stdout, the QR, the
+/// codes and the instructions on stderr (stdout stays parseable), the
+/// response through a prompt.
 pub struct TerminalPairingUi;
 
 impl PairingUi for TerminalPairingUi {
     fn show(&self, shown: &ShownPairing<'_>) {
-        println!("Pair with the passlane app — open this link there (scan or paste it):");
-        println!("{}", shown.link);
-        // The exact link on the clipboard too (passlane#93): the
-        // ceremony is terminal-bound by design, and the paste into the
-        // phone app is the next thing the person does. The QR and the
-        // printed line stay the source of truth.
-        crate::actions::copy_approval_link(shown.link);
-        match render_qr(shown.link) {
-            Ok(qr) => eprintln!("{qr}"),
-            Err(e) => eprintln!("(no QR: {e})"),
+        // The same rules as an approval's QR code and link
+        // (passlane#116): the code for the app by default, the link when
+        // it was asked for (`--link`) or the code cannot be shown.
+        let options = display::options();
+        let qr = display::qr_on_stderr(shown.link);
+        let plan = display::link_plan(options, false, qr.is_drawn());
+        let lines = PairingLines::new(&qr, plan.shown);
+        if let Some(note) = &lines.qr_note {
+            eprintln!("{note}");
+        }
+        println!("{}", lines.heading);
+        if plan.shown {
+            println!("{}", shown.link);
+        }
+        // The exact link on the clipboard too (passlane#93), where the
+        // link was asked for: the ceremony is terminal-bound by design,
+        // and the paste into the phone app is the next thing the person
+        // does.
+        if plan.copied {
+            crate::actions::copy_approval_link(shown.link);
+        }
+        if let Qr::Drawn(qr) = &qr {
+            eprintln!("{qr}");
         }
         eprintln!(
             "Confirmation code: {} — the app must show the same code on its pairing screen. \
@@ -173,7 +215,12 @@ pub fn pair_app(
     // ceremony. Cleared at its end — success, cancellation or refusal —
     // and only if the clipboard still holds this exact link, so nothing
     // the person copied since is touched.
-    let _clear_copied_link = ClearCopiedLinkOnExit(link.clone());
+    // The link is copied only where it was asked for (`--link`,
+    // passlane#116); without a copy there is nothing to clear, and the
+    // clipboard is not even read.
+    let _clear_copied_link = display::options()
+        .link
+        .then(|| ClearCopiedLinkOnExit(link.clone()));
     // SPEC §5's first human check: printed with the link, compared
     // against what the app shows from the decrypted request.
     let cli_code = secret.confirmation_code(&cli_enc, &cli_sig);
@@ -504,7 +551,7 @@ pub(crate) mod tests {
             &request.to_base64url(),
         );
         assert!(link.starts_with("https://approve.northernpeaks.dev/pair.html#s="));
-        let qr = render_qr(&link).expect("a pair link encodes");
+        let qr = crate::approvals::render_qr(&link).expect("a pair link encodes");
         let lines: Vec<&str> = qr.lines().collect();
         assert!(lines.len() > 8, "a QR with quiet zone has padding rows");
         assert!(lines.iter().all(|l| !l.is_empty()));
@@ -785,5 +832,84 @@ pub(crate) mod tests {
         // and the mutual code was never even asked.
         assert!(load_peers(dir.path()).unwrap().is_empty());
         assert!(ui.confirmations.borrow().is_empty());
+    }
+
+    /// The pairing screen follows the approval block's rules for its QR
+    /// code and its link (passlane#116): the code alone by default, both
+    /// with `--link`, the link alone when the code is off or cannot be
+    /// shown — with one line saying why when the person did not ask.
+    #[test]
+    fn the_pairing_lines_follow_what_is_shown() {
+        let drawn = Qr::Drawn("█".into());
+        assert_eq!(
+            PairingLines::new(&drawn, false),
+            PairingLines {
+                qr_note: None,
+                heading: "Pair with the passlane app — scan this code there:",
+            }
+        );
+        assert_eq!(
+            PairingLines::new(&drawn, true),
+            PairingLines {
+                qr_note: None,
+                heading: "Pair with the passlane app — open this link there (scan or paste it):",
+            }
+        );
+        for unasked in [Qr::Off, Qr::Unseen] {
+            assert_eq!(
+                PairingLines::new(&unasked, true),
+                PairingLines {
+                    qr_note: None,
+                    heading: "Pair with the passlane app — open this link there:",
+                }
+            );
+        }
+        assert_eq!(
+            PairingLines::new(
+                &Qr::TooNarrow {
+                    columns: 80,
+                    needed: 105
+                },
+                true
+            ),
+            PairingLines {
+                qr_note: Some(
+                    "The terminal is 80 columns wide and the QR code needs 105. Widen the window \
+                     and run the command again, or use the link."
+                        .into()
+                ),
+                heading: "Pair with the passlane app — open this link there:",
+            }
+        );
+        assert_eq!(
+            PairingLines::new(&Qr::Failed("too long".into()), true)
+                .qr_note
+                .as_deref(),
+            Some("No QR code (too long).")
+        );
+    }
+
+    /// A pairing link is never left without a way to the phone: every
+    /// state the QR code can be in that is not "drawn" shows the link,
+    /// and only `--link` copies it.
+    #[test]
+    fn a_pairing_without_its_qr_code_shows_the_link() {
+        use display::{DisplayOptions, link_plan, qr_for};
+        let link = pair_link("https://page.test", &"ab".repeat(32), "UExBUA");
+        let show = |link_opt: bool, no_qr: bool, stderr_tty: bool, columns: Option<usize>| {
+            let options = DisplayOptions {
+                link: link_opt,
+                no_qr,
+            };
+            let qr = qr_for(&link, options, stderr_tty, columns);
+            let plan = link_plan(options, false, qr.is_drawn());
+            (qr.is_drawn(), plan.shown, plan.copied)
+        };
+        assert_eq!(show(false, false, true, Some(200)), (true, false, false));
+        assert_eq!(show(true, false, true, Some(200)), (true, true, true));
+        assert_eq!(show(false, true, true, Some(200)), (false, true, false));
+        assert_eq!(show(true, true, true, Some(200)), (false, true, true));
+        assert_eq!(show(false, false, true, Some(20)), (false, true, false));
+        assert_eq!(show(false, false, false, None), (false, true, false));
     }
 }

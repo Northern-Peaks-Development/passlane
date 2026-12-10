@@ -42,7 +42,7 @@ runs the exact same files.
 | ------------------- | ------------------------------------------------------------------ |
 | `/enroll.html#…`    | One-time enrollment (`passlane approvals enroll` prints the link). Fragment: `n=<nonce hex>&c=<CLI encryption public key hex>&s=<CLI verifying public key hex>`. |
 | `/approve.html#…`   | An approval request envelope (base64url in the fragment). Show, verify the CLI's signature, decide, paste the reply back into the terminal. Unlock/save/enrollment requests are answered with the vault's phone-held key; enrollment shows the recovery sheet first. Each produced response is labeled with the request it answers (purpose + short request id) and visibly expires when that request lapses — a stale blob is refused by the CLI, so the page stops offering it as current. |
-| `/pair.html#…`      | The iOS app's pairing entry (`passlane approvals pair` prints the link). Fragment: `s=<pairing secret hex>&e=<pairing request envelope>`. No page is served here — the path exists for the app, which iOS routes there through the domain's `apple-app-site-association`; the fragment never reaches the domain either way. |
+| `/pair.html#…`      | The iOS app's pairing entry (`passlane approvals pair` shows it as a QR code, and prints the link with `--link` or `--no-qr`). Fragment: `s=<pairing secret hex>&e=<pairing request envelope>`. No page is served here — the path exists for the app, which iOS routes there through the domain's `apple-app-site-association`; the fragment never reaches the domain either way. |
 | `/test.html`        | In-browser self-test of the protocol layer against pinned vectors. |
 | `/`                 | Landing page for people who paste the domain.                      |
 
