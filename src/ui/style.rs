@@ -118,21 +118,9 @@ pub fn dim(stream: Stream, text: &str) -> String {
     paint(Role::Dim, text, enabled(stream))
 }
 
-/// A warning for `stream`: `! text`.
-#[allow(dead_code)] // first used by the enrollment texts (design section 6)
-pub fn warning(stream: Stream, text: &str) -> String {
-    paint(Role::Warning, text, enabled(stream))
-}
-
 /// An error line for `stream`.
 pub fn error(stream: Stream, text: &str) -> String {
     paint(Role::Error, text, enabled(stream))
-}
-
-/// A success line for `stream`.
-#[allow(dead_code)] // first used by the closing summaries (design section 5)
-pub fn success(stream: Stream, text: &str) -> String {
-    paint(Role::Success, text, enabled(stream))
 }
 
 /// The render config of every inquire prompt. With styling on it is
