@@ -4,12 +4,12 @@
     {
       "Action": "UPSERT",
       "ResourceRecordSet": {
-        "Name": "_49c44aff7de1476a51ffad07dbe35568.approve.anssipiirainen.com.",
+        "Name": "_b3bbe406155a01be4385d950c2985af0.approve.northernpeaks.dev.",
         "Type": "CNAME",
         "TTL": 300,
         "ResourceRecords": [
           {
-            "Value": "_5bc2ae85679092ed28ebe40942197658.wzccmgtwzk.acm-validations.aws."
+            "Value": "_d9ff5217665699f3e710ec38e8a040c7.wzccmgtwzk.acm-validations.aws."
           }
         ]
       }

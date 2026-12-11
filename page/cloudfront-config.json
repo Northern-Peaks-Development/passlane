@@ -1,16 +1,16 @@
 {
-  "CallerReference": "passlane-approve-approve.anssipiirainen.com-1795372500",
-  "Comment": "passlane approval page (approve.anssipiirainen.com)",
+  "CallerReference": "passlane-approve-approve.northernpeaks.dev-1796625474",
+  "Comment": "passlane approval page (approve.northernpeaks.dev)",
   "Enabled": true,
   "DefaultRootObject": "index.html",
-  "Aliases": {"Quantity": 1, "Items": ["approve.anssipiirainen.com"]},
+  "Aliases": {"Quantity": 1, "Items": ["approve.northernpeaks.dev"]},
   "Origins": {"Quantity": 1, "Items": [{
-    "Id": "S3-approve.anssipiirainen.com",
-    "DomainName": "approve.anssipiirainen.com.s3.amazonaws.com",
+    "Id": "S3-approve.northernpeaks.dev",
+    "DomainName": "approve.northernpeaks.dev.s3.eu-north-1.amazonaws.com",
     "S3OriginConfig": {"OriginAccessIdentity": ""}
   }]},
   "DefaultCacheBehavior": {
-    "TargetOriginId": "S3-approve.anssipiirainen.com",
+    "TargetOriginId": "S3-approve.northernpeaks.dev",
     "ViewerProtocolPolicy": "redirect-to-https",
     "AllowedMethods": {
       "Quantity": 2,
@@ -21,7 +21,7 @@
     "Compress": true
   },
   "ViewerCertificate": {
-    "ACMCertificateArn": "arn:aws:acm:us-east-1:905317959933:certificate/6be1c7df-b870-46e0-9369-be086e944b7a",
+    "ACMCertificateArn": "arn:aws:acm:us-east-1:905317959933:certificate/77339159-b4a6-4ffb-8284-ffa28ca37f43",
     "SSLSupportMethod": "sni-only",
     "MinimumProtocolVersion": "TLSv1.2_2021"
   },
