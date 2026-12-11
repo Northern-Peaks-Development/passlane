@@ -22,8 +22,7 @@ impl Action for GeneratePasswordAction {
             Ok(password)
         } else {
             println!("{}", password);
-            println!("Password copied to clipboard! Clipboard will be cleared in 20 seconds.");
-            copy_to_clipboard_timed(&password, 20);
+            copy_to_clipboard_timed("Password", &password, 20);
             Ok(String::new())
         }
     }

@@ -106,8 +106,7 @@ impl MatchHandlerTemplate for ShowCredentialsTemplate {
             return Ok(None);
         }
         show_credential(&the_match, self.verbose, self.plain);
-        println!("Password copied to clipboard! Clipboard will be cleared in 20 seconds.");
-        copy_to_clipboard_timed(the_match.password(), 20);
+        copy_to_clipboard_timed("Password", the_match.password(), 20);
         Ok(None)
     }
 
@@ -160,10 +159,7 @@ impl MatchHandlerTemplate for ShowCredentialsTemplate {
                     Ok(None)
                 } else {
                     show_credential(&matches[index], self.verbose, self.plain);
-                    println!(
-                        "Password copied to clipboard! Clipboard will be cleared in 20 seconds."
-                    );
-                    copy_to_clipboard_timed(matches[index].password(), 20);
+                    copy_to_clipboard_timed("Password", matches[index].password(), 20);
                     Ok(None)
                 }
             }
@@ -205,8 +201,7 @@ impl MatchHandlerTemplate for ShowPaymentsTemplate {
         {
             show_card(&the_match);
         }
-        println!("Card number copied to clipboard! Clipboard will be cleared in 20 seconds.");
-        copy_to_clipboard_timed(the_match.number(), 20);
+        copy_to_clipboard_timed("Card number", the_match.number(), 20);
         Ok(None)
     }
 
@@ -246,10 +241,7 @@ impl MatchHandlerTemplate for ShowPaymentsTemplate {
                     "number",
                 )?;
                 show_card(&matches[index]);
-                println!(
-                    "Card number copied to clipboard! Clipboard will be cleared in 20 seconds."
-                );
-                copy_to_clipboard_timed(matches[index].number(), 20);
+                copy_to_clipboard_timed("Card number", matches[index].number(), 20);
                 Ok(None)
             }
             Err(message) => Err(Error { message }),

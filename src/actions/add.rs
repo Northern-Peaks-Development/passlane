@@ -52,8 +52,7 @@ impl AddAction {
         vault.save_one_credential(creds.clone())?;
         completion_cache::update_cache(&vault);
         println!("Password saved.");
-        println!("Password copied to clipboard! Clipboard will be cleared in 20 seconds.");
-        copy_to_clipboard_timed(&password, 20);
+        copy_to_clipboard_timed("Password", &password, 20);
         Ok(String::new())
     }
     fn add_payment(&self) -> Result<String, Error> {

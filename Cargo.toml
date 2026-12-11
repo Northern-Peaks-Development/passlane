@@ -53,7 +53,6 @@ inquire = "0.7.5"
 # Text attributes for ui::style, the one module that produces escape
 # codes. Already in the tree: the 0.25 line is the one inquire uses.
 crossterm = "0.25"
-ctrlc = "3.4"
 zeroize = "1.8"
 # Exclusive file locking for the append-only approval log (same version as
 # passlane-approval's file-backed nonce store).
@@ -77,6 +76,17 @@ libc = "0.2"
 # The registry derives the phone-held key's holder-side vault id with it
 # (same version as passlane-approval's, so the workspace unifies).
 sha2 = "0.10"
+
+# The Ctrl+C handler of the timed clipboard copy. On Unix it must take SIGINT
+# alone, which ctrlc cannot do in this workspace: passlane-agent enables
+# ctrlc's `termination` feature and cargo builds one ctrlc for both, so a
+# ctrlc handler here would take SIGTERM and SIGHUP too. signal-hook is
+# already in the tree (crossterm uses it).
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.3"
+
+[target.'cfg(not(unix))'.dependencies]
+ctrlc = "3.4"
 
 [dev-dependencies]
 # Same versions as passlane-approval's, so the workspace unifies: the
