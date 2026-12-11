@@ -574,12 +574,7 @@ fn with_real_sources<T>(interactive: bool, use_sources: impl FnOnce(&UnlockSourc
     let hardware_key = |hwkey: &HwKeyConfig| ChallengeFactor::yubikey(hwkey.slot, hwkey.serial);
     let phone_answer = |config: &VaultConfig| crate::session_agent::held_phone_answer(config);
     let phone_transport = |config: &VaultConfig| crate::phone_key::transport_key(config);
-    let prompt = |vault: &str| {
-        ask_master_password(Some(&format!(
-            "Please enter master password of vault '{}'",
-            vault
-        )))
-    };
+    let prompt = |vault: &str| ask_master_password(Some(&master_password_question(vault)));
     // On stderr, whatever the source: stdout carries only the command's
     // own output, so `list --json` stays parseable (issue #126).
     let announce = |source: PasswordSource| eprintln!("{}", unlock_notice(source));
@@ -594,6 +589,12 @@ fn with_real_sources<T>(interactive: bool, use_sources: impl FnOnce(&UnlockSourc
         announce: &announce,
     };
     use_sources(&sources)
+}
+
+/// The question the unlock chain asks the master password with. It names
+/// the vault, since any command can target another one with `--vault`.
+fn master_password_question(vault: &str) -> String {
+    format!("Master password of vault '{vault}':")
 }
 
 /// The progress line of an unlock attempt. It is a notice, not output:
@@ -1702,6 +1703,18 @@ mod tests {
         assert_eq!(
             unlock_notice(PasswordSource::SessionAgent),
             "Unlocking vault via the session agent..."
+        );
+    }
+
+    /// The prompt of the unlock chain is a short question that names the
+    /// vault and ends in a colon, like the prompts of 'vault add' (design
+    /// section 10.6), not the sentence "Please enter master password of
+    /// vault ...".
+    #[test]
+    fn the_unlock_chain_asks_for_the_master_password_by_vault_name() {
+        assert_eq!(
+            master_password_question("work"),
+            "Master password of vault 'work':"
         );
     }
 }

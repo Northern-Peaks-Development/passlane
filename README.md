@@ -177,6 +177,25 @@ Run the init command to create a new vault file, or to link passlane to an exist
 passlane init
 ```
 
+The questions come in three groups, in the same order for a new and an existing vault, and `passlane vault add`
+asks them too: **Vault** (`Name:`, new or existing, `Location:`), **Protection** (the master password, `Keyfile
+(optional):`, the second factor — your phone, a hardware key, or none) and **Finish** (make it the active vault,
+store the master password in the keychain). Two prompts differ by path: a new vault asks `Master password:` and
+then `Repeat master password:`, and `Second factor:`; an existing vault asks for the master password once, and
+`Second factor this vault opens with:`. The location may be a file or a folder, and a path with `~`, quotes or `\ ` (as a
+terminal writes a dragged file) is accepted. The command ends with a summary of the vault:
+
+```
+Vault 'default' added.
+
+  Location       /Users/me/Dropbox/default.kdbx
+  Opens with     master password
+  Active vault   yes
+  Keychain       master password stored
+
+Passlane is set up. 'passlane add' stores your first entry.
+```
+
 You place the vault file to the cloud allowing access from all your devices. [See below for more info](#syncing-data-to-your-devices).
 
 ### Keypass key file
@@ -244,8 +263,8 @@ KeepassXC's database security settings. On Linux, USB access to the key requires
 ### Phone-held key unlock
 
 Instead of a USB key, the challenge-response secret can live on your phone — paired with the
-passlane app through `passlane approvals pair` — or on the device running the [approval
-page](https://github.com/Northern-Peaks-Development/passlane/tree/master/page) you pin with `passlane approvals
+Passlane app through `passlane approvals pair` — or on the device running the [approval
+page](https://github.com/Northern-Peaks-Development/passlane/tree/master/page) you set up with `passlane approvals
 enroll`. The secret is generated there and never exists on this computer; every open and save of
 the vault asks that device for an approval (a QR code to scan, or a link to relay), answered from
 anywhere:
@@ -253,6 +272,26 @@ anywhere:
 ```bash
 passlane hwkey add --phone
 ```
+
+With no phone paired yet, the command pairs one first. From then on a command that opens the vault shows one
+block, on stderr, and waits for the response the app gives after you approve:
+
+```
+$ passlane show github
+Unlocking vault...
+
+Approve on your phone: open vault 'work'
+
+    (QR code)
+
+Scan the code with the Passlane app and approve, then paste the response here.
+Expires 08:03 (5 min).
+> Paste the approval response (empty to cancel) [input is not shown]:
+Received 630 characters.
+```
+
+A command that changes the vault asks a second time, to save. Choosing a time limit when you approve an open lets
+later commands open the vault without asking the phone, until the limit passes or the vault is saved.
 
 An approval is shown as a QR code for the Passlane app. To approve on the approval web page instead, add the
 global `--link` option (or set `PASSLANE_APPROVAL_LINK=1`): the approval link is printed under the heading and
@@ -376,27 +415,31 @@ A password manager using Keepass as the storage backend.
 Usage: passlane [OPTIONS] [COMMAND]
 
 Commands:
-  init       Initialize passlane. Walks you through the configuration process.
-  vault      Manage vaults: list them, add one, switch the active vault, remove or rename.
-  add        Adds an item to the vault. Without arguments adds a new credential, use -p to add a payment card and -n to add a secure note.
-  edit       Edit an entry.
-  csv        Imports credentials from a CSV file.
-  delete     Deletes one or more entries.
-  show       Shows one or more entries.
-  list       Lists entries from the vault for scripting and automation. WARNING: outputs passwords to stdout.
-  lock       Lock a vault by removing its stored master password and revoking its session-agent sessions. Use --all to lock every vault.
-  unlock     Unlock a vault: open it and store the master password in the keychain. With --session, hold the unlock factors in the session agent instead (memory only).
-  passwd     Change the master password of the vault.
-  hwkey      Manage the hardware key (e.g. a YubiKey) that protects a vault with challenge-response.
-  sessions   Manage the in-memory sessions held by the passlane session agent: unlock factors and timed approvals that live until expiry, revoke or lock.
-  export     Exports the vault contents to a CSV file.
-  gen        Generate a random password and copy it to the clipboard.
-  repl       Launch the interactive REPL session.
+  init         Initialize passlane. Walks you through the configuration process.
+  vault        Manage vaults: list them, add one, switch the active vault, remove or rename.
+  add          Adds an item to the vault. Without arguments adds a new credential, use -p to add a payment card and -n to add a secure note.
+  edit         Edit an entry.
+  csv          Imports credentials from a CSV file.
+  delete       Deletes one or more entries.
+  show         Shows one or more entries.
+  list         Lists entries from the vault for scripting and automation. WARNING: outputs passwords to stdout. Secret fields follow each entry's 'agent' attribute (never|ask|allow, default never): restricted entries come back redacted.
+  lock         Lock a vault by removing its stored master password and revoking its session-agent sessions. Use --all to lock every vault.
+  unlock       Unlock a vault: open it and store the master password in the keychain. With --session, hold the unlock factors in the session agent instead (memory only).
+  sessions     Manage the in-memory sessions held by the passlane session agent: unlock factors and timed approvals that live until expiry, revoke or lock. See docs/features/session-agent.md.
+  passwd       Change the master password of the vault.
+  hwkey        Manage the vault's second factor: a hardware key (e.g. a YubiKey) or a phone-held key, protecting the vault with challenge-response.
+  export       Exports the vault contents to a CSV file.
+  gen          Generate a random password and copy it to the clipboard.
+  approve      Verify an approval response pasted from the approval page and release the pending request it answers.
+  approvals    Manage approvers for the link transport: pair the iOS app or enroll the approval page, list pins, inspect pending requests.
+  repl         Launch the interactive REPL session.
   completions  Generate shell completions and save to ~/.passlane/. Shows the line to add to your shell rc file.
-  help       Print this message or the help of the given subcommand(s)
+  help         Print this message or the help of the given subcommand(s)
 
 Options:
       --vault <NAME>  Name of the vault to use for this command. Defaults to $PASSLANE_VAULT, then the active vault (see 'passlane vault use'). [env: PASSLANE_VAULT=]
+      --link          When a command needs an approval, also print the approval link and copy it to the clipboard, for approving on the approval web page. Without it only the QR code for the Passlane app is shown. Also on with PASSLANE_APPROVAL_LINK=1.
+      --no-qr         When a command needs an approval, do not draw the QR code; the approval link is printed instead. Also on with PASSLANE_NO_QR=1.
   -h, --help          Print help
 ```
 

@@ -27,12 +27,20 @@ passlane unlock --vault totp  # same for another vault (e.g. one holding 2FA sec
 passlane lock                 # remove the stored master password (re-locks)
 ```
 
-There is **no environment variable or stdin** to supply the master password. If the vault is locked,
-passlane will **block on an interactive prompt** — which hangs unattended automation. So:
+There is **no environment variable or stdin** to supply the master password. Run without a terminal
+on stdin (as an agent's commands are), passlane never waits at a prompt: a locked vault ends the
+command at once with exit code `1` and a message on stderr that starts `Vault '<name>' is locked and
+this command is running without a terminal, so the master password cannot be asked for.` At a
+terminal the same command asks `Master password of vault '<name>':` and waits, so do not run passlane
+in a pty to get around a locked vault. So:
 
-> If a `passlane` command blocks or fails because the vault is locked, **stop and ask the user to
-> run `passlane unlock` (and `passlane unlock --vault totp` for 2FA codes in a separate vault)**.
-> Do not try to supply the master password yourself.
+> If a `passlane` command fails because the vault is locked, **stop and ask the user to run
+> `passlane unlock` (and `passlane unlock --vault totp` for 2FA codes in a separate vault)**, or
+> `passlane unlock --session`, which keeps the vault open in memory for a limited time instead of
+> storing the password. Do not try to supply the master password yourself.
+
+The notice `Unlocking vault...` is written to stderr, so stdout carries only the command's output
+(`list --json` pipes straight into `jq`).
 
 ## Reading secrets (the core of automation)
 

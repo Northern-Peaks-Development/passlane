@@ -78,7 +78,7 @@ next** (single prompt, deterministic) before relying on the item:
 /usr/bin/expect -c '
 set timeout 60
 spawn '"$P"' --vault '"$NAME"' unlock
-expect "master password"
+expect "Master password of vault"   ;# the prompt reads: Master password of vault '<name>':
 send "<pw>\r"
 expect "unlocked"
 '
@@ -153,8 +153,9 @@ inquire/rustyline need a terminal; feeding a plain pipe hangs or panics. Wrap in
 
 - **Select** (arrow menus): Enter picks the highlighted first option; send `\x1b[B\n`
   (down + Enter) for the second.
-- **Confirm (Y/n)**: Enter = default; typing `y`/`n` answers immediately — *do not* add
-  a newline after it, the next prompt would eat it.
+- **Confirm (Y/n)**: Enter = default; otherwise the letter **and Enter** (`y\n`). A
+  letter alone is only typed into the prompt and answers nothing. Send the next answer
+  after the next prompt has appeared, not in the same write.
 - **Text/Password**: value + `\n`.
 - **`show` copies to the clipboard and blocks 20 s**: send `\x03` (Ctrl+C) once the
   output appears to skip the wait.
@@ -173,6 +174,55 @@ inquire/rustyline need a terminal; feeding a plain pipe hangs or panics. Wrap in
   reveals run in the *owner* context (an `agent=ask` entry prompts "Approve revealing…?").
   To exercise the *agent* context (no prompts, refusals), run the binary with `</dev/null`
   stdin or a stdout-revealing flag (`--out`, `--once`, `list --json`), or redirect stdout.
+
+## Phone-keyed vaults: the simulated phone
+
+`examples/sim-app.rs` plays the Passlane app (pairing, answering approval requests,
+the recovery sheet), so `vault add` with `Phone`, `hwkey add --phone` and the approval
+block of every open and save can be exercised without a phone. These runs use a
+**scratch world**, not the real config: the pairing state must not land in the real
+`~/.passlane`.
+
+```bash
+cargo build && cargo build --example sim-app
+S=<session temp dir>; mkdir -p $S/home $S/approvals
+export HOME=$S/home PASSLANE_APPROVALS_DIR=$S/approvals PASSLANE_APPROVAL_LOG=$S/approvals.log
+export PASSLANE_AGENT_AUTOSTART=0        # no session agent is started by a hold
+SIM="$PWD/target/debug/examples/sim-app"
+```
+
+- With a scratch `HOME` the macOS keychain is unreachable: every command prints
+  `Warning: the master password stored for vault '<name>' could not be used (… A default
+  keychain could not be found.); asking for it instead.` and asks `Master password of
+  vault '<name>':`. That is expected here; answer the prompt. Answer **No** to the
+  keychain question of `vault add`.
+- **Pair once**: `$P approvals pair --no-qr` in a pty prints the `…/pair.html#…` link;
+  `$SIM pair '<link>' --state $S/sim.json` prints the pairing response on its last line;
+  paste it at `Paste the pairing response`, then answer the `Mutual confirmation code …
+  same code?` confirm with `y` and Enter. The phone is then named `simulator`.
+- **Answer an approval**: by default the block shows only the QR code, no link. While
+  the command waits at `> Paste the approval response (empty to cancel) [input is not
+  shown]:`, take the link from a second shell (same environment, no pty needed):
+  `$P approvals pending` lists the request (`<id> … awaiting the approver`), `$P approvals
+  link <id>` prints its link. `$SIM answer '<link>' --state $S/sim.json` prints the
+  response on its last line; send it and Enter to the waiting command. A "create the key"
+  request (`vault add`, `init`, `hwkey add --phone`) needs `--scan-back`; `--timed <secs>`
+  approves an open with a time limit.
+- `--no-qr` puts the link in the block itself, which is the simpler way when the QR code
+  is not what is being verified. `--link` also **copies the link to the real
+  clipboard**; so does a plain `show` with the password. Prefer `list` to `show`, and
+  use `--link` only when the clipboard line is what is being verified.
+- The QR code needs a terminal about 110 columns wide. A pty narrower than that gets
+  `The terminal is 80 columns wide and the QR code needs 109.` and the link instead, so
+  set the pty's size when the block with the QR code is the thing to verify (expect:
+  `set stty_init "columns 130 rows 70"` before `spawn`; python: `TIOCSWINSZ` on the pty).
+- A command that saves (`csv`, `add`, `edit`) shows two blocks: `open vault`, then
+  `save vault`. Wait for the second heading before fetching the second link, and skip
+  the requests already answered when reading `approvals pending`.
+- Markers: `Received N characters.` after a paste, `The vault opens.` when an existing
+  vault is added, `Vault '<name>' now needs your phone 'simulator' to open and save.`
+  after `hwkey add --phone`, `The approval was cancelled: nothing was pasted.` after an
+  empty paste.
 
 ## Gotchas
 
@@ -214,8 +264,8 @@ triggers a keychain permission prompt that **blocks the run until a human answer
 fine interactively, a wedge in unattended cleanup. (`security` never prompts for its own
 partition.) Run `lock` only when you know the binary is the one that created the item.
 
-`vault remove <name>` asks a `(y/N)` confirm — under the pty, send `y` with a generous
-delay (`sleep 3; printf 'y'`; a typed `y` answers immediately, no newline). If the pty
+`vault remove <name>` asks a `(y/N)` confirm — under the pty, send `y` and Enter with a
+generous delay (`sleep 3; printf 'y\n'`; the letter alone does not answer). If the pty
 answer doesn't land, remove the registry entry directly instead of fighting the prompt
 (safe equivalent for a non-active vault — `vault remove` only rewrites the registry,
 clears the cache, and moves the active pointer when the removed vault was active):

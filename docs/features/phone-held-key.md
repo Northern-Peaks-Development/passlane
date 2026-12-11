@@ -12,6 +12,8 @@ the recovery sheet works everywhere KeePass works.
 
 ```
 $ passlane hwkey add --phone
+> Master password of vault 'work': ********
+Unlocking vault...
 No phone is paired yet, so pair first: the Passlane app you pair now will
 hold the key for this vault. (No app? Cancel here, run 'passlane
 approvals enroll' to use the approval page, then run this command again.)
@@ -20,8 +22,7 @@ Pair with the passlane app — scan this code there:
 Confirmation code: 123456-789012 — the app must show the same code …
 > Paste the pairing response the app produced (leave empty to cancel) [input is not shown]:
 Received 1068 characters.
-Mutual confirmation code: 987654-321098 — does the app show the same
-code? y
+> Mutual confirmation code: 987654-321098 — does the app show the same code? Yes
 
 Approve on your phone: create the key for vault 'work'
 
@@ -111,7 +112,7 @@ no second approval — and the command that asked completes:
 
 ```
 $ passlane hwkey add --phone
-… (one approval, then)
+… (the master password, one approval, then)
 Vault 'work' now needs your phone 'iPhone' to open and save.
 ! Keep the recovery sheet offline. Without your phone it is the only way into this vault
   ('passlane hwkey remove --secret').
@@ -549,7 +550,8 @@ the registry right; nothing in the file is lost.
 The setup ends with a closing summary — where the vault is, what it
 opens with, whether it is the active vault and whether its master
 password is in the keychain — and, for a vault with a second factor,
-the one warning that matters:
+the one warning that matters; a phone-keyed vault gets the tip of the
+enrollment under it:
 
 ```
 Vault 'work' added.
@@ -561,6 +563,8 @@ Vault 'work' added.
 
 ! Keep the recovery sheet offline. Without your phone it is the only way into this vault
   ('passlane --vault work hwkey remove --secret').
+Tip: a save always asks. To skip the open in later commands, choose a time limit when you
+  approve it.
 ```
 
 The commands in the summary name the vault (`--vault work`) unless it

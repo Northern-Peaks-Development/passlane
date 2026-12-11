@@ -107,11 +107,25 @@ src/                     # The passlane CLI package
 │   ├── kdf_seed.rs     #   Read a vault's challenge from the cleartext kdbx outer header
 │   ├── transport.rs    #   The link transport: QR/link out, pasted or agent-held answer in
 │   └── enroll.rs       #   The enrollment sequence (sheet scan-back gates the re-key)
+├── approvals/          # CLI side of the approval link transport: pairing, pending requests
+│   └── display.rs      #   When the QR code and the link are shown (--link, --no-qr)
 └── ui/                 # User interface components
     ├── input.rs        # Interactive prompts and input handling
+    ├── path_input.rs   # Path answers of the location and keyfile prompts (~, quotes, "\ ")
+    ├── paste.rs        # Long pasted lines (approval responses), read without echo
+    ├── cancel.rs       # A prompt with no answer ends the command: prompts end in .or_cancel()
     ├── output.rs       # Formatted output and table rendering
     └── style.rs        # Text roles and the one colour switch (NO_COLOR, TERM=dumb, not a terminal)
 ```
+
+### CLI Text and Styling
+
+The texts of the phone flows (`vault add`, `init`, `hwkey add --phone`, the approval block of every open and save of a phone-keyed vault) follow `docs/design/phone-first-cli-flows.md`: its section 2 is the wording table (say "your phone", "paired", "approval response", "recovery sheet"; not "approver", "pinned", "blob"), and the "after" transcripts of its section 10 were checked against the built CLI. When a message of these flows changes, change the design's transcript, `docs/features/phone-held-key.md` and the `expect` patterns of the `passlane-cli-verify` skill in the same PR.
+
+- A prompt is a short question that ends in a colon or a question mark (`Master password of vault 'work':`); the explanation goes in the help line under it.
+- Prompts end in `.or_cancel()` (`ui::cancel`), never `.unwrap()`: Ctrl+C or Esc ends the command with `Cancelled.` and a non-zero exit code.
+- Escape codes come only from `ui::style`: `style::paint(Role, text, enabled)` where the caller already knows whether the stream is styled (and wants to test both), or the per-stream helpers `heading`, `emphasis`, `dim` and `error`. A warning's `!` prefix is text and stays when colour is off.
+- Results go to stdout; prompts, the QR code, instructions, notices such as `Unlocking vault...`, warnings and errors go to stderr.
 
 ### Multiple Vaults
 

@@ -1,8 +1,11 @@
 # Phone-first CLI flows
 
-Design for issue #111. Status: **agreed** (2026-12-09) — nothing here is implemented yet. The
-open questions are answered in [Decisions](#decisions); the work is the implementation issues in
-[section 11](#11-implementation-issues).
+Design for issue #111. Status: **agreed** (2026-12-09) and **implemented** (2026-12-10) by the
+issues of [section 11](#11-implementation-issues), #114 to #121, with one part still open: the
+no-terminal output of the phone transport (item 7, issue #120, [section 10.9](#109-show-without-a-terminal)),
+whose "after" transcript is still the design's text. The open questions are answered in
+[Decisions](#decisions). Where the implementation corrected the design, the section says so; the
+"Today" columns and the "before" transcripts describe the CLI as it was at `77df467`.
 
 ## 1. Summary
 
@@ -296,13 +299,17 @@ Vault 'work' added.
   Location       ~/Dropbox/work.kdbx
   Opens with     master password and your phone 'iPhone'
   Active vault   no — use --vault work, or 'passlane vault use work'
-  Keychain       master password not stored — 'passlane unlock' stores it
+  Keychain       master password not stored — 'passlane --vault work unlock' stores it
 
 ! Keep the recovery sheet offline. Without your phone it is the only way into this vault
-  ('passlane hwkey remove --secret').
+  ('passlane --vault work hwkey remove --secret').
 Tip: a save always asks. To skip the open in later commands, choose a time limit when you
   approve it.
 ```
+
+The commands in the block carry `--vault <name>` unless the vault was made the active one: a plain
+`passlane unlock` or `passlane hwkey remove` works on the active vault. (Corrected in #121: the
+first version of this block showed the plain commands for a vault that is not active.)
 
 The warning appears only for a vault with a second factor (the hardware-key variant names the
 slot's secret instead of the sheet). The tip appears only for a phone-keyed vault
@@ -472,7 +479,15 @@ scratch home directory is removed. The phone was played by the test suite's mock
 approval-page approver named `approval-page`. With the iOS app as the phone, the name is the phone's
 (`'iPhone'`) and the tip line reads "Approve with a timed session to skip re-asking while it lasts."
 
-**After** transcripts are written by hand from this design.
+**After** transcripts were written by hand from this design and, once it was implemented, checked
+against the CLI built from the branch of #121 (master at `adb3950` plus that issue's change of the
+unlock prompt) and run the same way, with the repository's simulated
+Passlane app as the phone. They are edited like the before transcripts, and the phone's name is
+written `'iPhone'` where the simulator's was printed. What the check changed: the commands of a
+closing summary carry `--vault <name>` for a vault that is not the active one (10.1 to 10.4), and
+the notice `Unlocking vault...` follows the master-password prompt of a command that opens a
+registered vault (10.6 to 10.8). The length of a response (`Received N characters.`) depends on
+the approver and is left as first written.
 
 ### 10.1 `vault add`: new vault, phone key
 
@@ -557,10 +572,10 @@ Vault 'work' added.
   Location       ~/vaults/work.kdbx
   Opens with     master password and your phone 'iPhone'
   Active vault   no — use --vault work, or 'passlane vault use work'
-  Keychain       master password not stored — 'passlane unlock' stores it
+  Keychain       master password not stored — 'passlane --vault work unlock' stores it
 
 ! Keep the recovery sheet offline. Without your phone it is the only way into this vault
-  ('passlane hwkey remove --secret').
+  ('passlane --vault work hwkey remove --secret').
 Tip: a save always asks. To skip the open in later commands, choose a time limit when you
   approve it.
 ```
@@ -611,7 +626,7 @@ Vault 'plain' added.
   Location       ~/vaults/plain.kdbx
   Opens with     master password
   Active vault   no — use --vault plain, or 'passlane vault use plain'
-  Keychain       master password not stored — 'passlane unlock' stores it
+  Keychain       master password not stored — 'passlane --vault plain unlock' stores it
 ```
 
 ### 10.3 `vault add`: existing vault, phone key
@@ -690,10 +705,10 @@ Vault 'work' added.
   Location       ~/vaults/work.kdbx
   Opens with     master password and your phone 'iPhone'
   Active vault   no — use --vault work, or 'passlane vault use work'
-  Keychain       master password not stored — 'passlane unlock' stores it
+  Keychain       master password not stored — 'passlane --vault work unlock' stores it
 
 ! Keep the recovery sheet offline. Without your phone it is the only way into this vault
-  ('passlane hwkey remove --secret').
+  ('passlane --vault work hwkey remove --secret').
 Tip: a save always asks. To skip the open in later commands, choose a time limit when you
   approve it.
 ```
@@ -743,7 +758,7 @@ Vault 'plain' added.
   Location       ~/vaults/plain.kdbx
   Opens with     master password
   Active vault   no — use --vault plain, or 'passlane vault use plain'
-  Keychain       master password not stored — 'passlane unlock' stores it
+  Keychain       master password not stored — 'passlane --vault plain unlock' stores it
 ```
 
 ### 10.5 `init`: new vault, phone key
@@ -852,6 +867,7 @@ After:
 ```
 $ passlane --vault plain hwkey add --phone
 > Master password of vault 'plain': ********
+Unlocking vault...
 Using your phone 'iPhone'.
 
 Approve on your phone: create the key for vault 'plain'
@@ -918,6 +934,7 @@ After (the table and the clipboard line are unchanged and cut here):
 ```
 $ passlane --vault work show example
 > Master password of vault 'work': ********
+Unlocking vault...
 
 Approve on your phone: open vault 'work'
 
@@ -936,6 +953,7 @@ After, with `--link`:
 ```
 $ passlane --vault work --link show example
 > Master password of vault 'work': ********
+Unlocking vault...
 
 Approve on your phone: open vault 'work'
 https://approve.example/approve.html#UExBUAED… (845 characters)
@@ -998,6 +1016,7 @@ After:
 ```
 $ passlane --vault work csv entries.csv
 > Master password of vault 'work': ********
+Unlocking vault...
 
 Approve on your phone: open vault 'work'
 
