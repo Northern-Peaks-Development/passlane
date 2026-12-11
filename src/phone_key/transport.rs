@@ -1167,9 +1167,10 @@ impl LinkTransport {
                 "{} There is no terminal to paste the approval response at and the session \
                  agent is not running, so the response has nowhere to go. {what} needs a \
                  response to a seed that only exists {when}, so this command cannot exit and \
-                 be re-run: start 'passlane-agent' (see docs/features/session-agent.md) so \
-                 'passlane approve --response' can hand the answer over, then run the command \
-                 again — or run it in an interactive terminal.",
+                 be re-run, and this request can no longer be answered: start \
+                 'passlane-agent' (see docs/features/session-agent.md), then run the command \
+                 again and approve the request it prints with 'passlane approve --response' \
+                 — or run it in an interactive terminal.",
                 need(request, emitted),
             )));
         }
@@ -3858,10 +3859,11 @@ pub(crate) mod tests {
                 "Vault 'work' needs its phone-held key to save (request {rid}…). There is no \
                  terminal to paste the approval response at and the session agent is not \
                  running, so the response has nowhere to go. Saving needs a response to a seed \
-                 that only exists during the save, so this command cannot exit and be re-run: \
-                 start 'passlane-agent' (see docs/features/session-agent.md) so 'passlane \
-                 approve --response' can hand the answer over, then run the command again — or \
-                 run it in an interactive terminal."
+                 that only exists during the save, so this command cannot exit and be re-run, \
+                 and this request can no longer be answered: start 'passlane-agent' (see \
+                 docs/features/session-agent.md), then run the command again and approve the \
+                 request it prints with 'passlane approve --response' — or run it in an \
+                 interactive terminal."
             )
         );
         assert!(
