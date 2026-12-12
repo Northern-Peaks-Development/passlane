@@ -6,14 +6,18 @@
 //! `Timed { seconds }` is reusable until it expires. The key material a
 //! session may hold (a vault's master password, the challenge-response
 //! material a session can carry, or a phone-held key's answer for one
-//! vault file version) lives in `zeroize`-protected buffers that are
-//! wiped the moment the session is dropped — by use, expiry, revocation,
-//! lock or shutdown.
+//! vault file version) is wiped on drop — by use, expiry, revocation, lock
+//! or shutdown. The phone-held key's answer is also locked in memory.
 
+use std::{fmt, io};
+
+use memsafe::Secret;
 use passlane_approval::message::Scope;
 use zeroize::Zeroizing;
 
-use crate::protocol::{ChallengeResponseMaterial, GrantInfo};
+use crate::protocol::{
+    ChallengeResponseMaterial, GrantInfo, RESPONSE_HEX_LEN, SecretString, is_hex_of_len,
+};
 
 /// The unlock factors a session holds in memory: a vault's master
 /// password and, for a hardware-key vault, the challenge-response
@@ -62,24 +66,36 @@ impl Clone for KeyMaterial {
 
 /// A challenge response a session holds in memory, with the challenge it
 /// answers. Wiped on drop.
-#[derive(Debug)]
 pub struct ChallengeMaterial {
     /// The vault's KDF seed the answer is for, lower-case hex. Not secret
     /// (it sits in the vault file's header in cleartext); it is what
     /// makes the answer useless once the vault is re-saved.
     challenge: Zeroizing<String>,
     /// The 20-byte HMAC-SHA1 answer, lower-case hex: a vault unlock factor.
-    response: Zeroizing<String>,
+    response: Secret<RESPONSE_HEX_LEN>,
+}
+
+impl fmt::Debug for ChallengeMaterial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChallengeMaterial").finish_non_exhaustive()
+    }
 }
 
 impl ChallengeMaterial {
-    /// Wrap an answer and its challenge. Both must already be validated
-    /// as lower-case hex of the right length.
-    pub fn new(challenge: impl Into<String>, response: impl Into<String>) -> Self {
-        Self {
-            challenge: Zeroizing::new(challenge.into()),
-            response: Zeroizing::new(response.into()),
+    /// Store a validated challenge and lock its answer in memory.
+    pub fn new(challenge: impl Into<String>, response: &str) -> io::Result<Self> {
+        if !is_hex_of_len(response, RESPONSE_HEX_LEN) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid challenge response",
+            ));
         }
+        let response = Secret::new_with(|buffer| buffer.copy_from_slice(response.as_bytes()))
+            .map_err(io::Error::other)?;
+        Ok(Self {
+            challenge: Zeroizing::new(challenge.into()),
+            response,
+        })
     }
 
     /// The challenge the answer is for.
@@ -87,16 +103,12 @@ impl ChallengeMaterial {
         &self.challenge
     }
 
-    /// The held answer.
-    pub fn response(&self) -> &str {
-        &self.response
-    }
-}
-
-// Manual Clone so the copy is zeroizing as well.
-impl Clone for ChallengeMaterial {
-    fn clone(&self) -> Self {
-        Self::new(self.challenge.as_str(), self.response.as_str())
+    /// Copy the answer for the IPC response, then reseal the retained copy.
+    pub fn response(&mut self) -> io::Result<SecretString> {
+        let answer = self.response.read().map_err(io::Error::other)?;
+        let answer = std::str::from_utf8(&*answer)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        Ok(SecretString::new(answer))
     }
 }
 
@@ -127,15 +139,9 @@ impl Grant {
         matches!(self, Grant::Unlock(_))
     }
 
-    /// The answer this grant holds for exactly `challenge`, if it is a
-    /// challenge-response grant for that challenge.
-    pub fn challenge_response_for(&self, challenge: &str) -> Option<&str> {
-        match self {
-            Grant::ChallengeResponse(material) if material.challenge() == challenge => {
-                Some(material.response())
-            }
-            _ => None,
-        }
+    /// Whether this grant holds an answer for exactly `challenge`.
+    pub fn matches_challenge(&self, challenge: &str) -> bool {
+        matches!(self, Grant::ChallengeResponse(material) if material.challenge() == challenge)
     }
 
     /// Whether this grant holds a challenge response (for any challenge).
@@ -304,39 +310,38 @@ mod tests {
 
     #[test]
     fn challenge_response_matches_only_its_own_challenge() {
-        let g = Grant::ChallengeResponse(ChallengeMaterial::new("ab".repeat(32), "ef".repeat(20)));
+        let g = Grant::ChallengeResponse(
+            ChallengeMaterial::new("ab".repeat(32), &"ef".repeat(20)).unwrap(),
+        );
         assert!(g.is_challenge_response());
         assert!(!g.is_unlock());
-        assert!(g.challenge_response_for(&"ab".repeat(32)).is_some());
+        assert!(g.matches_challenge(&"ab".repeat(32)));
         // The seed changes on every save: an answer for the previous file
         // version is not an answer for the current one.
-        assert!(g.challenge_response_for(&"ac".repeat(32)).is_none());
-        assert!(g.challenge_response_for("").is_none());
+        assert!(!g.matches_challenge(&"ac".repeat(32)));
+        assert!(!g.matches_challenge(""));
         // Other grant kinds hold no answer.
-        assert!(
-            Grant::Unlock(KeyMaterial::new("pw"))
-                .challenge_response_for(&"ab".repeat(32))
-                .is_none()
-        );
+        assert!(!Grant::Unlock(KeyMaterial::new("pw")).matches_challenge(&"ab".repeat(32)));
     }
 
     #[test]
-    fn challenge_material_clones_and_lists_without_leaking() {
+    fn challenge_material_can_be_read_but_is_omitted_from_listings_and_debug() {
+        let answer = "ef".repeat(20);
         let session = Session::new(
             "work",
-            Grant::ChallengeResponse(ChallengeMaterial::new("ab".repeat(32), "canary-answer")),
+            Grant::ChallengeResponse(ChallengeMaterial::new("ab".repeat(32), &answer).unwrap()),
             Scope::Timed { seconds: 60 },
             1_000,
         );
         assert_eq!(session.info().grant, GrantInfo::ChallengeResponse);
         let json = serde_json::to_string(&session.info()).unwrap();
-        assert!(!json.contains("canary"), "{json}");
-        let Grant::ChallengeResponse(material) = session.grant else {
+        assert!(!json.contains(&answer), "{json}");
+        let Grant::ChallengeResponse(mut material) = session.grant else {
             panic!()
         };
-        let clone = material.clone();
-        assert_eq!(clone.response(), "canary-answer");
-        assert_eq!(clone.challenge(), &"ab".repeat(32));
+        assert!(!format!("{material:?}").contains(&answer));
+        assert_eq!(material.response().unwrap().expose(), answer);
+        assert_eq!(material.response().unwrap().expose(), answer);
     }
 
     #[test]
