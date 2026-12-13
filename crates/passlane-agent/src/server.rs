@@ -737,15 +737,10 @@ fn dispatch(shared: &Shared, request: Request) -> Response {
                 GrantSpec::ChallengeResponse {
                     challenge,
                     response,
-                } => match ChallengeMaterial::new(challenge.expose(), response.expose()) {
-                    Ok(material) => Grant::ChallengeResponse(material),
-                    Err(_) => {
-                        return error_response(
-                            ErrorCode::Protocol,
-                            "could not protect the challenge response in memory",
-                        );
-                    }
-                },
+                } => Grant::ChallengeResponse(ChallengeMaterial::new(
+                    challenge.expose(),
+                    response.expose(),
+                )),
             };
             let vault_name = vault.clone();
             // Only the grant's kind is logged — never what it holds.
@@ -804,7 +799,7 @@ fn dispatch(shared: &Shared, request: Request) -> Response {
                             master_password: crate::protocol::SecretString::new(
                                 material.master_password(),
                             ),
-                            challenge_response: material.challenge_response().cloned(),
+                            challenge_response: material.challenge_response(),
                             expires_at: session.expires_at,
                         }
                     }
@@ -819,7 +814,7 @@ fn dispatch(shared: &Shared, request: Request) -> Response {
                             master_password: crate::protocol::SecretString::new(
                                 material.master_password(),
                             ),
-                            challenge_response: material.challenge_response().cloned(),
+                            challenge_response: material.challenge_response(),
                             // A once session: no expiry to revalidate.
                             expires_at: None,
                         }
@@ -845,45 +840,47 @@ fn dispatch(shared: &Shared, request: Request) -> Response {
                     // A timed session serves until it expires; a once
                     // session is spent by this call. Either way only for
                     // the exact challenge asked for.
-                    let matching = || {
-                        sessions.values().filter(|s| {
+                    let timed = sessions.values().find(|s| {
+                        s.vault == vault
+                            && s.grant.challenge_response_for(&challenge).is_some()
+                            && !s.expired(now)
+                            && matches!(s.scope, Scope::Timed { .. })
+                    });
+                    if let Some(session) = timed {
+                        let answer = session
+                            .grant
+                            .challenge_response_for(&challenge)
+                            .expect("filtered to matching grants above")
+                            .to_string();
+                        return Response::ChallengeResponse {
+                            response: crate::protocol::SecretString::new(answer),
+                            expires_at: session.expires_at,
+                        };
+                    }
+                    let once_id = sessions
+                        .values()
+                        .find(|s| {
                             s.vault == vault
-                                && s.grant.matches_challenge(&challenge)
-                                && !s.expired(now)
+                                && s.grant.challenge_response_for(&challenge).is_some()
+                                && matches!(s.scope, Scope::Once)
                         })
-                    };
-                    let Some(id) = matching()
-                        .find(|s| matches!(s.scope, Scope::Timed { .. }))
-                        .or_else(|| matching().find(|s| matches!(s.scope, Scope::Once)))
-                        .map(|s| s.id.clone())
-                    else {
-                        return error_response(
+                        .map(|s| s.id.clone());
+                    match once_id.and_then(|id| sessions.remove(&id)) {
+                        // The removed session's answer wipes on drop; the
+                        // copy below is zeroizing on both sides.
+                        Some(session) => Response::ChallengeResponse {
+                            response: crate::protocol::SecretString::new(
+                                session
+                                    .grant
+                                    .challenge_response_for(&challenge)
+                                    .expect("filtered to matching grants above"),
+                            ),
+                            expires_at: None,
+                        },
+                        None => error_response(
                             ErrorCode::NotFound,
                             format!("no challenge response for vault '{vault}' and that challenge"),
-                        );
-                    };
-                    let session = sessions
-                        .get_mut(&id)
-                        .expect("selected under the session lock");
-                    let Grant::ChallengeResponse(material) = &mut session.grant else {
-                        unreachable!("selected a matching challenge response");
-                    };
-                    let response = match material.response() {
-                        Ok(response) => response,
-                        Err(_) => {
-                            return error_response(
-                                ErrorCode::Protocol,
-                                "could not read the protected challenge response",
-                            );
-                        }
-                    };
-                    let expires_at = session.expires_at;
-                    if matches!(session.scope, Scope::Once) {
-                        sessions.remove(&id);
-                    }
-                    Response::ChallengeResponse {
-                        response,
-                        expires_at,
+                        ),
                     }
                 }
                 Err(_) => error_response(ErrorCode::Protocol, "state mutex poisoned"),

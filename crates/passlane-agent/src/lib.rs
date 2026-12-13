@@ -17,8 +17,9 @@
 //! session.
 //!
 //! Nothing in this crate writes key material to disk — the only file the
-//! daemon ever creates is its socket. Session key material is held in
-//! `zeroize`-protected buffers and wiped on expiry, revocation, lock and
+//! daemon ever creates is its socket. Session key material is locked in
+//! memory where the OS allows it (falling back to `zeroize`-protected
+//! buffers where it does not) and wiped on expiry, revocation, lock and
 //! shutdown. See docs/features/session-agent.md for the full design.
 //!
 //! The daemon and its transport are Unix-only (macOS, Linux). The
@@ -31,6 +32,7 @@
 
 pub mod client;
 pub mod error;
+mod locked;
 pub mod protocol;
 #[cfg(unix)]
 pub mod server;
