@@ -21,9 +21,12 @@ ends in a recommendation, not in a GitHub action.
   maintainer's files, credentials and network: `build.rs`, proc macros, tests, and the build scripts
   of every new dependency. Finish steps 2–4 (static review) before step 5 (run). If static review
   finds something malicious or unexplained, do not build on this machine at all.
-- **Never run the PR's binary against real vaults**, and never with the user's real config when the
-  PR touches vault, keychain, agent, registry or network code. CLI checks follow the
-  `passlane-cli-verify` skill (scratch vault, never active).
+- **Never run the PR's binary against a real vault** — not an existing vault, not the active one,
+  and never changing which vault is active. The one sanctioned use of the real `~/.passlane` and
+  keychain is the `passlane-cli-verify` recipe: a uniquely named scratch vault whose file lives in a
+  temp directory, registered but never made active, named with `--vault` on every invocation, and
+  removed afterwards. That recipe still lets the PR's code read the real config, so it is allowed
+  only under the conditions of step 5; without them the CLI stays unexercised.
 - **Do not approve the PR's CI run, post a review, comment, push or merge** unless the user asks for
   that action. A fork PR's workflow run waits for maintainer approval for a reason: say whether the
   PR changes anything CI would execute (step 3) and leave the approval to the user.
@@ -174,8 +177,8 @@ git diff origin/master...<pr-ref> -- Cargo.lock '**/Cargo.toml' Cargo.toml
 - **Lock-only changes** are suspicious when no manifest explains them: a version bump, a changed
   `checksum`, a `source` that is a git URL or another registry, a `[patch]` section.
 - **Each new or bumped crate**: fetch without building (`cargo fetch --locked` downloads sources;
-  it does not run build scripts) and read the source in
-  `~/.cargo/registry/src/*/<crate>-<version>/`. Check for `build.rs`, proc-macro crates,
+  it does not run build scripts) and read the source in the
+  cargo home's `registry/src/*/<crate>-<version>/`. Check for `build.rs`, proc-macro crates,
   `std::net`/`std::process`/`std::fs`/`env::` use, and what its own dependencies add. Diff a bumped
   crate against the previously locked version.
 - **Provenance** from crates.io (generic user agent, no project details in the request):
@@ -206,27 +209,32 @@ it found, and report which level was used.
 | Anything unexplained in steps 2–4; the PR adds or changes a `build.rs`, a proc macro, a dependency whose source was not read in full, or build/CI files; an author with no history and a large diff | **Not on this machine.** Use a disposable VM or container with no network and no credentials, or skip execution and say so in the report. Skipping is a valid outcome. |
 | Every hunk and every new crate was read and is explained | Restricted run below. |
 
-Restricted run — a scrubbed environment and no network. It lowers exposure; it is **not** a sandbox
-(the process can still read files the user can read):
+Restricted run — no inherited environment, a scratch `HOME`, a disposable cargo home and no
+network for cargo. It lowers exposure; it is **not** a sandbox: the process runs as the maintainer's
+user and can still open any file that user can read, by absolute path, and can open sockets.
 
 ```bash
 git fetch origin master pull/<N>/head:pr-<N>
 git worktree add ../passlane-pr-<N> pr-<N>
 cd ../passlane-pr-<N>
-cargo fetch --locked                      # downloads only; no build script runs
-mkdir -p "$SCRATCH/home"
-run() { env -i PATH="$PATH" HOME="$SCRATCH/home" TMPDIR="$SCRATCH" \
-          CARGO_HOME="$HOME/.cargo" RUSTUP_HOME="$HOME/.rustup" \
-          CARGO_NET_OFFLINE=true "$@"; }
+mkdir -p "$SCRATCH/home" "$SCRATCH/cargo"
+TOOLCHAIN="$(dirname "$(rustup which cargo)")"     # the toolchain's own bin directory
+run() { env -i PATH="$TOOLCHAIN:$PATH" HOME="$SCRATCH/home" TMPDIR="$SCRATCH" \
+          CARGO_HOME="$SCRATCH/cargo" "$@"; }
+run cargo fetch --locked                           # downloads only; no build script runs
 run cargo build --offline --locked
 run cargo test --workspace --offline --locked
 run cargo clippy --workspace --offline --locked
 ```
 
 - `env -i` drops every inherited variable (tokens, `SSH_AUTH_SOCK`, `PASSLANE_*`, cloud keys); the
-  scratch `HOME` keeps `~/.passlane`, `~/.ssh` and `~/.config/gh` off the default paths. `--offline`
-  stops cargo from fetching, not the built code from connecting — that is what the static review
-  and, when in doubt, the VM are for.
+  scratch `HOME` keeps `~/.passlane`, `~/.ssh` and `~/.config/gh` off the default paths.
+- `CARGO_HOME` is a new, empty directory: no registry token, no `config.toml`, no caches shared
+  with other work. The real `~/.cargo` and `~/.rustup` are not named anywhere in the environment —
+  cargo and rustc are called from the toolchain directory directly, without the rustup proxies.
+  Sources fetched here are the ones to read for step 4 (`$SCRATCH/cargo/registry/src/`).
+- `--offline` stops cargo from fetching, not the built code from connecting — that is what the
+  static review and, when in doubt, the VM are for.
 - `--locked` always: the build must use exactly the lockfile that was reviewed.
 - The test suite passes under the scratch `HOME` (no keychain needed); whatever tests write to
   `~/.passlane` lands in the scratch directory, not in the real config.
@@ -242,12 +250,19 @@ limits, missing terminal, refused permissions) — a temporary test or script is
 before you finish.
 
 Then read what Copilot said — the latest review body (it lists open issues even when the verdict
-heading looks clean) and every unresolved thread:
+heading looks clean) and every unresolved thread. The thread query pages through all threads; a
+thread with more than 100 comments is marked `TRUNCATED` — read that one on GitHub before saying
+the full set was reviewed:
 
 ```bash
 gh pr view <N> --json reviews --jq '.reviews[]|select(.author.login|test("copilot"))|[.submittedAt,.commit.oid[:7],.body]|@text'
-gh api graphql -f query='{repository(owner:"<owner>",name:"<repo>"){pullRequest(number:<N>){reviewThreads(first:100){nodes{isResolved path line comments(first:10){nodes{author{login} body}}}}}}}' \
-  --jq '.data.repository.pullRequest.reviewThreads.nodes[]|select(.isResolved|not)|"\(.path):\(.line)\n\(.comments.nodes|map(.author.login+": "+.body)|join("\n"))"'
+gh api graphql --paginate -F owner='<owner>' -F repo='<repo>' -F number=<N> -f query='
+query($owner:String!,$repo:String!,$number:Int!,$endCursor:String){
+  repository(owner:$owner,name:$repo){pullRequest(number:$number){
+    reviewThreads(first:100,after:$endCursor){
+      pageInfo{hasNextPage endCursor}
+      nodes{isResolved path line comments(first:100){pageInfo{hasNextPage} nodes{author{login} body}}}}}}}' \
+  --jq '.data.repository.pullRequest.reviewThreads.nodes[]|select(.isResolved|not)|"\(.path):\(.line)\(if .comments.pageInfo.hasNextPage then " TRUNCATED" else "" end)\n\(.comments.nodes|map(.author.login+": "+.body)|join("\n"))"'
 ```
 
 A clean Copilot review is not a security review: it does not vet dependencies or intent.
