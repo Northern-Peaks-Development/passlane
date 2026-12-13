@@ -14,7 +14,8 @@
 //! never fails at all: the pages stay readable, so there is no reseal
 //! step that could fail or abort.
 //!
-//! Either way the bytes are wiped on drop.
+//! Either way the bytes are wiped on drop: the locked pages are zeroed by
+//! this module itself before they are unlocked and freed.
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -161,11 +162,28 @@ mod imp {
         }
     }
 
+    impl LockedPages {
+        /// Overwrite the whole allocation with zeroes (volatile writes the
+        /// compiler cannot drop) and forget the secret's length.
+        fn wipe(&mut self) {
+            use zeroize::Zeroize;
+            // SAFETY: we own these `layout.size()` bytes exclusively (`&mut
+            // self`), and they were zero-initialised at allocation, so the
+            // whole range is initialised.
+            unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.layout.size()) }
+                .zeroize();
+            self.len = 0;
+        }
+    }
+
     impl Drop for LockedPages {
         fn drop(&mut self) {
-            // SAFETY: we own these `layout.size()` bytes. `munlock` zeroes
-            // them before unlocking; its result is irrelevant here because
-            // the pages are freed right after either way.
+            // Wipe first, ourselves: the wipe must not depend on what
+            // `munlock` does or on whether it succeeds.
+            self.wipe();
+            // SAFETY: we own these `layout.size()` bytes, allocated with
+            // this exact layout. A failed `munlock` changes nothing here:
+            // the pages are already wiped and are freed either way.
             unsafe {
                 memsec::munlock(self.ptr.as_ptr(), self.layout.size());
                 alloc::dealloc(self.ptr.as_ptr(), self.layout);
@@ -178,6 +196,29 @@ mod imp {
         match unsafe { libc::sysconf(libc::_SC_PAGESIZE) } {
             n if n > 0 => n as usize,
             _ => 4096,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn wiping_zeroes_every_byte_of_the_allocation() {
+            let Some(mut pages) = LockedPages::new("canary-pw") else {
+                // The test host refuses locking; nothing to wipe here.
+                return;
+            };
+            assert_eq!(pages.as_str(), "canary-pw");
+            pages.wipe();
+            assert_eq!(pages.as_str(), "");
+            // SAFETY: the allocation is live until `pages` drops below.
+            let bytes =
+                unsafe { std::slice::from_raw_parts(pages.ptr.as_ptr(), pages.layout.size()) };
+            assert!(
+                bytes.iter().all(|&b| b == 0),
+                "the whole allocation is wiped"
+            );
         }
     }
 }

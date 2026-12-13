@@ -225,8 +225,9 @@ impl Session {
 }
 
 // Key material inside a grant is held in `LockedSecret`s (locked where
-// the OS allows, zeroizing either way), so it is wiped automatically whenever a session is dropped — by
-// first use, expiry, revocation, lock or shutdown.
+// the OS allows, zeroizing either way), so it is wiped automatically
+// whenever a session is dropped — by first use, expiry, revocation, lock
+// or shutdown.
 
 #[cfg(test)]
 mod tests {
