@@ -799,7 +799,7 @@ fn dispatch(shared: &Shared, request: Request) -> Response {
                             master_password: crate::protocol::SecretString::new(
                                 material.master_password(),
                             ),
-                            challenge_response: material.challenge_response().cloned(),
+                            challenge_response: material.challenge_response(),
                             expires_at: session.expires_at,
                         }
                     }
@@ -814,7 +814,7 @@ fn dispatch(shared: &Shared, request: Request) -> Response {
                             master_password: crate::protocol::SecretString::new(
                                 material.master_password(),
                             ),
-                            challenge_response: material.challenge_response().cloned(),
+                            challenge_response: material.challenge_response(),
                             // A once session: no expiry to revalidate.
                             expires_at: None,
                         }

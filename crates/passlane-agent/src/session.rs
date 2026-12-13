@@ -6,79 +6,83 @@
 //! `Timed { seconds }` is reusable until it expires. The key material a
 //! session may hold (a vault's master password, the challenge-response
 //! material a session can carry, or a phone-held key's answer for one
-//! vault file version) lives in `zeroize`-protected buffers that are
-//! wiped the moment the session is dropped — by use, expiry, revocation,
-//! lock or shutdown.
+//! vault file version) is held in a [`LockedSecret`]: locked in memory
+//! where the OS allows it, an ordinary `zeroize`-protected buffer where it
+//! does not, and wiped the moment the session is dropped — by use, expiry,
+//! revocation, lock or shutdown.
 
 use passlane_approval::message::Scope;
 use zeroize::Zeroizing;
 
-use crate::protocol::{ChallengeResponseMaterial, GrantInfo};
+use crate::locked::LockedSecret;
+use crate::protocol::{ChallengeResponseMaterial, GrantInfo, SecretString};
 
 /// The unlock factors a session holds in memory: a vault's master
 /// password and, for a hardware-key vault, the challenge-response
 /// material when the factor is one that can be held. Wiped on drop.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct KeyMaterial {
-    master_password: Zeroizing<String>,
-    challenge_response: Option<ChallengeResponseMaterial>,
+    master_password: LockedSecret,
+    /// The secret-backed factor's HMAC-SHA1 secret, hex (the only kind of
+    /// [`ChallengeResponseMaterial`] there is).
+    challenge_secret_hex: Option<LockedSecret>,
 }
 
 impl KeyMaterial {
     /// Wrap a master password.
     pub fn new(master_password: impl Into<String>) -> Self {
         Self {
-            master_password: Zeroizing::new(master_password.into()),
-            challenge_response: None,
+            master_password: LockedSecret::new(&Zeroizing::new(master_password.into())),
+            challenge_secret_hex: None,
         }
     }
 
     /// Also hold the vault's challenge-response factor.
     pub fn with_challenge_response(mut self, material: ChallengeResponseMaterial) -> Self {
-        self.challenge_response = Some(material);
+        let ChallengeResponseMaterial::Secret { secret_hex } = material;
+        self.challenge_secret_hex = Some(LockedSecret::new(secret_hex.expose()));
         self
     }
 
     /// The held master password.
     pub fn master_password(&self) -> &str {
-        &self.master_password
+        self.master_password.expose()
     }
 
-    /// The held challenge-response material, if any.
-    pub fn challenge_response(&self) -> Option<&ChallengeResponseMaterial> {
-        self.challenge_response.as_ref()
+    /// A zeroizing copy of the held challenge-response material, if any.
+    pub fn challenge_response(&self) -> Option<ChallengeResponseMaterial> {
+        self.challenge_secret_hex
+            .as_ref()
+            .map(|secret| ChallengeResponseMaterial::Secret {
+                secret_hex: SecretString::new(secret.expose()),
+            })
     }
-}
 
-// Manual Clone so the copy is zeroizing as well.
-impl Clone for KeyMaterial {
-    fn clone(&self) -> Self {
-        Self {
-            master_password: Zeroizing::new(self.master_password.to_string()),
-            challenge_response: self.challenge_response.clone(),
-        }
+    /// Whether the challenge-response factor is held too.
+    fn holds_challenge_response(&self) -> bool {
+        self.challenge_secret_hex.is_some()
     }
 }
 
 /// A challenge response a session holds in memory, with the challenge it
 /// answers. Wiped on drop.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ChallengeMaterial {
     /// The vault's KDF seed the answer is for, lower-case hex. Not secret
     /// (it sits in the vault file's header in cleartext); it is what
     /// makes the answer useless once the vault is re-saved.
     challenge: Zeroizing<String>,
     /// The 20-byte HMAC-SHA1 answer, lower-case hex: a vault unlock factor.
-    response: Zeroizing<String>,
+    response: LockedSecret,
 }
 
 impl ChallengeMaterial {
     /// Wrap an answer and its challenge. Both must already be validated
     /// as lower-case hex of the right length.
-    pub fn new(challenge: impl Into<String>, response: impl Into<String>) -> Self {
+    pub fn new(challenge: impl Into<String>, response: impl AsRef<str>) -> Self {
         Self {
             challenge: Zeroizing::new(challenge.into()),
-            response: Zeroizing::new(response.into()),
+            response: LockedSecret::new(response.as_ref()),
         }
     }
 
@@ -89,14 +93,7 @@ impl ChallengeMaterial {
 
     /// The held answer.
     pub fn response(&self) -> &str {
-        &self.response
-    }
-}
-
-// Manual Clone so the copy is zeroizing as well.
-impl Clone for ChallengeMaterial {
-    fn clone(&self) -> Self {
-        Self::new(self.challenge.as_str(), self.response.as_str())
+        self.response.expose()
     }
 }
 
@@ -147,7 +144,7 @@ impl Grant {
     /// factor — the whole factor set a hardware-key vault needs.
     pub fn holds_challenge_response(&self) -> bool {
         match self {
-            Grant::Unlock(material) => material.challenge_response.is_some(),
+            Grant::Unlock(material) => material.holds_challenge_response(),
             Grant::ChallengeResponse(_) | Grant::Reveal { .. } => false,
         }
     }
@@ -164,7 +161,7 @@ impl Grant {
     pub fn info(&self) -> GrantInfo {
         match self {
             Grant::Unlock(material) => GrantInfo::Unlock {
-                challenge_response: material.challenge_response.is_some(),
+                challenge_response: material.holds_challenge_response(),
             },
             Grant::Reveal { id, entry, field } => GrantInfo::Reveal {
                 id: id.clone(),
@@ -227,9 +224,10 @@ impl Session {
     }
 }
 
-// Key material inside `Grant::Unlock` is held in `Zeroizing` buffers,
-// so it is wiped automatically whenever a session is dropped — by
-// first use, expiry, revocation, lock or shutdown.
+// Key material inside a grant is held in `LockedSecret`s (locked where
+// the OS allows, zeroizing either way), so it is wiped automatically
+// whenever a session is dropped — by first use, expiry, revocation, lock
+// or shutdown.
 
 #[cfg(test)]
 mod tests {

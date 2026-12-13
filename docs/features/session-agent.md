@@ -75,7 +75,16 @@ long-lived unlock factors widen the window on a compromised host. The
 agent refuses over-cap requests with a `too_long` error rather than
 silently clamping them.
 
-**Zeroization.** Key material is held in `zeroize` buffers and wiped on
+**Zeroization and memory locking.** Every secret a session holds — a
+vault's master password, a secret-backed key's challenge-response
+secret, and a phone-held key's answer — sits in pages of its own that
+the agent locks with `mlock` (via the `memsec` crate), so they are kept
+out of swap; on Linux they are also left out of core dumps. Locking is
+best-effort: when the OS refuses it (a low `RLIMIT_MEMLOCK`, such as
+Docker's 64 KiB default, or a limit of zero), the agent logs one
+warning and holds the secret in an ordinary `zeroize` buffer, as it did
+before locking existed. A refused lock never refuses a grant, and
+reading a held secret cannot fail. Either way, key material is wiped on
 expiry, revocation, lock and shutdown. The agent writes **nothing to
 disk** — the only file it ever creates is its socket (mode 0600). This
 is test-asserted: the test suite creates sessions with canary secrets,
