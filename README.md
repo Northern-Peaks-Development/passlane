@@ -273,6 +273,9 @@ anywhere:
 passlane hwkey add --phone
 ```
 
+Every iPhone pairs under the name `iPhone`. When you pair a second one, passlane asks for another name; you can also
+choose it with `passlane approvals pair --label <NAME>`, or change it later with `passlane approvals rename <OLD> <NEW>`.
+
 With no phone paired yet, the command pairs one first. From then on a command that opens the vault shows one
 block, on stderr, and waits for the response the app gives after you approve:
 

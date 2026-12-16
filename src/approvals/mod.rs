@@ -981,33 +981,110 @@ pub fn pin_approver(
     store_peers(dir, &peers)
 }
 
-/// Pin a paired app (passlane#84): like [`pin_approver`] but with two
-/// app-specific guarantees, both under the peers lock.
+/// A label a person chose for a pin (`--label`, the pairing's name
+/// question, `approvals rename`), trimmed — or why it cannot be one. A
+/// label is free text, as the names devices report are; it only has to
+/// be there and to fit on the one line it is printed in.
+pub fn valid_label(label: &str) -> Result<String, String> {
+    let label = label.trim();
+    if label.is_empty() {
+        return Err("the name cannot be empty".into());
+    }
+    if label.chars().any(char::is_control) {
+        return Err("the name cannot contain line breaks or other control characters".into());
+    }
+    Ok(label.to_string())
+}
+
+/// `base`, or else the first of `base 2`, `base 3`, … that no pin uses.
+pub fn free_label(base: &str, used: &[String]) -> String {
+    let is_free = |label: &String| !used.contains(label);
+    std::iter::once(base.to_string())
+        .chain((2u32..).map(|n| format!("{base} {n}")))
+        .find(is_free)
+        .expect("a finite list of pins leaves a label free")
+}
+
+/// A label that another pin already has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TakenLabel {
+    pub label: String,
+    /// The approval page has it, not a phone.
+    pub page: bool,
+    /// Every label in use, for suggesting a free one.
+    pub used: Vec<String>,
+}
+
+impl TakenLabel {
+    fn of(existing: &PeerPin, peers: &[PeerPin]) -> Self {
+        Self {
+            label: existing.label.clone(),
+            page: existing.webauthn.is_some(),
+            used: peers.iter().map(|p| p.label.clone()).collect(),
+        }
+    }
+}
+
+impl std::fmt::Display for TakenLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let whose = if self.page {
+            "the approval page"
+        } else {
+            "another paired phone"
+        };
+        write!(f, "'{}' is already the name of {whose}", self.label)
+    }
+}
+
+/// Why [`pin_paired_app`] stored nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinRefusal {
+    /// The label belongs to a pin with other keys: choose another one.
+    Taken(TakenLabel),
+    Failed(String),
+}
+
+impl From<String> for PinRefusal {
+    fn from(e: String) -> Self {
+        Self::Failed(e)
+    }
+}
+
+/// Pin a paired app (passlane#84) and return the pin as stored: like
+/// [`pin_approver`] but with app-specific guarantees, all under the
+/// peers lock.
 ///
-/// - a **different** approver already pinned under the same label is a
-///   hard error, not a silent replacement. The label comes from the
-///   device's `device.name` — nobody chose it — so two phones sharing a
-///   name must not quietly drop the first pin, whose `holder_kid` may be
-///   what vaults' registry entries reference. Same label with the same
-///   key is re-pairing the same device and stays an idempotent replace.
+/// - the label is the `chosen` one, else the one this phone (the same
+///   key) is already pinned under, else the name the device reported.
+/// - a **different** approver already pinned under that label is refused,
+///   not silently replaced: every iPhone reports the name 'iPhone'
+///   (passlane#142), and the first pin's `holder_kid` may be what vaults'
+///   registry entries reference. Re-pairing the same key stays an
+///   idempotent replace of its own pin, under whichever label.
 /// - the **page base** the pairing rode on must persist: an app pin
 ///   carries no WebAuthn origin to fall back to, so a lost page base
 ///   would silently retarget its approval links to the configured
 ///   default — possibly a domain this app is not associated with. (The
 ///   page path keeps [`pin_approver`]'s best-effort map write: a pinned
 ///   origin is its fallback.)
-pub fn pin_paired_app(dir: &std::path::Path, pin: PeerPin, page_base: &str) -> Result<(), String> {
+pub fn pin_paired_app(
+    dir: &std::path::Path,
+    mut pin: PeerPin,
+    chosen: Option<&str>,
+    page_base: &str,
+) -> Result<PeerPin, PinRefusal> {
     let _guard = PeersLock::take(dir)?;
     let mut peers = load_peers_pinned(dir)?;
-    if let Some(existing) = peers.iter().find(|p| p.label == pin.label)
-        && existing.enc_pub != pin.enc_pub
+    if let Some(chosen) = chosen {
+        pin.label = chosen.to_string();
+    } else if let Some(own) = peers.iter().find(|p| p.enc_pub == pin.enc_pub) {
+        pin.label = own.label.clone();
+    }
+    if let Some(existing) = peers
+        .iter()
+        .find(|p| p.label == pin.label && p.enc_pub != pin.enc_pub)
     {
-        return Err(format!(
-            "a different approver is already pinned as '{}' — pairing would silently replace a \
-             pin that may hold vault keys. Remove it first ('passlane approvals remove {}'), or \
-             rename one of the devices and pair again.",
-            pin.label, pin.label
-        ));
+        return Err(PinRefusal::Taken(TakenLabel::of(existing, &peers)));
     }
     // The page base lands before the pin is published: if it cannot be
     // written, nothing is pinned and the pairing is reported as failed,
@@ -1015,9 +1092,37 @@ pub fn pin_paired_app(dir: &std::path::Path, pin: PeerPin, page_base: &str) -> R
     // domain.
     let kid = pin.enc_kid().map_err(|e| e.to_string())?;
     remember_page_base(dir, &kid, page_base)?;
-    peers.retain(|p| p.label != pin.label);
-    peers.push(pin);
-    store_peers(dir, &peers)
+    peers.retain(|p| p.enc_pub != pin.enc_pub);
+    peers.push(pin.clone());
+    store_peers(dir, &peers)?;
+    Ok(pin)
+}
+
+/// Give a pin another label and return it. Its keys stay as they are,
+/// and so does everything that refers to it — vaults, pending requests
+/// and the remembered page base all go by the key id.
+pub fn rename_approver(dir: &std::path::Path, old: &str, new: &str) -> Result<PeerPin, String> {
+    let new = valid_label(new)?;
+    let _guard = PeersLock::take(dir)?;
+    let mut peers = load_peers_pinned(dir)?;
+    let Some(index) = peers.iter().position(|p| p.label == old) else {
+        return Err(format!(
+            "No paired phone or approval page is named '{old}' (see 'passlane approvals list')."
+        ));
+    };
+    if let Some(existing) = peers
+        .iter()
+        .enumerate()
+        .find_map(|(i, p)| (i != index && p.label == new).then_some(p))
+    {
+        return Err(format!(
+            "{}. Nothing was renamed; choose another name.",
+            TakenLabel::of(existing, &peers)
+        ));
+    }
+    peers[index].label = new;
+    store_peers(dir, &peers)?;
+    Ok(peers.swap_remove(index))
 }
 
 /// Remove a pinned approver by label (same locked transaction as

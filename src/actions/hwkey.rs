@@ -29,6 +29,8 @@ pub struct PhoneAdd {
     pub page: Option<String>,
     /// Label of the pinned approver that should hold the key.
     pub approver: Option<String>,
+    /// Name for the phone, when it is paired by this command.
+    pub label: Option<String>,
 }
 
 pub enum HwKeyCommand {
@@ -58,6 +60,7 @@ impl HwKeyAction {
                         .then(|| PhoneAdd {
                             page: sub.get_one::<String>("page").cloned(),
                             approver: sub.get_one::<String>("approver").cloned(),
+                            label: sub.get_one::<String>("label").cloned(),
                         }),
                 },
             },
@@ -180,7 +183,7 @@ impl HwKeyAction {
         let unlocked = unlock_keepass(ChallengeKey::Given(None))?;
         let password = zeroize::Zeroizing::new(unlocked.factors.master_password.to_string());
 
-        let holder = settle_holder(choice, add.page.as_deref())?;
+        let holder = settle_holder(choice, add.page.as_deref(), add.label.as_deref())?;
         let held = Holder::of(&holder);
         let holder_kid = holder
             .enc_kid()
@@ -573,8 +576,9 @@ pub(crate) enum HolderChoice {
 pub(crate) fn choose_holder(
     approver: Option<&str>,
     page: Option<&str>,
+    label: Option<&str>,
 ) -> Result<passlane_approval::keys::PeerPin, Error> {
-    settle_holder(resolve_holder(approver)?, page)
+    settle_holder(resolve_holder(approver)?, page, label)
 }
 
 /// The first half of [`choose_holder`]: no prompt and no output, only
@@ -650,23 +654,46 @@ const PAIR_FIRST: &str = "No phone is paired yet, so pair first: the Passlane ap
                           approvals enroll' to use the approval page, then run this command \
                           again.)";
 
+/// What is said when `--label` was given but nothing is paired, because a
+/// holder already is — unless one already has that name.
+fn unused_label_note(
+    label: Option<&str>,
+    paired: &[passlane_approval::keys::PeerPin],
+) -> Option<String> {
+    let label = label?;
+    if paired.iter().any(|peer| peer.label == label) {
+        return None;
+    }
+    Some(format!(
+        "--label '{label}' was not used: it names a phone this command pairs, and one is already \
+         paired. 'passlane approvals rename <OLD> <NEW>' renames it."
+    ))
+}
+
 /// The second half of [`choose_holder`]: name the holder, or pair, or
 /// ask which. Everything it prints is for the person at the terminal, so
 /// it goes to stderr.
 pub(crate) fn settle_holder(
     choice: HolderChoice,
     page: Option<&str>,
+    label: Option<&str>,
 ) -> Result<passlane_approval::keys::PeerPin, Error> {
     match choice {
         HolderChoice::Known(one) => {
+            if let Some(note) = unused_label_note(label, std::slice::from_ref(&one)) {
+                eprintln!("{note}");
+            }
             eprintln!("{}", Holder::of(&one).using_line());
             Ok(one)
         }
         HolderChoice::Pair => {
             eprintln!("{PAIR_FIRST}");
-            Ok(crate::actions::approvals::pair_approver(page)?)
+            Ok(crate::actions::approvals::pair_approver(page, label)?)
         }
         HolderChoice::Among(many) => {
+            if let Some(note) = unused_label_note(label, &many) {
+                eprintln!("{note}");
+            }
             let labels: Vec<&str> = many.iter().map(|peer| peer.label.as_str()).collect();
             let choice = inquire::Select::new(which_holder(&many), labels.clone())
                 .with_help_message("The one that will hold the key for this vault.")
@@ -1213,6 +1240,16 @@ mod tests {
             holder_choice(None, vec![pin("a"), pin("b")], true).unwrap(),
             HolderChoice::Among(many) if many.len() == 2
         ));
+    }
+
+    #[test]
+    fn a_label_that_names_no_new_phone_is_not_ignored_silently() {
+        let paired = [pin("iPhone")];
+        assert_eq!(unused_label_note(None, &paired), None);
+        assert_eq!(unused_label_note(Some("iPhone"), &paired), None);
+        let note = unused_label_note(Some("Work"), &paired).unwrap();
+        assert!(note.contains("'Work' was not used"), "{note}");
+        assert!(note.contains("passlane approvals rename"), "{note}");
     }
 
     #[test]

@@ -3,7 +3,10 @@ use crate::actions::vault::setup_vault;
 use crate::vault_registry;
 use passlane_core::vault::entities::Error;
 
-pub struct InitAction {}
+pub struct InitAction {
+    /// Name for the phone, when one is paired for the first vault.
+    pub phone_label: Option<String>,
+}
 
 impl Action for InitAction {
     fn run(&self) -> Result<String, Error> {
@@ -21,7 +24,11 @@ impl Action for InitAction {
         }
         // The first vault's setup is 'vault add' itself; 'init' ends with
         // its own last line under the closing summary.
-        Ok(format!("{}\n\n{}", setup_vault(None)?, SET_UP_LINE))
+        Ok(format!(
+            "{}\n\n{}",
+            setup_vault(None, self.phone_label.clone())?,
+            SET_UP_LINE
+        ))
     }
 }
 

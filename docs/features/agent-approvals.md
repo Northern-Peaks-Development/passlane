@@ -182,8 +182,8 @@ Bulk paths (`list`, `export`) still record requests without emitting
 links — one QR per entry would be approval fatigue; the emission rate
 limiting hook (SPEC §4) belongs to the session agent (passlane#54).
 
-`passlane approvals list` / `pending` / `remove <label>` manage the pins
-and show what is awaiting an answer. Requests expire with their envelope
+`passlane approvals list` / `pending` / `rename <old> <new>` /
+`remove <label>` manage the pins and show what is awaiting an answer. Requests expire with their envelope
 (a few minutes; enroll/save ceremonies carry a longer TTL); expired
 requests are pruned automatically. An answer the owner made in time is
 still redeemable after the request expired — up to twice the request's

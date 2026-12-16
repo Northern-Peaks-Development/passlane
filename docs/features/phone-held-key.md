@@ -337,7 +337,8 @@ still works once an agent is running.
    terminal). Pairing itself is the SPEC §5 ceremony: the QR-borne
    pairing secret, the CLI-side confirmation code, then the mutual code
    the app shows from the response — the pin is stored only when both
-   match.
+   match. The phone is pinned under the name it reports, or under
+   `--label <NAME>`; see [Names of paired phones](#names-of-paired-phones).
 2. The holder creates the secret and shows the **recovery sheet**. The
    enrollment request is not answered until the sheet's secret has been
    typed back from a copy — the page hides the sheet first. The secret
@@ -478,6 +479,30 @@ approve what is perceptibly one action, twice. The recorded decision:
   (`passlane approvals pair`; the approval page's path is `passlane
   approvals enroll`) and enroll the key again
   (`passlane hwkey add --phone`).
+
+## Names of paired phones
+
+A paired phone's name is what `approvals list`, `--approver`, `Using
+your phone '…'` and the `Which phone?` question show. It is this
+computer's own label: vaults refer to the key on the phone by its id,
+and the pairing codes do not cover the name.
+
+- **By default** it is the name the phone reports. Every iPhone reports
+  `iPhone`, whatever it is called in Settings, so a second one needs
+  another name (passlane#142).
+- **A name that is taken** is never taken over: after the codes are
+  confirmed, pairing asks `Name for this phone:` with a free name
+  (`iPhone 2`) filled in. An empty answer cancels, and the phone that is
+  already paired stays as it is either way.
+- **`--label <NAME>`** chooses the name up front, for `approvals pair`
+  and for the pairing inside `hwkey add --phone`, `vault add` and
+  `init`. Those three pair only when nothing is paired yet; otherwise
+  they say that the label was not used.
+- **`passlane approvals rename <OLD> <NEW>`** renames a paired phone (or
+  the approval page). Its keys stay, so the vaults whose key it holds
+  keep working.
+
+Names are unique, not empty, and one line of text.
 
 ## At vault setup (passlane#85)
 

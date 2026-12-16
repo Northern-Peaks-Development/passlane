@@ -9,7 +9,7 @@
 //!   verified (passkey binding assertion) before the keys are pinned.
 //!   This stays the explicit page path — the one a user without the
 //!   app needs.
-//! - `list` / `remove` — pin bookkeeping.
+//! - `list` / `rename` / `remove` — pin bookkeeping.
 //! - `pending` — the pending-request store, for the owner to see what is
 //!   awaiting an answer.
 
@@ -28,12 +28,25 @@ pub struct ApprovalsAction {
 }
 
 enum Subcommand {
-    Enroll { page: Option<String> },
-    Pair { page: Option<String> },
+    Enroll {
+        page: Option<String>,
+    },
+    Pair {
+        page: Option<String>,
+        label: Option<String>,
+    },
     List,
     Pending,
-    Link { rid: String },
-    Remove { label: String },
+    Link {
+        rid: String,
+    },
+    Rename {
+        old: String,
+        new: String,
+    },
+    Remove {
+        label: String,
+    },
 }
 
 /// One line of `approvals list`: the label, when it was pinned and —
@@ -59,11 +72,16 @@ impl ApprovalsAction {
             },
             Some(("pair", sub)) => Subcommand::Pair {
                 page: sub.get_one::<String>("page").cloned(),
+                label: sub.get_one::<String>("label").cloned(),
             },
             Some(("list", _)) => Subcommand::List,
             Some(("pending", _)) => Subcommand::Pending,
             Some(("link", sub)) => Subcommand::Link {
                 rid: sub.get_one::<String>("RID").cloned().unwrap_or_default(),
+            },
+            Some(("rename", sub)) => Subcommand::Rename {
+                old: sub.get_one::<String>("OLD").cloned().unwrap_or_default(),
+                new: sub.get_one::<String>("NEW").cloned().unwrap_or_default(),
             },
             Some(("remove", sub)) => Subcommand::Remove {
                 label: sub.get_one::<String>("LABEL").cloned().unwrap_or_default(),
@@ -73,7 +91,7 @@ impl ApprovalsAction {
         Self { subcommand }
     }
 
-    fn run_pair(page_explicit: Option<String>) -> Result<String, Error> {
+    fn run_pair(page_explicit: Option<&str>, label: Option<&str>) -> Result<String, Error> {
         // The QR scan is the out-of-band channel (SPEC §5): pairing
         // must not travel over a relay, and the app's response is
         // pasted right here, so a terminal is part of the ceremony.
@@ -84,7 +102,7 @@ impl ApprovalsAction {
                  a terminal.",
             ));
         }
-        let pin = pair_approver(page_explicit.as_deref())?;
+        let pin = pair_approver(page_explicit, label)?;
         let enc_kid = pin.enc_kid().map_err(|e| Error::new(&e.to_string()))?;
         Ok(format!(
             "Pinned approver '{}' ({}). Approval requests will now be sealed to it; run \
@@ -206,6 +224,17 @@ impl ApprovalsAction {
             }
             (state, _) => Err(Error::new(&nothing_left_to_approve(&record.rid, state))),
         }
+    }
+
+    fn run_rename(old: &str, new: &str) -> Result<String, Error> {
+        let pin = approvals::rename_approver(&approvals::state_dir(), old, new)
+            .map_err(|e| Error::new(&e))?;
+        let what = if pin.webauthn.is_some() {
+            "Approval page"
+        } else {
+            "Phone"
+        };
+        Ok(format!("{what} '{old}' renamed to '{}'.", pin.label))
     }
 
     fn run_remove(label: &str) -> Result<String, Error> {
@@ -377,9 +406,20 @@ pub(crate) fn enroll_approver(
 /// `hwkey add --phone` runs when no approver is pinned. Interactive: it
 /// prompts, so the caller must have gated on a terminal — the QR scan is
 /// the out-of-band channel, and a relayed pairing is forbidden (SPEC §5).
-pub(crate) fn pair_approver(page_explicit: Option<&str>) -> Result<PeerPin, Error> {
-    approvals::pairing::pair_app(&approvals::state_dir(), page_explicit, &TerminalPairingUi)
-        .map_err(|e| Error::new(&e))
+///
+/// `label` is the name to pin the phone under, instead of the one the
+/// device reports.
+pub(crate) fn pair_approver(
+    page_explicit: Option<&str>,
+    label: Option<&str>,
+) -> Result<PeerPin, Error> {
+    approvals::pairing::pair_app(
+        &approvals::state_dir(),
+        page_explicit,
+        label,
+        &TerminalPairingUi,
+    )
+    .map_err(|e| Error::new(&e))
 }
 
 /// One line about a phone-held key's holder: its label if it is still
@@ -428,10 +468,11 @@ impl Action for ApprovalsAction {
     fn run(&self) -> Result<String, Error> {
         match &self.subcommand {
             Subcommand::Enroll { page } => Self::run_enroll(page.clone()),
-            Subcommand::Pair { page } => Self::run_pair(page.clone()),
+            Subcommand::Pair { page, label } => Self::run_pair(page.as_deref(), label.as_deref()),
             Subcommand::List => Self::run_list(),
             Subcommand::Pending => Self::run_pending(),
             Subcommand::Link { rid } => Self::run_link(rid),
+            Subcommand::Rename { old, new } => Self::run_rename(old, new),
             Subcommand::Remove { label } => Self::run_remove(label),
         }
     }
