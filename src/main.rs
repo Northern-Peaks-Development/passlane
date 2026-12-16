@@ -30,9 +30,18 @@ use crate::actions::show::ShowAction;
 use crate::actions::unlock::UnlockAction;
 use crate::actions::vault::VaultAction;
 use actions::*;
-use clap::{ArgAction, Command, arg};
+use clap::{Arg, ArgAction, Command, arg};
 use init::InitAction;
 use std::env;
+
+/// `--label` of the commands that can pair a phone (passlane#142): every
+/// iPhone reports the name 'iPhone', so the name has to be choosable.
+fn phone_label_arg() -> Arg {
+    arg!(
+        --label <NAME> "Name for the phone this command pairs, as 'approvals list' and --approver use it. Defaults to the name the phone reports, which is 'iPhone' for every iPhone."
+    )
+    .value_parser(approvals::valid_label)
+}
 
 pub fn cli() -> Command {
     Command::new("passlane")
@@ -61,6 +70,7 @@ pub fn cli() -> Command {
         .subcommand(
             Command::new("init")
                 .about("Initialize passlane. Walks you through the configuration process.")
+                .arg(phone_label_arg())
         )
         .subcommand(
             Command::new("vault")
@@ -73,6 +83,7 @@ pub fn cli() -> Command {
                     Command::new("add")
                         .about("Create a new vault or register an existing vault file.")
                         .arg(arg!([NAME] "Name for the vault, e.g. personal, work, family."))
+                        .arg(phone_label_arg())
                 )
                 .subcommand(
                     Command::new("use")
@@ -287,6 +298,11 @@ pub fn cli() -> Command {
                         .arg(arg!(
                             --approver <LABEL> "Label of the pinned approver that should hold the key. Defaults to the only pinned approver; with several, you are asked."
                         ).conflicts_with_all(["slot", "serial"]).requires("phone"))
+                        .arg(
+                            phone_label_arg()
+                                .conflicts_with_all(["slot", "serial", "approver"])
+                                .requires("phone"),
+                        )
                 )
                 .subcommand(
                     Command::new("remove")
@@ -348,6 +364,7 @@ pub fn cli() -> Command {
                         .arg(arg!(
                             --page <URL> "Approval page base URL — the domain the pairing link rides on. Defaults to $PASSLANE_APPROVAL_PAGE, then https://approve.northernpeaks.dev."
                         ))
+                        .arg(phone_label_arg())
                 )
                 .subcommand(
                     Command::new("enroll")
@@ -369,6 +386,12 @@ pub fn cli() -> Command {
                     Command::new("link")
                         .about("Print the link of a still-pending request again, to relay it to the approver (unlock and save requests of a phone-held key included).")
                         .arg(arg!(<RID> "Request id, or its first characters as 'approvals pending' shows them."))
+                )
+                .subcommand(
+                    Command::new("rename")
+                        .about("Rename a paired phone or approval page. Its keys stay, so vaults whose key it holds keep working.")
+                        .arg(arg!(<OLD> "Current name, as 'approvals list' shows it."))
+                        .arg(arg!(<NEW> "New name.").value_parser(approvals::valid_label))
                 )
                 .subcommand(
                     Command::new("remove")
@@ -485,7 +508,9 @@ fn run() {
     }
 
     let action = match matches.subcommand() {
-        Some(("init", _)) => RoutedAction::Action(Box::new(InitAction {})),
+        Some(("init", sub_matches)) => RoutedAction::Action(Box::new(InitAction {
+            phone_label: sub_matches.get_one::<String>("label").cloned(),
+        })),
         Some(("vault", sub_matches)) => {
             RoutedAction::Action(Box::new(VaultAction::new(sub_matches)))
         }

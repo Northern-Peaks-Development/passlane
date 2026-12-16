@@ -26,11 +26,24 @@ pub struct VaultAction {
 
 pub enum VaultCommand {
     List,
-    Add { name: Option<String> },
-    Use { name: String },
-    Remove { name: String },
-    Rename { old_name: String, new_name: String },
-    Info { name: Option<String> },
+    Add {
+        name: Option<String>,
+        /// Name for the phone, when one is paired for the vault.
+        label: Option<String>,
+    },
+    Use {
+        name: String,
+    },
+    Remove {
+        name: String,
+    },
+    Rename {
+        old_name: String,
+        new_name: String,
+    },
+    Info {
+        name: Option<String>,
+    },
 }
 
 impl VaultAction {
@@ -39,6 +52,7 @@ impl VaultAction {
             Some(("add", sub)) => VaultAction {
                 command: VaultCommand::Add {
                     name: sub.get_one::<String>("NAME").cloned(),
+                    label: sub.get_one::<String>("label").cloned(),
                 },
             },
             Some(("use", sub)) | Some(("switch", sub)) => VaultAction {
@@ -79,7 +93,7 @@ impl Action for VaultAction {
     fn run(&self) -> Result<String, Error> {
         match &self.command {
             VaultCommand::List => self.list(),
-            VaultCommand::Add { name } => setup_vault(name.clone()),
+            VaultCommand::Add { name, label } => setup_vault(name.clone(), label.clone()),
             VaultCommand::Use { name } => self.use_vault(name),
             VaultCommand::Remove { name } => self.remove(name),
             VaultCommand::Rename { old_name, new_name } => self.rename(old_name, new_name),
@@ -269,8 +283,9 @@ fn lock_state(name: &str) -> String {
 /// Interactively add a vault: create a new one or add an existing file.
 /// Shared by 'passlane init' (first vault) and 'passlane vault add'.
 /// Returns the closing summary, the command's result on stdout.
-pub fn setup_vault(name_arg: Option<String>) -> Result<String, Error> {
-    let summary = run_setup(name_arg, &TerminalSetup)?;
+/// `phone_label` is the name for a phone paired on the way.
+pub fn setup_vault(name_arg: Option<String>, phone_label: Option<String>) -> Result<String, Error> {
+    let summary = run_setup(name_arg, &TerminalSetup { phone_label })?;
     newline();
     Ok(closing_summary(&summary, style::enabled(Stream::Stdout)))
 }
@@ -326,7 +341,10 @@ pub(crate) trait SetupEnv {
 
 /// The setup at a terminal: inquire prompts on stderr, the real devices,
 /// `~/.passlane` and the OS keychain.
-struct TerminalSetup;
+struct TerminalSetup {
+    /// `--label`: the name for a phone paired by this command.
+    phone_label: Option<String>,
+}
 
 impl SetupEnv for TerminalSetup {
     fn section(&self, title: &str) {
@@ -382,7 +400,7 @@ impl SetupEnv for TerminalSetup {
     }
 
     fn phone_for_new_vault(&self, _vault_name: &str) -> Result<SetupPhone, Error> {
-        let holder = crate::actions::hwkey::choose_holder(None, None)?;
+        let holder = crate::actions::hwkey::choose_holder(None, None, self.phone_label.as_deref())?;
         // Naming the phone is all that is said here (design section 6):
         // what happens on it is said once, by the approval block.
         let holder_kid = holder_kid(&holder)?;

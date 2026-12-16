@@ -229,7 +229,8 @@ Notes:
   see, and the instruction "paste the response below" is not printed where there is no prompt.
 - **Pairing** (`approvals pair`, and pairing inside `vault add`) follows the same table for its QR
   code and link only: QR code by default, link with `--link` or as a fallback. Its confirmation
-  codes and its other steps are unchanged. `approvals enroll` is the page's own pairing
+  codes and its other steps are unchanged, but for one added since (#142): a phone that reports a
+  name another paired phone has is asked for another one (10.10). `approvals enroll` is the page's own pairing
   command and always prints its link. `approvals link <request>` exists to print a link and is
   unchanged.
 - **Session agent, agent-held answers.** Unaffected. A held answer opens the vault with no block at
@@ -1089,6 +1090,49 @@ on your phone and approve, then run 'passlane approve --response <response>' and
 The link line stays on stdout with the request id. The QR code, the "paste the response below"
 instruction, the grace-period line, the session-agent warning and the second copy of the guidance
 are gone; the guidance is printed once.
+
+### 10.10 `approvals pair`: a second phone with the same name
+
+Every iPhone reports the name 'iPhone', so the second one needs a name of its own (#142). The
+question comes after the mutual code is confirmed and before anything is stored; `iPhone 2` is
+already typed in, to accept or edit. `--label <NAME>` gives the name up front, here and in
+`vault add`, `init` and `hwkey add --phone`.
+
+Before:
+
+```
+$ passlane approvals pair
+...
+> Mutual confirmation code: 539695-897997 — does the app show the same code? Yes
+a different approver is already pinned as 'iPhone' — pairing would silently replace a pin that may
+hold vault keys. Remove it first ('passlane approvals remove iPhone'), or rename one of the devices
+and pair again.
+```
+
+After, while the question is open:
+
+```
+$ passlane approvals pair
+...
+> Mutual confirmation code: 539695-897997 — does the app show the same code? Yes
+? Name for this phone: iPhone 2
+['iPhone' is already the name of a paired phone. Leave empty to cancel.]
+```
+
+and once it is answered:
+
+```
+> Name for this phone: iPhone 2
+Pinned approver 'iPhone 2' (7c886a02). Approval requests will now be sealed to it; run 'passlane
+approvals list' to see the pin.
+```
+
+A paired phone is renamed with `approvals rename`:
+
+```
+$ passlane approvals rename 'iPhone 2' 'Work phone'
+Phone 'iPhone 2' renamed to 'Work phone'.
+```
 
 ## 11. Implementation issues
 

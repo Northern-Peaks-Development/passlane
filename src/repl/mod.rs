@@ -70,7 +70,7 @@ pub fn start_repl() {
     };
     if vaults.is_empty() {
         println!("Welcome to Passlane! No vault configured — let's set one up.\n");
-        let init = InitAction {};
+        let init = InitAction { phone_label: None };
         // A prompt cancelled during the setup ends the setup, not the
         // REPL — like a setup that fails.
         match crate::ui::cancel::catch(|| init.run()) {

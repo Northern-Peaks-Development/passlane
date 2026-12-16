@@ -35,7 +35,11 @@ use passlane_approval::replay::{FileNonceStore, NonceStore};
 use rand::rngs::OsRng;
 
 use super::display::{self, Qr};
-use super::{load_identity, nonce_store_path, now_secs, page_url, pin_paired_app};
+use super::{
+    PinRefusal, TakenLabel, free_label, load_identity, nonce_store_path, now_secs, page_url,
+    pin_paired_app, reported_label, valid_label,
+};
+use crate::ui::cancel::OrCancel;
 
 /// `<page>/pair.html#s=<secret hex>&e=<envelope>` — the pairing link
 /// (passlane#84). The app — not the page — consumes it: iOS routes the
@@ -60,6 +64,25 @@ pub struct ShownPairing<'a> {
     pub cli_code: &'a str,
 }
 
+/// The question for a phone's name, when the one it would be paired
+/// under cannot be used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NameQuestion {
+    /// Why a name is asked for, and how to answer with none.
+    pub help: String,
+    /// A name that is free, to accept or edit.
+    pub suggestion: String,
+}
+
+/// What came back from a [`NameQuestion`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NameAnswer {
+    /// The text as typed; empty cancels.
+    Given(String),
+    /// There is no terminal to ask at.
+    NoTerminal,
+}
+
 /// The terminal during a pairing ceremony. Injected so the ceremony is
 /// testable without one — the same seam the link transport uses.
 pub trait PairingUi {
@@ -70,6 +93,8 @@ pub trait PairingUi {
     /// One yes/no question — the mutual-code check. A terminal that
     /// cannot ask answers no.
     fn confirm(&self, question: &str) -> bool;
+    /// The name to pair this phone under, when the first choice is taken.
+    fn ask_name(&self, question: &NameQuestion) -> NameAnswer;
 }
 
 /// The lines around a pairing's QR code and link.
@@ -152,6 +177,21 @@ impl PairingUi for TerminalPairingUi {
             .prompt()
             .unwrap_or(false)
     }
+
+    fn ask_name(&self, question: &NameQuestion) -> NameAnswer {
+        if !crate::actions::at_a_terminal() {
+            return NameAnswer::NoTerminal;
+        }
+        // The suggestion is text in the line, not a default: clearing it
+        // is how the question is answered with nothing.
+        NameAnswer::Given(
+            inquire::Text::new("Name for this phone:")
+                .with_initial_value(&question.suggestion)
+                .with_help_message(&question.help)
+                .prompt()
+                .or_cancel(),
+        )
+    }
 }
 
 /// Clears the copied pairing link from the clipboard when the ceremony
@@ -177,12 +217,17 @@ impl Drop for ClearCopiedLinkOnExit {
 /// the response is pasted right here); callers gate on a terminal
 /// before starting. The pin remembers the page base it was paired
 /// under, so later approval links target the same deployment — a
-/// custom `--page` today keeps targeting that deployment tomorrow. A
-/// different device already pinned under the same name is refused
-/// rather than silently replaced (see [`super::pin_paired_app`]).
+/// custom `--page` today keeps targeting that deployment tomorrow.
+///
+/// `label` is the name to pin the phone under; without it, the name the
+/// device reports. The label is this computer's own: the binding proof
+/// and both codes cover the keys and the request, not the name. Where
+/// another device has the name already, nothing is replaced: the person
+/// is asked for another one (see [`super::pin_paired_app`]).
 pub fn pair_app(
     dir: &Path,
     page_explicit: Option<&str>,
+    label: Option<&str>,
     ui: &dyn PairingUi,
 ) -> Result<PeerPin, String> {
     let page = page_url(page_explicit);
@@ -314,8 +359,57 @@ pub fn pair_app(
         );
     }
 
-    pin_paired_app(dir, pin.clone(), &page)?;
-    Ok(pin)
+    pin_under_a_free_name(dir, &pin, label, &page, ui)
+}
+
+/// Store the pin of a phone whose codes were confirmed, asking for
+/// another name as long as the one at hand belongs to another device.
+/// The peers lock is not held while the question is open.
+fn pin_under_a_free_name(
+    dir: &Path,
+    pin: &PeerPin,
+    label: Option<&str>,
+    page: &str,
+    ui: &dyn PairingUi,
+) -> Result<PeerPin, String> {
+    let wanted = label.map_or_else(|| reported_label(&pin.label), str::to_string);
+    let mut chosen = label.map(str::to_string);
+    loop {
+        let taken = match pin_paired_app(dir, pin.clone(), chosen.as_deref(), page) {
+            Ok(pinned) => return Ok(pinned),
+            Err(PinRefusal::Failed(e)) => return Err(e),
+            Err(PinRefusal::Taken(taken)) => taken,
+        };
+        chosen = Some(ask_for_a_name(&wanted, &taken, ui)?);
+    }
+}
+
+/// Ask until the answer can be a name. An empty one cancels the pairing.
+fn ask_for_a_name(wanted: &str, taken: &TakenLabel, ui: &dyn PairingUi) -> Result<String, String> {
+    let suggestion = free_label(wanted, &taken.used);
+    let mut reason = taken.to_string();
+    loop {
+        let question = NameQuestion {
+            help: format!("{reason}. Leave empty to cancel."),
+            suggestion: suggestion.clone(),
+        };
+        let answer = match ui.ask_name(&question) {
+            NameAnswer::Given(answer) => answer,
+            NameAnswer::NoTerminal => {
+                return Err(format!(
+                    "{taken}, so this phone was not paired; nothing was replaced. Run the \
+                     command again with --label <NAME> to choose another name."
+                ));
+            }
+        };
+        if answer.trim().is_empty() {
+            return Err("pairing aborted: no name was given, so this phone was not paired.".into());
+        }
+        match valid_label(&answer) {
+            Ok(name) => return Ok(name),
+            Err(e) => reason = e,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -448,6 +542,10 @@ pub(crate) mod tests {
         confirmations: RefCell<Vec<String>>,
         confirm: bool,
         on_show: Option<OnShow>,
+        /// The answers to the name question, in order; without one left
+        /// there is no terminal to ask at.
+        names: RefCell<std::collections::VecDeque<&'static str>>,
+        name_questions: RefCell<Vec<NameQuestion>>,
     }
 
     /// What the person does when the pair link appears: given the link,
@@ -462,7 +560,14 @@ pub(crate) mod tests {
                 confirmations: RefCell::new(Vec::new()),
                 confirm,
                 on_show,
+                names: RefCell::default(),
+                name_questions: RefCell::default(),
             }
+        }
+
+        fn naming(self, names: &[&'static str]) -> Self {
+            self.names.borrow_mut().extend(names);
+            self
         }
 
         fn shown_cli_code(&self) -> String {
@@ -485,6 +590,19 @@ pub(crate) mod tests {
         fn confirm(&self, question: &str) -> bool {
             self.confirmations.borrow_mut().push(question.to_string());
             self.confirm
+        }
+
+        fn ask_name(&self, question: &NameQuestion) -> NameAnswer {
+            assert_eq!(
+                self.confirmations.borrow().len(),
+                1,
+                "the name is asked for after the mutual code is confirmed"
+            );
+            self.name_questions.borrow_mut().push(question.clone());
+            match self.names.borrow_mut().pop_front() {
+                Some(name) => NameAnswer::Given(name.to_string()),
+                None => NameAnswer::NoTerminal,
+            }
         }
     }
 
@@ -567,7 +685,7 @@ pub(crate) mod tests {
         let codes = Rc::new(RefCell::new(None));
         let ui = pairing_terminal(&app, true, &codes);
 
-        let pin = pair_app(dir.path(), None, &ui).expect("the pairing completes");
+        let pin = pair_app(dir.path(), None, None, &ui).expect("the pairing completes");
 
         // The phone is pinned under its own label, with no WebAuthn data
         // (the app signs directly; only the Phase 0 page carries a
@@ -690,7 +808,7 @@ pub(crate) mod tests {
             })),
         );
 
-        let err = pair_app(dir.path(), None, &ui).unwrap_err();
+        let err = pair_app(dir.path(), None, None, &ui).unwrap_err();
         assert!(err.contains("failed verification"), "{err}");
         // Refused before the nonce was spent or the human was asked.
         assert!(load_peers(dir.path()).unwrap().is_empty());
@@ -709,44 +827,216 @@ pub(crate) mod tests {
         // said the codes do not match, so nothing may be pinned.
         let ui = pairing_terminal(&app, false, &codes);
 
-        let err = pair_app(dir.path(), None, &ui).unwrap_err();
+        let err = pair_app(dir.path(), None, None, &ui).unwrap_err();
         assert!(err.contains("the codes did not match"), "{err}");
         assert!(err.contains("nothing was pinned"), "{err}");
         assert!(load_peers(dir.path()).unwrap().is_empty());
     }
 
-    /// Two devices may share a name (nobody chose it — it is the
-    /// device's own `device.name`): pairing the second must refuse
-    /// instead of silently replacing the first pin, whose key may be
-    /// what the registry references as a vault's holder.
-    #[test]
-    fn a_same_named_different_device_does_not_replace_the_pin() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = Rc::new(MockApp::new("anssi-iphone"));
+    /// Pair `app` with the state in `dir`, at a terminal that confirms
+    /// the codes and answers the name question with `names`.
+    fn pair_as(
+        dir: &Path,
+        app: &Rc<MockApp>,
+        label: Option<&str>,
+        names: &[&'static str],
+    ) -> (Result<PeerPin, String>, ScriptedUi) {
         let codes = Rc::new(RefCell::new(None));
-        pair_app(dir.path(), None, &pairing_terminal(&first, true, &codes))
-            .expect("the first device pairs");
-        assert_eq!(load_peers(dir.path()).unwrap().len(), 1);
+        let ui = pairing_terminal(app, true, &codes).naming(names);
+        (pair_app(dir, None, label, &ui), ui)
+    }
 
-        // The same name, different keys: the ceremony verifies (it is
-        // a genuine response from that device), the human confirms the
-        // codes — and the pin is still refused.
-        let second = Rc::new(MockApp::new("anssi-iphone"));
-        let codes = Rc::new(RefCell::new(None));
-        let err = pair_app(dir.path(), None, &pairing_terminal(&second, true, &codes))
-            .expect_err("a same-named different device is refused");
-        assert!(err.contains("already pinned as 'anssi-iphone'"), "{err}");
-        assert!(
-            err.contains("'passlane approvals remove anssi-iphone'"),
-            "the way out is named: {err}"
-        );
-        // The first device's pin stands exactly as it was.
-        let peers = load_peers(dir.path()).unwrap();
-        assert_eq!(peers.len(), 1);
+    /// The label and key of every pin, in order.
+    fn pinned(dir: &Path) -> Vec<(String, String)> {
+        load_peers(dir)
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.label, p.enc_pub))
+            .collect()
+    }
+
+    fn pin_of(label: &str, app: &MockApp) -> (String, String) {
+        (label.into(), hex_encode(&app.keys.encryption_public()))
+    }
+
+    /// Every iPhone reports the name 'iPhone' (passlane#142): the second
+    /// one is asked for another name, and the first one's pin — whose key
+    /// may be what the registry references as a vault's holder — stays.
+    #[test]
+    fn a_same_named_different_device_is_paired_under_another_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = Rc::new(MockApp::new("iPhone"));
+        let second = Rc::new(MockApp::new("iPhone"));
+        let third = Rc::new(MockApp::new("iPhone"));
+        let (paired, ui) = pair_as(dir.path(), &first, None, &[]);
+        paired.expect("the first device pairs");
+        assert!(ui.name_questions.borrow().is_empty(), "nothing to ask");
+
+        let (paired, ui) = pair_as(dir.path(), &second, None, &["iPhone 2"]);
+        assert_eq!(paired.expect("the second device pairs").label, "iPhone 2");
         assert_eq!(
-            peers[0].enc_pub,
-            hex_encode(&first.keys.encryption_public())
+            *ui.name_questions.borrow(),
+            [NameQuestion {
+                help: "'iPhone' is already the name of a paired phone. Leave empty to \
+                       cancel."
+                    .into(),
+                suggestion: "iPhone 2".into(),
+            }]
         );
+
+        // Answers that are taken or no name are asked again, and the
+        // suggestion is the next free name.
+        let (paired, ui) = pair_as(dir.path(), &third, None, &["iPhone 2", "a\nb", " Work "]);
+        assert_eq!(paired.expect("the third device pairs").label, "Work");
+        let questions = ui.name_questions.borrow();
+        assert_eq!(questions.len(), 3);
+        assert!(questions.iter().all(|q| q.suggestion == "iPhone 3"));
+        assert!(questions[1].help.starts_with("'iPhone 2' is already"));
+        assert!(questions[2].help.contains("control characters"));
+        assert_eq!(
+            pinned(dir.path()),
+            [
+                pin_of("iPhone", &first),
+                pin_of("iPhone 2", &second),
+                pin_of("Work", &third)
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_name_or_no_terminal_pairs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = Rc::new(MockApp::new("iPhone"));
+        let second = Rc::new(MockApp::new("iPhone"));
+        pair_as(dir.path(), &first, None, &[]).0.unwrap();
+
+        let err = pair_as(dir.path(), &second, None, &["  "]).0.unwrap_err();
+        assert!(err.contains("no name was given"), "{err}");
+
+        // Without a terminal the refusal names the option.
+        let err = pair_as(dir.path(), &second, None, &[]).0.unwrap_err();
+        assert!(err.contains("--label <NAME>"), "{err}");
+        assert!(err.contains("nothing was replaced"), "{err}");
+        assert!(!err.contains("rename one of the devices"), "{err}");
+        assert_eq!(pinned(dir.path()), [pin_of("iPhone", &first)]);
+    }
+
+    /// Nobody typed the name a device reports: what cannot be a label is
+    /// left out of it before it is compared, stored or printed.
+    #[test]
+    fn a_reported_name_is_cleaned_before_it_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        for (reported, label) in [("\u{1b}[31miPhone\r\n ", "[31miPhone"), (" \n", "Phone")] {
+            let app = Rc::new(MockApp::new(reported));
+            assert_eq!(pair_as(dir.path(), &app, None, &[]).0.unwrap().label, label);
+        }
+        // The cleaned name is the one that can be taken.
+        let app = Rc::new(MockApp::new(""));
+        let (paired, ui) = pair_as(dir.path(), &app, None, &["Phone 2"]);
+        assert_eq!(paired.unwrap().label, "Phone 2");
+        assert_eq!(ui.name_questions.borrow()[0].suggestion, "Phone 2");
+    }
+
+    /// Enrolling the approval page does not take over a phone's name.
+    #[test]
+    fn the_approval_page_cannot_be_enrolled_under_a_phones_name() {
+        use super::super::{enrollment_label, mock_page, pin_approver};
+        let dir = tempfile::tempdir().unwrap();
+        let phone = Rc::new(MockApp::new("iPhone"));
+        pair_as(dir.path(), &phone, None, &[]).0.unwrap();
+
+        let (mut page, _, _) = mock_page();
+        page.label = "iPhone".into();
+        let err = pin_approver(dir.path(), page.clone(), None).unwrap_err();
+        assert!(err.contains("'iPhone' is already the name of a"), "{err}");
+        assert_eq!(pinned(dir.path()), [pin_of("iPhone", &phone)]);
+        let peers = load_peers(dir.path()).unwrap();
+        assert!(enrollment_label(" iPhone ", &peers).is_err());
+
+        // Enrolling a page again under its own name still replaces it.
+        page.label = "page".into();
+        pin_approver(dir.path(), page, None).unwrap();
+        let (mut again, _, _) = mock_page();
+        again.label = "page".into();
+        let peers = load_peers(dir.path()).unwrap();
+        assert_eq!(enrollment_label("page", &peers).unwrap(), "page");
+        pin_approver(dir.path(), again.clone(), None).unwrap();
+        assert_eq!(
+            pinned(dir.path()),
+            [pin_of("iPhone", &phone), ("page".into(), again.enc_pub)]
+        );
+    }
+
+    #[test]
+    fn a_chosen_label_is_used_and_still_has_to_be_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = Rc::new(MockApp::new("iPhone"));
+        let second = Rc::new(MockApp::new("iPhone"));
+        pair_as(dir.path(), &first, None, &[]).0.unwrap();
+
+        let (paired, ui) = pair_as(dir.path(), &second, Some("Work"), &[]);
+        assert_eq!(paired.unwrap().label, "Work");
+        assert!(ui.name_questions.borrow().is_empty());
+
+        let third = Rc::new(MockApp::new("iPhone"));
+        let (paired, ui) = pair_as(dir.path(), &third, Some("Work"), &["Work 2"]);
+        assert_eq!(paired.unwrap().label, "Work 2");
+        assert_eq!(ui.name_questions.borrow()[0].suggestion, "Work 2");
+        assert_eq!(pinned(dir.path()).len(), 3);
+    }
+
+    /// A phone that got its own name keeps it when the same key is paired
+    /// again, although the device still reports 'iPhone'; `--label` moves
+    /// it. Either way it has one pin.
+    #[test]
+    fn re_pairing_a_named_device_keeps_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = Rc::new(MockApp::new("iPhone"));
+        let second = Rc::new(MockApp::new("iPhone"));
+        pair_as(dir.path(), &first, None, &[]).0.unwrap();
+        pair_as(dir.path(), &second, Some("Work"), &[]).0.unwrap();
+
+        pair_as(dir.path(), &second, None, &[]).0.unwrap();
+        assert_eq!(
+            pinned(dir.path()),
+            [pin_of("iPhone", &first), pin_of("Work", &second)]
+        );
+        pair_as(dir.path(), &second, Some("Home"), &[]).0.unwrap();
+        assert_eq!(
+            pinned(dir.path()),
+            [pin_of("iPhone", &first), pin_of("Home", &second)]
+        );
+    }
+
+    /// A rename changes the label alone: the key id vaults reference, the
+    /// page base of the phone's links and the other pins stay.
+    #[test]
+    fn renaming_a_phone_keeps_its_keys() {
+        use super::super::rename_approver;
+        let dir = tempfile::tempdir().unwrap();
+        let first = Rc::new(MockApp::new("iPhone"));
+        let second = Rc::new(MockApp::new("iPhone"));
+        let before = pair_as(dir.path(), &first, None, &[]).0.unwrap();
+        pair_as(dir.path(), &second, Some("Work"), &[]).0.unwrap();
+        let bases = super::super::load_page_bases(dir.path());
+
+        let renamed = rename_approver(dir.path(), "iPhone", " Home ").unwrap();
+        assert_eq!(renamed.label, "Home");
+        assert_eq!(renamed.enc_kid().unwrap(), before.enc_kid().unwrap());
+        let expected = [pin_of("Home", &first), pin_of("Work", &second)];
+        assert_eq!(pinned(dir.path()), expected);
+        assert_eq!(super::super::load_page_bases(dir.path()), bases);
+
+        for (old, new, why) in [
+            ("Home", "Work", "'Work' is already the name of a paired"),
+            ("iPhone", "Other", "is named 'iPhone'"),
+            ("Home", " ", "cannot be empty"),
+        ] {
+            let err = rename_approver(dir.path(), old, new).unwrap_err();
+            assert!(err.contains(why), "{err}");
+        }
+        rename_approver(dir.path(), "Home", "Home").expect("its own name is not taken");
+        assert_eq!(pinned(dir.path()), expected);
     }
 
     /// Re-pairing the SAME device (same keys, new ceremony) is the
@@ -756,13 +1046,23 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let app = Rc::new(MockApp::new("anssi-iphone"));
         let codes = Rc::new(RefCell::new(None));
-        pair_app(dir.path(), None, &pairing_terminal(&app, true, &codes))
-            .expect("the device pairs");
+        pair_app(
+            dir.path(),
+            None,
+            None,
+            &pairing_terminal(&app, true, &codes),
+        )
+        .expect("the device pairs");
         let first_paired_at = load_peers(dir.path()).unwrap()[0].paired_at;
 
         let codes = Rc::new(RefCell::new(None));
-        pair_app(dir.path(), None, &pairing_terminal(&app, true, &codes))
-            .expect("re-pairing the same device is an idempotent replace");
+        pair_app(
+            dir.path(),
+            None,
+            None,
+            &pairing_terminal(&app, true, &codes),
+        )
+        .expect("re-pairing the same device is an idempotent replace");
         let peers = load_peers(dir.path()).unwrap();
         assert_eq!(peers.len(), 1, "no second pin for the same device");
         assert_eq!(peers[0].enc_pub, hex_encode(&app.keys.encryption_public()));
@@ -773,7 +1073,7 @@ pub(crate) mod tests {
     fn an_empty_paste_cancels_with_the_page_path_guidance() {
         let dir = tempfile::tempdir().unwrap();
         let ui = ScriptedUi::new(true, None);
-        let err = pair_app(dir.path(), None, &ui).unwrap_err();
+        let err = pair_app(dir.path(), None, None, &ui).unwrap_err();
         assert!(err.contains("pairing aborted"), "{err}");
         assert!(err.contains("'passlane approvals enroll'"), "{err}");
         assert!(load_peers(dir.path()).unwrap().is_empty());
@@ -817,13 +1117,10 @@ pub(crate) mod tests {
         .to_base64url();
 
         let ui = ScriptedUi {
-            shown: RefCell::new(None),
             paste: RefCell::new(Some(other_response)),
-            confirmations: RefCell::new(Vec::new()),
-            confirm: true,
-            on_show: None,
+            ..ScriptedUi::new(true, None)
         };
-        let err = pair_app(dir.path(), None, &ui).unwrap_err();
+        let err = pair_app(dir.path(), None, None, &ui).unwrap_err();
         assert!(
             err.contains("does not answer this pairing request"),
             "{err}"

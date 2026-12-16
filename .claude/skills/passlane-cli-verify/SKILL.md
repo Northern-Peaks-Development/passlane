@@ -200,6 +200,11 @@ SIM="$PWD/target/debug/examples/sim-app"
   `$SIM pair '<link>' --state $S/sim.json` prints the pairing response on its last line;
   paste it at `Paste the pairing response`, then answer the `Mutual confirmation code …
   same code?` confirm with `y` and Enter. The phone is then named `simulator`.
+- **Pair a second phone**: the same with another `--state` file (the simulator pairs once per
+  file). It reports `simulator` too, so `Name for this phone:` follows the confirm, with
+  `simulator 2` filled in: Enter accepts it, and clearing the line (backspaces) and Enter
+  cancels with `no name was given`. `approvals pair --label <NAME>` skips the question.
+  `approvals rename <OLD> <NEW>` needs no pty and prints `Phone '<OLD>' renamed to '<NEW>'.`
 - **Answer an approval**: by default the block shows only the QR code, no link. While
   the command waits at `> Paste the approval response (empty to cancel) [input is not
   shown]:`, take the link from a second shell (same environment, no pty needed):
