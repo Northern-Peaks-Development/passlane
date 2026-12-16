@@ -502,7 +502,9 @@ and the pairing codes do not cover the name.
   the approval page). Its keys stay, so the vaults whose key it holds
   keep working.
 
-Names are unique, not empty, and one line of text.
+Names are unique, not empty, and one line of text. `approvals enroll`
+refuses the name of a paired phone; enrolling the page again under its
+own label replaces its pin, as before.
 
 ## At vault setup (passlane#85)
 

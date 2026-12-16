@@ -1116,7 +1116,7 @@ $ passlane approvals pair
 ...
 > Mutual confirmation code: 539695-897997 — does the app show the same code? Yes
 ? Name for this phone: iPhone 2
-['iPhone' is already the name of another paired phone. Leave empty to cancel.]
+['iPhone' is already the name of a paired phone. Leave empty to cancel.]
 ```
 
 and once it is answered:

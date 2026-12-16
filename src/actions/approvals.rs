@@ -14,6 +14,7 @@
 //!   awaiting an answer.
 
 use clap::ArgMatches;
+use inquire::validator::Validation;
 
 use passlane_approval::keys::{PeerPin, WebauthnPin};
 use passlane_approval::policy::Policy;
@@ -337,10 +338,20 @@ pub(crate) fn enroll_approver(
     )
     .ok_or_else(|| Error::new("enrollment aborted: no enrollment blob was pasted"))?;
 
+    let peers =
+        approvals::load_peers_pinned(&approvals::state_dir()).map_err(|e| Error::new(&e))?;
     let label = inquire::Text::new("Label for this approver:")
         .with_default(&origin.rp_id)
+        .with_validator(move |label: &str| {
+            Ok(match approvals::enrollment_label(label, &peers) {
+                Ok(_) => Validation::Valid,
+                Err(e) => Validation::Invalid(e.into()),
+            })
+        })
         .prompt()
-        .map_err(|_| Error::new("enrollment aborted: no label given"))?;
+        .map_err(|_| Error::new("enrollment aborted: no label given"))?
+        .trim()
+        .to_string();
 
     // 3. Verify the ceremony before pinning anything. The challenge is
     //    recomputed from THIS CLI's identity keys — never from the

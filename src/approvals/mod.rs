@@ -961,7 +961,8 @@ pub fn verify_enrollment(
 }
 
 /// Pin an enrolled approver (idempotent per label: re-enrolling a label
-/// replaces its pin). The whole load-mutate-save span holds a stable
+/// replaces its pin). A label that belongs to a paired phone is refused
+/// instead: the phone's key may be what a vault opens with. The whole load-mutate-save span holds a stable
 /// sidecar lock (`approval_peers.json.lock`), so concurrent enrollment
 /// and removal cannot lose each other's writes.
 pub fn pin_approver(
@@ -971,6 +972,14 @@ pub fn pin_approver(
 ) -> Result<(), String> {
     let _guard = PeersLock::take(dir)?;
     let mut peers = load_peers_pinned(dir)?;
+    if let Some(taken) = phone_named(&pin.label, &peers)
+        && taken.enc_pub != pin.enc_pub
+    {
+        return Err(format!(
+            "{}. Nothing was pinned or replaced; enroll again with another label.",
+            TakenLabel::of(taken, &peers)
+        ));
+    }
     peers.retain(|p| p.label != pin.label);
     if let Some(base) = page_base
         && let Ok(kid) = pin.enc_kid()
@@ -994,6 +1003,30 @@ pub fn valid_label(label: &str) -> Result<String, String> {
         return Err("the name cannot contain line breaks or other control characters".into());
     }
     Ok(label.to_string())
+}
+
+/// The paired phone — not an approval page — that has this label.
+fn phone_named<'a>(label: &str, peers: &'a [PeerPin]) -> Option<&'a PeerPin> {
+    peers
+        .iter()
+        .find(|p| p.label == label && p.webauthn.is_none())
+}
+
+/// Whether the approval page can be enrolled under `label`: the trimmed
+/// label, or why not. [`pin_approver`] checks again under its lock.
+pub fn enrollment_label(label: &str, peers: &[PeerPin]) -> Result<String, String> {
+    let label = valid_label(label)?;
+    match phone_named(&label, peers) {
+        Some(taken) => Err(TakenLabel::of(taken, peers).to_string()),
+        None => Ok(label),
+    }
+}
+
+/// The label for the name a device reports, which nobody here typed:
+/// without what [`valid_label`] refuses, and never empty.
+pub fn reported_label(name: &str) -> String {
+    let printable: String = name.chars().filter(|c| !c.is_control()).collect();
+    valid_label(&printable).unwrap_or_else(|_| "Phone".to_string())
 }
 
 /// `base`, or else the first of `base 2`, `base 3`, … that no pin uses.
@@ -1030,7 +1063,7 @@ impl std::fmt::Display for TakenLabel {
         let whose = if self.page {
             "the approval page"
         } else {
-            "another paired phone"
+            "a paired phone"
         };
         write!(f, "'{}' is already the name of {whose}", self.label)
     }
@@ -1079,6 +1112,8 @@ pub fn pin_paired_app(
         pin.label = chosen.to_string();
     } else if let Some(own) = peers.iter().find(|p| p.enc_pub == pin.enc_pub) {
         pin.label = own.label.clone();
+    } else {
+        pin.label = reported_label(&pin.label);
     }
     if let Some(existing) = peers
         .iter()

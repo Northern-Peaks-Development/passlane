@@ -37,7 +37,7 @@ use rand::rngs::OsRng;
 use super::display::{self, Qr};
 use super::{
     PinRefusal, TakenLabel, free_label, load_identity, nonce_store_path, now_secs, page_url,
-    pin_paired_app, valid_label,
+    pin_paired_app, reported_label, valid_label,
 };
 use crate::ui::cancel::OrCancel;
 
@@ -372,7 +372,7 @@ fn pin_under_a_free_name(
     page: &str,
     ui: &dyn PairingUi,
 ) -> Result<PeerPin, String> {
-    let wanted = label.unwrap_or(&pin.label);
+    let wanted = label.map_or_else(|| reported_label(&pin.label), str::to_string);
     let mut chosen = label.map(str::to_string);
     loop {
         let taken = match pin_paired_app(dir, pin.clone(), chosen.as_deref(), page) {
@@ -380,7 +380,7 @@ fn pin_under_a_free_name(
             Err(PinRefusal::Failed(e)) => return Err(e),
             Err(PinRefusal::Taken(taken)) => taken,
         };
-        chosen = Some(ask_for_a_name(wanted, &taken, ui)?);
+        chosen = Some(ask_for_a_name(&wanted, &taken, ui)?);
     }
 }
 
@@ -877,7 +877,7 @@ pub(crate) mod tests {
         assert_eq!(
             *ui.name_questions.borrow(),
             [NameQuestion {
-                help: "'iPhone' is already the name of another paired phone. Leave empty to \
+                help: "'iPhone' is already the name of a paired phone. Leave empty to \
                        cancel."
                     .into(),
                 suggestion: "iPhone 2".into(),
@@ -919,6 +919,52 @@ pub(crate) mod tests {
         assert!(err.contains("nothing was replaced"), "{err}");
         assert!(!err.contains("rename one of the devices"), "{err}");
         assert_eq!(pinned(dir.path()), [pin_of("iPhone", &first)]);
+    }
+
+    /// Nobody typed the name a device reports: what cannot be a label is
+    /// left out of it before it is compared, stored or printed.
+    #[test]
+    fn a_reported_name_is_cleaned_before_it_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        for (reported, label) in [("\u{1b}[31miPhone\r\n ", "[31miPhone"), (" \n", "Phone")] {
+            let app = Rc::new(MockApp::new(reported));
+            assert_eq!(pair_as(dir.path(), &app, None, &[]).0.unwrap().label, label);
+        }
+        // The cleaned name is the one that can be taken.
+        let app = Rc::new(MockApp::new(""));
+        let (paired, ui) = pair_as(dir.path(), &app, None, &["Phone 2"]);
+        assert_eq!(paired.unwrap().label, "Phone 2");
+        assert_eq!(ui.name_questions.borrow()[0].suggestion, "Phone 2");
+    }
+
+    /// Enrolling the approval page does not take over a phone's name.
+    #[test]
+    fn the_approval_page_cannot_be_enrolled_under_a_phones_name() {
+        use super::super::{enrollment_label, mock_page, pin_approver};
+        let dir = tempfile::tempdir().unwrap();
+        let phone = Rc::new(MockApp::new("iPhone"));
+        pair_as(dir.path(), &phone, None, &[]).0.unwrap();
+
+        let (mut page, _, _) = mock_page();
+        page.label = "iPhone".into();
+        let err = pin_approver(dir.path(), page.clone(), None).unwrap_err();
+        assert!(err.contains("'iPhone' is already the name of a"), "{err}");
+        assert_eq!(pinned(dir.path()), [pin_of("iPhone", &phone)]);
+        let peers = load_peers(dir.path()).unwrap();
+        assert!(enrollment_label(" iPhone ", &peers).is_err());
+
+        // Enrolling a page again under its own name still replaces it.
+        page.label = "page".into();
+        pin_approver(dir.path(), page, None).unwrap();
+        let (mut again, _, _) = mock_page();
+        again.label = "page".into();
+        let peers = load_peers(dir.path()).unwrap();
+        assert_eq!(enrollment_label("page", &peers).unwrap(), "page");
+        pin_approver(dir.path(), again.clone(), None).unwrap();
+        assert_eq!(
+            pinned(dir.path()),
+            [pin_of("iPhone", &phone), ("page".into(), again.enc_pub)]
+        );
     }
 
     #[test]
@@ -982,11 +1028,7 @@ pub(crate) mod tests {
         assert_eq!(super::super::load_page_bases(dir.path()), bases);
 
         for (old, new, why) in [
-            (
-                "Home",
-                "Work",
-                "'Work' is already the name of another paired",
-            ),
+            ("Home", "Work", "'Work' is already the name of a paired"),
             ("iPhone", "Other", "is named 'iPhone'"),
             ("Home", " ", "cannot be empty"),
         ] {
