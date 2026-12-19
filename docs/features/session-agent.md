@@ -75,9 +75,24 @@ long-lived unlock factors widen the window on a compromised host. The
 agent refuses over-cap requests with a `too_long` error rather than
 silently clamping them.
 
-**Zeroization and memory locking.** Every secret a session holds — a
+**Response keys of pending requests.** Besides sessions, the agent
+keeps the one-time **response key** of each approval request that a
+command made without a terminal (`passlane-approval` SPEC §2; see [the
+phone-held key](phone-held-key.md#the-response-key)): the response to
+such a request comes back through `passlane approve`, which reads the
+key from the agent, opens the response with it, and has the agent erase
+it once the response is redeemed. A key is not a session — it grants
+nothing, `passlane sessions list` does not show it, and it opens no
+vault by itself. It is held in memory only and erased at redemption, at
+the request's redemption deadline (twice the request's lifetime, so at
+most 30 minutes), by `lock` and `sessions revoke` (for one vault or for
+all), and when the agent stops. The agent holds at most 64 at a time
+and refuses one that asks to be kept longer than an hour.
+
+**Zeroization and memory locking.** Every secret the agent holds — a
 vault's master password, a secret-backed key's challenge-response
-secret, and a phone-held key's answer — sits in pages of its own that
+secret, a phone-held key's answer, and a pending request's response
+key — sits in pages of its own that
 the agent locks with `mlock` (via the `memsec` crate), so they are kept
 out of swap; on Linux they are also left out of core dumps. Locking is
 best-effort: when the OS refuses it (a low `RLIMIT_MEMLOCK`, such as
@@ -137,9 +152,13 @@ and the CLI falls back to its keychain/prompt flow.
 The wire protocol is 4-byte big-endian length + JSON frames of
 requests/responses (`ping`, `create_session`, `get_unlock_factors`,
 `check_reveal`, `list_sessions`, `revoke_session`, `revoke_vault`,
-`revoke_all`, `lock`, `subscribe`); see `crates/passlane-agent/src/protocol.rs`.
+`revoke_all`, `lock`, `subscribe`, and `hold_response_key`,
+`get_response_key`, `drop_response_key` for the response keys of
+pending requests); see `crates/passlane-agent/src/protocol.rs`.
 A client checks the agent's protocol dialect (`ping`) before trusting it
-with a session. Secrets travel only over the local socket in
+with a session. The dialect is 4 since the response keys were added: an
+agent left running from an older passlane is refused with a message
+that says to restart it. Secrets travel only over the local socket in
 `SecretString` wrappers that zeroize on drop and redact in `Debug`
 output.
 
@@ -458,9 +477,11 @@ the vault's KDF seed, which rotates on every save, so a stale answer
 can never open a re-saved vault. `passlane unlock --session` holds the
 opening answer beside the master password, so one approval serves until
 expiry; `passlane lock` drops it with everything else. Single-use
-answers are consumed by the one command that uses them, and a response
-presented while no agent runs — and none could be started — is refused
-before anything is recorded, so it still works once one is. The
+answers are consumed by the one command that uses them. A response to a
+request whose response key the agent no longer holds — the agent was
+stopped, restarted or locked in between — cannot be opened and is
+refused before anything is recorded; the command that asked is run
+again for a fresh request. The
 [deposit-offer](#the-deposit-offer) is the interactive counterpart: a
 pasted answer can be held for the commands that follow.
 `Body::SessionRevoke` from the phone maps

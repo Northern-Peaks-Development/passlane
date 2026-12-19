@@ -13,7 +13,12 @@ use zeroize::Zeroize;
 use crate::error::{Error, Result};
 
 /// The protocol wire version this crate speaks.
-pub const VERSION: u8 = 1;
+///
+/// Version 2 added the request's `response_key` (SPEC §2): every approval
+/// response is sealed to it. Envelopes of any other version are refused
+/// when they are parsed — nothing is answered, and nothing is opened, in
+/// an older form.
+pub const VERSION: u8 = 2;
 
 /// Which kind of message an envelope carries (mirrors the wire byte).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -300,6 +305,11 @@ pub enum Body {
         /// (`Unlock`, `Save`, `EnrollKey`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         challenge: Option<SecretHex>,
+        /// The request's one-time response key: a P-256 public key, hex
+        /// SEC1 (65 bytes uncompressed). The response is sealed to this
+        /// key and to nothing else (SPEC §2); see
+        /// [`ResponseKey`](crate::keys::ResponseKey).
+        response_key: String,
     },
     /// The answer to an approval request.
     ApprovalResponse {
@@ -340,11 +350,25 @@ impl Body {
     /// the unlocking factor, and no extra copies of it may be made.
     pub fn validate(&self) -> Result<()> {
         match self {
-            Self::ApprovalRequest { challenge, .. } => check_hex_len(
-                "challenge",
-                challenge.as_ref().map(|c| c.as_hex()),
-                CHALLENGE_LEN,
-            ),
+            Self::ApprovalRequest {
+                challenge,
+                response_key,
+                ..
+            } => {
+                check_hex_len(
+                    "challenge",
+                    challenge.as_ref().map(|c| c.as_hex()),
+                    CHALLENGE_LEN,
+                )?;
+                // Lower-case hex of an uncompressed point on the curve:
+                // a responder must never seal to anything else.
+                check_hex_len("response_key", Some(response_key), 65)?;
+                crate::keys::PublicKey::from_hex(response_key)
+                    .map(|_| ())
+                    .map_err(|_| {
+                        Error::Malformed("response_key is not a point on P-256".to_string())
+                    })
+            }
             Self::ApprovalResponse { response, .. } => check_hex_len(
                 "response",
                 response.as_ref().map(|c| c.as_hex()),
@@ -387,6 +411,7 @@ impl fmt::Debug for Body {
                 requester,
                 scope,
                 challenge,
+                response_key,
             } => f
                 .debug_struct("Body::ApprovalRequest")
                 .field("vault_id", vault_id)
@@ -398,6 +423,7 @@ impl fmt::Debug for Body {
                     "challenge",
                     &challenge.as_ref().map(|c| c.as_hex().to_string()),
                 )
+                .field("response_key", response_key)
                 .finish(),
             Self::ApprovalResponse {
                 decision,
@@ -456,7 +482,9 @@ impl Zeroize for Body {
                 requester,
                 scope: _,
                 challenge,
+                response_key,
             } => {
+                response_key.zeroize();
                 vault_id.zeroize();
                 vault_name.zeroize();
                 if let Operation::Reveal { entry, field } = operation {
@@ -509,6 +537,9 @@ mod tests {
             requester: "anssi@macbook".into(),
             scope: Scope::Once,
             challenge: Some(SecretHex::from_bytes(&[0xab; 32])),
+            response_key: crate::keys::ResponseKey::from_bytes(&[0x42; 32])
+                .unwrap()
+                .public_hex(),
         }
     }
 
@@ -626,6 +657,36 @@ mod tests {
         }
         assert!(body.validate().is_err());
         assert!(sample_request().validate().is_ok());
+    }
+
+    #[test]
+    fn a_request_must_carry_a_response_key_that_is_a_curve_point() {
+        // Absent: the body does not even parse (the field is required).
+        let mut json = serde_json::to_value(sample_request()).unwrap();
+        json.as_object_mut().unwrap().remove("response_key");
+        assert!(serde_json::from_value::<Body>(json).is_err());
+
+        let with_key = |key: String| {
+            let mut body = sample_request();
+            if let Body::ApprovalRequest { response_key, .. } = &mut body {
+                *response_key = key;
+            }
+            body
+        };
+        let good = crate::keys::ResponseKey::from_bytes(&[0x42; 32])
+            .unwrap()
+            .public_hex();
+        assert!(with_key(good.clone()).validate().is_ok());
+        // Empty, short, upper-case, compressed, and off-curve are refused.
+        assert!(with_key(String::new()).validate().is_err());
+        assert!(with_key(good[..128].to_string()).validate().is_err());
+        assert!(with_key(good.to_uppercase()).validate().is_err());
+        assert!(with_key(format!("02{}", &good[2..66])).validate().is_err());
+        assert!(
+            with_key(format!("04{}", "11".repeat(64)))
+                .validate()
+                .is_err()
+        );
     }
 
     #[test]

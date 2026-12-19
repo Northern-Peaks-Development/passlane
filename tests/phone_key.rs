@@ -175,11 +175,16 @@ impl MockPhone {
             vault_id,
             operation,
             challenge,
+            response_key,
             ..
         } = &*opened
         else {
             return Err("not an approval request".into());
         };
+        // The answer is sealed to the one-time key the request carries.
+        let response_key = passlane_approval::encoding::hex_decode(response_key)
+            .and_then(|bytes| PublicKey::from_bytes(&bytes))
+            .map_err(|e| format!("the request's response key is unusable: {e}"))?;
         self.asked.lock().unwrap().push(operation.clone());
         let challenge = challenge
             .as_ref()
@@ -229,10 +234,10 @@ impl MockPhone {
 
         if self.is_app {
             // The app signs with its own identity: no passkey assertion.
-            return passlane_approval::envelope::seal_reply(
+            return passlane_approval::envelope::seal_response(
                 &mut OsRng,
                 &self.page,
-                &cli_pin,
+                &response_key,
                 Body::ApprovalResponse {
                     decision,
                     scope: Scope::Once,
@@ -249,7 +254,7 @@ impl MockPhone {
         let (pending, webauthn_challenge) = passlane_approval::envelope::seal_webauthn(
             &mut OsRng,
             &self.page,
-            &cli_pin,
+            &response_key,
             Body::ApprovalResponse {
                 decision,
                 scope: Scope::Once,
@@ -703,18 +708,10 @@ fn page_phone_key_fixture_opens_and_answers_in_rust() {
         .join("page")
         .join("tests")
         .join("fixtures")
-        .join("page-phone-key-v1.json");
+        .join("page-phone-key-v2.json");
     let doc: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).expect("fixture committed"))
             .expect("fixture is valid JSON");
-    let recipient = {
-        let r = &doc["recipient"];
-        IdentityKeys::from_bytes(
-            &passlane_approval::encoding::hex_decode(r["enc_secret"].as_str().unwrap()).unwrap(),
-            &passlane_approval::encoding::hex_decode(r["sig_secret"].as_str().unwrap()).unwrap(),
-        )
-        .unwrap()
-    };
     let pin: PeerPin = serde_json::from_value(doc["sender_pin"].clone()).unwrap();
     let envelope = Envelope::from_base64url(doc["envelope_base64url"].as_str().unwrap()).unwrap();
     let now = doc["now"].as_u64().unwrap();
@@ -724,10 +721,67 @@ fn page_phone_key_fixture_opens_and_answers_in_rust() {
         passlane_approval::encoding::hex_decode(doc["challenge_hex"].as_str().unwrap()).unwrap();
     assert_eq!(envelope.header().rid, doc["rid"].as_str().unwrap());
 
-    let body = passlane_approval::envelope::open(
-        &recipient,
+    // The response opens with the one-time key its request carried...
+    let response_key = passlane_approval::keys::ResponseKey::from_bytes(
+        &passlane_approval::encoding::hex_decode(doc["response_key"]["secret"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        envelope.header().rkid,
+        response_key.kid(),
+        "the header names the response key"
+    );
+    let (request_ts, request_exp) = (
+        doc["request"]["ts"].as_u64().unwrap(),
+        doc["request"]["exp"].as_u64().unwrap(),
+    );
+    // ...and with nothing else: not the requester's identity key, as the
+    // key it is or presented as the response key.
+    let requester = &doc["requester"];
+    let identity_scalar =
+        passlane_approval::encoding::hex_decode(requester["enc_secret"].as_str().unwrap()).unwrap();
+    let identity = IdentityKeys::from_bytes(
+        &identity_scalar,
+        &passlane_approval::encoding::hex_decode(requester["sig_secret"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        passlane_approval::envelope::open(
+            &identity,
+            std::slice::from_ref(&pin),
+            &envelope,
+            now,
+            &Policy::default(),
+            &mut InMemoryNonceStore::default(),
+        )
+        .is_err(),
+        "a response is never opened with an identity key"
+    );
+    let identity_as_response_key =
+        passlane_approval::keys::ResponseKey::from_bytes(&identity_scalar).unwrap();
+    assert!(
+        passlane_approval::envelope::open_response(
+            &identity_as_response_key,
+            std::slice::from_ref(&pin),
+            &envelope,
+            request_ts,
+            request_exp,
+            now,
+            &Policy::default(),
+            &mut InMemoryNonceStore::default(),
+        )
+        .is_err(),
+        "the requester's identity scalar does not open the response"
+    );
+
+    let body = passlane_approval::envelope::open_response(
+        &response_key,
         std::slice::from_ref(&pin),
         &envelope,
+        request_ts,
+        request_exp,
         now,
         &Policy::default(),
         &mut InMemoryNonceStore::default(),
@@ -1056,29 +1110,221 @@ fn a_denied_save_waits_it_out_and_changes_nothing() {
     assert_eq!(std::fs::read(&world.vault_path).unwrap(), before);
 }
 
+/// Every file under `root`, read whole.
+fn every_file_under(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() {
+                dirs.push(path);
+            } else if kind.is_file() {
+                if let Ok(bytes) = std::fs::read(&path) {
+                    found.push((path, bytes));
+                }
+            }
+        }
+    }
+    found
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|window| window == needle)
+}
+
+/// HPKE open of an envelope's ciphertext with a raw scalar, straight from
+/// the library: the suite, `info` and `aad` of SPEC §3 and none of
+/// passlane-approval's own checks. What a reader with nothing but the
+/// bytes and a key can do.
+fn bare_hpke_open(scalar: &[u8], envelope: &Envelope) -> Result<Vec<u8>, hpke_rs::HpkeError> {
+    use hpke_rs::hpke_types::{AeadAlgorithm, KdfAlgorithm, KemAlgorithm};
+    let hpke = hpke_rs::Hpke::<hpke_rs::rustcrypto::HpkeRustCrypto>::new(
+        hpke_rs::Mode::Base,
+        KemAlgorithm::DhKemP256,
+        KdfAlgorithm::HkdfSha256,
+        AeadAlgorithm::Aes256Gcm,
+    );
+    let mut info = b"passlane-approval/v1".to_vec();
+    info.push(envelope.header().t);
+    hpke.open(
+        &envelope.enc,
+        &hpke_rs::HpkePrivateKey::from(scalar.to_vec()),
+        &info,
+        &envelope.aad(),
+        &envelope.ct,
+        None,
+        None,
+        None,
+    )
+}
+
+/// Every 32-byte value written as 64 hex characters anywhere in the
+/// given files: each private scalar the state directory holds is one.
+fn hex_scalars_in(files: &[(PathBuf, Vec<u8>)]) -> Vec<Vec<u8>> {
+    let mut scalars = Vec::new();
+    for (_, bytes) in files {
+        let text = String::from_utf8_lossy(bytes);
+        let mut run = String::new();
+        for c in text.chars().chain(std::iter::once(' ')) {
+            if c.is_ascii_hexdigit() {
+                run.push(c);
+                continue;
+            }
+            if run.len() == 64 {
+                if let Ok(scalar) = passlane_approval::encoding::hex_decode(&run.to_lowercase()) {
+                    scalars.push(scalar);
+                }
+            }
+            run.clear();
+        }
+    }
+    scalars
+}
+
+/// The custody of a response key, end to end (SPEC §2): a response is
+/// sealed to its request's one-time key; that key is only ever in the
+/// session agent's memory — in no file of the home, the state directory
+/// or the vault's directory, before or after — and it is erased when the
+/// response is redeemed. Once it is, the response opens with nothing
+/// that is stored.
 #[test]
-fn with_no_agent_to_keep_it_the_answer_is_refused_and_still_presentable() {
+fn a_redeemed_response_opens_with_nothing_that_is_stored() {
+    let world = World::new();
+    world.enroll();
+
+    let (stdout, _) = world.run_refused(&["list"]);
+    let link = first_link(&stdout).unwrap();
+    let rid = Envelope::from_base64url(link.split('#').nth(1).unwrap())
+        .unwrap()
+        .header()
+        .rid
+        .clone();
+    // While the request is pending its key is in the agent's memory —
+    // read here through the agent's socket, which is how `passlane
+    // approve` reaches it — and in no file.
+    let key_hex = world.agent.client().response_key(&rid).unwrap().to_string();
+    let key = passlane_approval::encoding::hex_decode(&key_hex).unwrap();
+    let on_disk = |when: &str| {
+        for (path, bytes) in every_file_under(world.keeper.path()) {
+            assert!(
+                !contains(&bytes, key_hex.as_bytes()) && !contains(&bytes, &key),
+                "{when}: the response key is in {}",
+                path.display()
+            );
+        }
+    };
+    on_disk("while the request is pending");
+
+    // The phone answers.
+    let sent = world.phone.approve_link(&link).expect("the phone answers");
+    let response = Envelope::from_base64url(&sent).unwrap();
+    // It is the real thing: the request's key opens it, and what it
+    // carries is the answer that opens the vault.
+    let opened = bare_hpke_open(&key, &response).expect("the request's key opens its response");
+    let body: serde_json::Value = serde_json::from_slice(&opened).unwrap();
+    assert_eq!(body["decision"], "Allow");
+    assert_eq!(
+        body["response"].as_str().map(str::len),
+        Some(40),
+        "the response carries the vault's challenge response"
+    );
+
+    // Redeemed.
+    let response_file = world.keeper.path().join("response.b64");
+    std::fs::write(&response_file, &sent).unwrap();
+    let approved = world.run_ok(&[
+        "approve",
+        "--response",
+        &format!("@{}", response_file.display()),
+    ]);
+    assert!(approved.contains("Approved: open vault "), "{approved}");
+
+    // The key is erased: the agent holds none for the request any more...
+    let gone = world.agent.client().response_key(&rid).unwrap_err();
+    assert!(
+        matches!(
+            gone,
+            passlane_agent::AgentError::Server {
+                code: passlane_agent::protocol::ErrorCode::NotFound,
+                ..
+            }
+        ),
+        "{gone:?}"
+    );
+    // ...and it never reached a file.
+    on_disk("after redemption");
+
+    // So nothing that is stored opens the response: not the identity
+    // key, and no other 32-byte secret in any file of the home, the
+    // state directory or the vault's directory.
+    let files = every_file_under(world.keeper.path());
+    let identity = world.cli.secret_bytes();
+    assert!(bare_hpke_open(&identity.0, &response).is_err());
+    assert!(bare_hpke_open(&identity.1, &response).is_err());
+    let scalars = hex_scalars_in(&files);
+    assert!(
+        scalars.iter().any(|scalar| scalar[..] == identity.0[..]),
+        "the scan does find the secrets the state directory holds"
+    );
+    for scalar in &scalars {
+        assert!(
+            bare_hpke_open(scalar, &response).is_err(),
+            "a stored secret opens the response"
+        );
+    }
+
+    // The response is spent as well: presented again, it is refused.
+    let again = world.run(&[
+        "approve",
+        "--response",
+        &format!("@{}", response_file.display()),
+    ]);
+    assert!(!again.status.success());
+
+    // And the approval did what it was for.
+    world.run_ok(&["list"]);
+}
+
+/// A request that is never redeemed: its key leaves the agent once the
+/// request can no longer be redeemed, and with the agent itself. Here
+/// the agent goes away while the request is pending — the response that
+/// arrives afterwards opens with nothing, nothing is spent, and the
+/// command simply asks again. (The deadline itself is covered where
+/// time can be moved: the agent's and the pending store's unit tests,
+/// and the agent test that waits one out.)
+#[test]
+fn when_the_agent_is_gone_the_pending_requests_response_cannot_be_opened() {
     let mut world = World::new();
     world.enroll();
 
     let (stdout, _) = world.run_refused(&["list"]);
     let link = first_link(&stdout).unwrap();
+    let sent = world.phone.approve_link(&link).expect("the phone answers");
+    let response = Envelope::from_base64url(&sent).unwrap();
 
-    // The agent goes away between the request and the approval: there is
-    // nowhere to keep the answer, so `approve --response` refuses —
-    // before recording anything, or the answer would be lost.
+    // The agent stops: the request's key was in its memory only.
     world.agent.stop();
-    let refused = world.approve(&link);
+    let files = every_file_under(world.keeper.path());
+    for scalar in hex_scalars_in(&files) {
+        assert!(bare_hpke_open(&scalar, &response).is_err());
+    }
+    let identity = world.cli.secret_bytes();
+    assert!(bare_hpke_open(&identity.0, &response).is_err());
+
+    let path = world.keeper.path().join("response.b64");
+    std::fs::write(&path, &sent).unwrap();
+    let present = |world: &World| world.run(&["approve", "--response", &format!("@{}", path.display())]);
+    let refused = present(&world);
     assert!(!refused.status.success());
     let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(stderr.contains("nowhere to keep it"), "{stderr}");
-    assert!(stderr.contains("'passlane-agent'"), "{stderr}");
-    assert!(stderr.contains("present the response again"), "{stderr}");
+    assert!(stderr.contains("cannot be opened"), "{stderr}");
+    assert!(stderr.contains("the session agent is not running"), "{stderr}");
+    assert!(stderr.contains("run the command that asked again"), "{stderr}");
 
-    // Once it is back, the same response still works.
+    // A new agent does not bring the key back.
     world.agent = Agent::start(&world.keeper.path().join("agent.sock"));
-    // The password session died with the old agent: hold it again, or the
-    // next command would have nothing but a prompt.
     world
         .agent
         .client()
@@ -1091,8 +1337,16 @@ fn with_no_agent_to_keep_it_the_answer_is_refused_and_still_presentable() {
             Scope::Timed { seconds: 900 },
         )
         .unwrap();
-    let approved = world.approve_ok(&link);
-    assert!(approved.contains("Approved: open vault "), "{approved}");
+    let refused = present(&world);
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("holds no key for that request"), "{stderr}");
+
+    // Nothing was spent or recorded as answered, and asking again works.
+    let (stdout, _) = world.run_refused(&["list"]);
+    let fresh = first_link(&stdout).unwrap();
+    assert_ne!(fresh, link);
+    world.approve_ok(&fresh);
     world.run_ok(&["list"]);
 }
 

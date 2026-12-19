@@ -36,17 +36,25 @@ fn any_request_body() -> impl Strategy<Value = Body> {
         any_operation(),
         "[a-z@0-9.-]{1,20}",
         any_scope(),
+        any::<u64>(),
     )
-        .prop_map(|(vault_id, vault_name, operation, requester, scope)| {
-            Body::ApprovalRequest {
+        .prop_map(
+            |(vault_id, vault_name, operation, requester, scope, key_seed)| Body::ApprovalRequest {
                 vault_id,
                 vault_name,
                 operation,
                 requester,
                 scope,
                 challenge: None,
-            }
-        })
+                response_key: response_key(key_seed).public_hex(),
+            },
+        )
+}
+
+/// A response key from a seed, so a property can hold the private half of
+/// the key a generated request carries.
+fn response_key(seed: u64) -> ResponseKey {
+    ResponseKey::generate(&mut StdRng::seed_from_u64(seed)).unwrap()
 }
 
 fn any_response_body() -> impl Strategy<Value = Body> {
@@ -60,10 +68,6 @@ fn any_response_body() -> impl Strategy<Value = Body> {
             scope,
             response,
         })
-}
-
-fn any_body() -> impl Strategy<Value = Body> {
-    prop_oneof![any_request_body(), any_response_body(),]
 }
 
 fn setup(seed: u64) -> (StdRng, IdentityKeys, IdentityKeys, PeerPin, PeerPin) {
@@ -87,7 +91,7 @@ fn setup(seed: u64) -> (StdRng, IdentityKeys, IdentityKeys, PeerPin, PeerPin) {
 
 proptest! {
     #[test]
-    fn roundtrip(seed in any::<u64>(), body in any_body(), now in 1_000u64..1_000_000, ttl in 10u64..900) {
+    fn roundtrip(seed in any::<u64>(), body in any_request_body(), now in 1_000u64..1_000_000, ttl in 10u64..900) {
         let (mut rng, cli, phone, phone_pin, cli_pin) = setup(seed);
         let policy = Policy { ttl_secs: ttl, ..Policy::default() };
         let env = seal(&mut rng, &cli, &phone_pin, body.clone(), now, &policy).unwrap();
@@ -96,6 +100,88 @@ proptest! {
         let mut store = InMemoryNonceStore::default();
         let opened = open(&phone, &[cli_pin], &parsed, now + 1, &policy, &mut store).unwrap();
         prop_assert_eq!(&*opened, &body);
+    }
+
+    /// A response opens with the key it was sealed to and with no other:
+    /// not another request's key, and not the requester's identity key.
+    #[test]
+    fn response_roundtrip_through_its_key_only(
+        seed in any::<u64>(),
+        key_seed in any::<u64>(),
+        body in any_response_body(),
+        now in 1_000u64..1_000_000,
+    ) {
+        let (mut rng, cli, phone, phone_pin, _cli_pin) = setup(seed);
+        let policy = Policy::default();
+        let key = response_key(key_seed);
+        let rid = "ab".repeat(16);
+        let env = seal_response(
+            &mut rng, &phone, &PublicKey(key.public()), body.clone(), &rid, now, &policy,
+        ).unwrap();
+        let parsed = Envelope::from_bytes(&env.to_bytes()).unwrap();
+        prop_assert_eq!(parsed.to_base64url(), env.to_base64url());
+        let (ts, exp) = (now, now + policy.ttl_secs);
+
+        let other = response_key(key_seed ^ 0xa5a5);
+        prop_assert!(matches!(
+            open_response(&other, std::slice::from_ref(&phone_pin), &parsed, ts, exp, now + 1,
+                &policy, &mut InMemoryNonceStore::default()),
+            Err(Error::WrongRecipient(_))
+        ));
+        prop_assert!(matches!(
+            open(&cli, std::slice::from_ref(&phone_pin), &parsed, now + 1, &policy,
+                &mut InMemoryNonceStore::default()),
+            Err(Error::ResponseKeyRequired)
+        ));
+
+        let mut store = InMemoryNonceStore::default();
+        let opened = open_response(
+            &key, std::slice::from_ref(&phone_pin), &parsed, ts, exp, now + 1, &policy, &mut store,
+        ).unwrap();
+        prop_assert_eq!(&*opened, &body);
+        prop_assert!(matches!(
+            open_response(&key, &[phone_pin], &parsed, ts, exp, now + 2, &policy, &mut store),
+            Err(Error::Replay)
+        ));
+    }
+
+    /// One flipped bit anywhere in a response is refused by the holder of
+    /// its key.
+    #[test]
+    fn tamper_any_byte_of_a_response_rejects(
+        seed in any::<u64>(),
+        body in any_response_body(),
+        offset in 0usize..64,
+    ) {
+        let (mut rng, _cli, phone, phone_pin, _cli_pin) = setup(seed);
+        let policy = Policy::default();
+        let now = 5_000u64;
+        let key = response_key(seed);
+        let env = seal_response(
+            &mut rng, &phone, &PublicKey(key.public()), body, &"cd".repeat(16), now, &policy,
+        ).unwrap();
+        let wire = env.to_bytes();
+        let header_len = u16::from_le_bytes([wire[7], wire[8]]) as usize;
+        let enc_start = 9 + header_len + 2;
+        let candidates = [
+            2usize.min(wire.len() - 1),
+            (9 + offset).min(wire.len() - 1),
+            (enc_start + offset % 60).min(wire.len() - 1),
+            (wire.len() / 2 + offset).min(wire.len() - 1),
+            wire.len() - 1 - (offset % 64).min(wire.len() - 1),
+        ];
+        for &i in &candidates {
+            let mut tampered = wire.clone();
+            tampered[i] ^= 0x80;
+            let result = Envelope::from_bytes(&tampered)
+                .map_err(|_| ())
+                .and_then(|p| {
+                    open_response(&key, std::slice::from_ref(&phone_pin), &p, now,
+                        now + policy.ttl_secs, now + 1, &policy,
+                        &mut InMemoryNonceStore::default()).map_err(|_| ())
+                });
+            prop_assert!(result.is_err(), "byte {} tamper accepted", i);
+        }
     }
 
     #[test]

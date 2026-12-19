@@ -1,13 +1,14 @@
 //! Link-transport integration tests (passlane#51): the JS page side and
 //! the Rust CLI side speak the same protocol.
 //!
-//! 1. The committed fixture `page/tests/fixtures/page-response-v1.json`
+//! 1. The committed fixture `page/tests/fixtures/page-response-v2.json`
 //!    was produced by the page's own JS (node WebCrypto standing in for
 //!    the browser's, an ECDSA key for the passkey) via
 //!    `page/tests/run.mjs --write-fixture`. Opening it here with
 //!    passlane-approval — full WebAuthn assertion verification, HPKE
-//!    open, replay store — proves the page composes DHKEM and the
-//!    envelope framing exactly as SPEC §3 specifies.
+//!    open with the request's one-time response key, replay store —
+//!    proves the page composes DHKEM and the envelope framing exactly as
+//!    SPEC §3 specifies, and seals to the key SPEC §2 says it must.
 //! 2. The rest drive the compiled `passlane` binary end-to-end over a
 //!    scratch approvals directory: a pending request is emitted (the same
 //!    way the ask flow emits it), a mocked page answers, and
@@ -35,7 +36,7 @@ fn fixture_path() -> std::path::PathBuf {
         .join("page")
         .join("tests")
         .join("fixtures")
-        .join("page-response-v1.json")
+        .join("page-response-v2.json")
 }
 
 #[test]
@@ -43,14 +44,6 @@ fn page_fixture_opens_in_rust() {
     let doc: serde_json::Value =
         serde_json::from_slice(&std::fs::read(fixture_path()).expect("fixture committed"))
             .expect("fixture is valid JSON");
-    let recipient = {
-        let r = &doc["recipient"];
-        IdentityKeys::from_bytes(
-            &passlane_approval::encoding::hex_decode(r["enc_secret"].as_str().unwrap()).unwrap(),
-            &passlane_approval::encoding::hex_decode(r["sig_secret"].as_str().unwrap()).unwrap(),
-        )
-        .unwrap()
-    };
     let pin: PeerPin = serde_json::from_value(doc["sender_pin"].clone()).unwrap();
     let envelope = Envelope::from_base64url(doc["envelope_base64url"].as_str().unwrap()).unwrap();
     let now = doc["now"].as_u64().unwrap();
@@ -64,10 +57,67 @@ fn page_fixture_opens_in_rust() {
     // replay. This is everything `passlane approve --response` runs.
     let mut nonces = FileNonceStore::load(&std::env::temp_dir().join("unused-nonces.json"))
         .expect("scratch replay store");
-    let body = passlane_approval::envelope::open(
-        &recipient,
+    // The response opens with the one-time key its request carried...
+    let response_key = passlane_approval::keys::ResponseKey::from_bytes(
+        &passlane_approval::encoding::hex_decode(doc["response_key"]["secret"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        envelope.header().rkid,
+        response_key.kid(),
+        "the header names the response key"
+    );
+    let (request_ts, request_exp) = (
+        doc["request"]["ts"].as_u64().unwrap(),
+        doc["request"]["exp"].as_u64().unwrap(),
+    );
+    // ...and with nothing else: not the requester's identity key, as the
+    // key it is or presented as the response key.
+    let requester = &doc["requester"];
+    let identity_scalar =
+        passlane_approval::encoding::hex_decode(requester["enc_secret"].as_str().unwrap()).unwrap();
+    let identity = IdentityKeys::from_bytes(
+        &identity_scalar,
+        &passlane_approval::encoding::hex_decode(requester["sig_secret"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        passlane_approval::envelope::open(
+            &identity,
+            std::slice::from_ref(&pin),
+            &envelope,
+            now,
+            &Policy::default(),
+            &mut InMemoryNonceStore::default(),
+        )
+        .is_err(),
+        "a response is never opened with an identity key"
+    );
+    let identity_as_response_key =
+        passlane_approval::keys::ResponseKey::from_bytes(&identity_scalar).unwrap();
+    assert!(
+        passlane_approval::envelope::open_response(
+            &identity_as_response_key,
+            std::slice::from_ref(&pin),
+            &envelope,
+            request_ts,
+            request_exp,
+            now,
+            &Policy::default(),
+            &mut InMemoryNonceStore::default(),
+        )
+        .is_err(),
+        "the requester's identity scalar does not open the response"
+    );
+
+    let body = passlane_approval::envelope::open_response(
+        &response_key,
         std::slice::from_ref(&pin),
         &envelope,
+        request_ts,
+        request_exp,
         now,
         &Policy::default(),
         &mut nonces,
@@ -92,6 +142,10 @@ struct Scratch {
     cli: IdentityKeys,
     page: IdentityKeys,
     passkey: p256::ecdsa::SigningKey,
+    /// The response keys of the requests emitted here, by request id:
+    /// the mocked page read each from the request it answers.
+    response_keys:
+        std::sync::Mutex<std::collections::HashMap<String, passlane_approval::keys::ResponseKey>>,
 }
 
 impl Scratch {
@@ -123,6 +177,7 @@ impl Scratch {
             cli,
             page,
             passkey,
+            response_keys: Default::default(),
         }
     }
 
@@ -160,6 +215,9 @@ impl Scratch {
         created: u64,
         exp: Option<u64>,
     ) -> String {
+        // A reveal's response key waits in its pending record, as the ask
+        // flow leaves it.
+        let response_key = passlane_approval::keys::ResponseKey::generate(&mut OsRng).unwrap();
         let envelope = passlane_approval::envelope::seal(
             &mut OsRng,
             &self.cli,
@@ -174,12 +232,18 @@ impl Scratch {
                 requester: "link-transport-test".into(),
                 scope: Scope::Once,
                 challenge: None,
+                response_key: response_key.public_hex(),
             },
             created,
             &Policy::default(),
         )
         .unwrap();
         let rid = envelope.header().rid.clone();
+        let recorded = passlane_approval::encoding::hex_encode(&response_key.secret_bytes());
+        self.response_keys
+            .lock()
+            .unwrap()
+            .insert(rid.clone(), response_key);
         let mut records: Vec<serde_json::Value> =
             std::fs::read(self.dir.join("approval_pending.json"))
                 .ok()
@@ -194,6 +258,7 @@ impl Scratch {
             "created": created,
             "exp": exp.unwrap_or(envelope.header().exp),
             "link": format!("https://{RP_ID}/approve.html#{rid}"),
+            "response_key": recorded,
             "state": { "kind": "pending" },
         }));
         std::fs::write(
@@ -213,16 +278,25 @@ impl Scratch {
     /// caller: the response header's authenticated `ts` is what the CLI's
     /// late-redemption rules (SPEC §4, passlane#73) are judged against.
     fn page_response_at(&self, rid: &str, decision: Decision, decision_at: u64) -> String {
-        let cli_pin = PeerPin::new(
-            "cli",
-            PublicKey(self.cli.encryption_public()),
-            PublicKey::from_bytes(&self.cli.verifying_key().to_sec1_bytes()).unwrap(),
-            0,
-        );
+        // Sealed to the key the request carried; a response to a request
+        // that was never made is sealed to a key nobody holds.
+        let response_key = self
+            .response_keys
+            .lock()
+            .unwrap()
+            .get(rid)
+            .map(|key| PublicKey(key.public()))
+            .unwrap_or_else(|| {
+                PublicKey(
+                    passlane_approval::keys::ResponseKey::generate(&mut OsRng)
+                        .unwrap()
+                        .public(),
+                )
+            });
         let (pending, challenge) = passlane_approval::envelope::seal_webauthn(
             &mut OsRng,
             &self.page,
-            &cli_pin,
+            &response_key,
             Body::ApprovalResponse {
                 decision,
                 scope: Scope::Once,
@@ -267,6 +341,13 @@ impl Scratch {
             .args(args)
             .env("HOME", self.keeper.path().join("home"))
             .env("PASSLANE_APPROVALS_DIR", &self.dir)
+            // No agent but one a test starts: the socket a command would
+            // discover is looked for in the scratch directory, never in the
+            // developer's own runtime directory, and none is started.
+            .env("TMPDIR", self.keeper.path())
+            .env_remove("XDG_RUNTIME_DIR")
+            .env_remove("PASSLANE_AGENT_SOCK")
+            .env("PASSLANE_AGENT_AUTOSTART", "0")
             .env(
                 "PASSLANE_APPROVAL_LOG",
                 self.dir.join("approvals.log").to_string_lossy().as_ref(),
@@ -335,6 +416,13 @@ impl Scratch {
             .args(args)
             .env("HOME", self.keeper.path().join("home"))
             .env("PASSLANE_APPROVALS_DIR", &self.dir)
+            // No agent but one a test starts: the socket a command would
+            // discover is looked for in the scratch directory, never in the
+            // developer's own runtime directory, and none is started.
+            .env("TMPDIR", self.keeper.path())
+            .env_remove("XDG_RUNTIME_DIR")
+            .env_remove("PASSLANE_AGENT_SOCK")
+            .env("PASSLANE_AGENT_AUTOSTART", "0")
             .env(
                 "PASSLANE_APPROVAL_LOG",
                 self.dir.join("approvals.log").to_string_lossy().as_ref(),
@@ -636,6 +724,13 @@ fn approve_without_a_response_or_a_terminal_says_how_to_give_one() {
         .arg("approve")
         .env("HOME", scratch.keeper.path().join("home"))
         .env("PASSLANE_APPROVALS_DIR", &scratch.dir)
+        // No agent but one a test starts: the socket a command would
+        // discover is looked for in the scratch directory, never in the
+        // developer's own runtime directory, and none is started.
+        .env("TMPDIR", scratch.keeper.path())
+        .env_remove("XDG_RUNTIME_DIR")
+        .env_remove("PASSLANE_AGENT_SOCK")
+        .env("PASSLANE_AGENT_AUTOSTART", "0")
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
@@ -882,6 +977,42 @@ fn binary_approvals_link_refuses_past_the_decision_window() {
     assert!(stdout.contains("ci"), "the redeemable record survives");
 }
 
+/// A reveal's response key waits in its pending record (its answer is a
+/// decision and carries no secret). It leaves the file when the answer is
+/// redeemed, and when the request can no longer be redeemed.
+#[test]
+fn a_reveals_response_key_leaves_the_pending_store_at_redemption_and_at_the_deadline() {
+    let scratch = Scratch::new();
+    let stored = || std::fs::read_to_string(scratch.dir.join("approval_pending.json")).unwrap();
+
+    let rid = scratch.emit_request("GitHub", "password");
+    assert!(stored().contains("response_key"), "{}", stored());
+    let blob = scratch.page_response(&rid, Decision::Allow);
+    let out = scratch.run(&["approve", "--response", &response_file(&scratch.dir, &blob)]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stored().contains(&rid), "the grant is recorded");
+    assert!(!stored().contains("response_key"), "{}", stored());
+
+    // Never answered, and past the redemption deadline (twice the
+    // request's lifetime): the next command that touches the store
+    // erases the key.
+    let now = passlane_time();
+    let ttl = Policy::default().ttl_secs;
+    scratch.emit_request_as_of(
+        "staging",
+        "password",
+        now - 2 * ttl - 10,
+        Some(now - ttl - 10),
+    );
+    assert!(stored().contains("response_key"), "{}", stored());
+    assert!(scratch.run(&["approvals", "pending"]).status.success());
+    assert!(!stored().contains("response_key"), "{}", stored());
+}
+
 // Keep the InMemoryNonceStore import honest: it is the crate's own replay
 // surface; the binary loop above uses the file-backed store the CLI ships.
 #[test]
@@ -893,31 +1024,28 @@ fn envelope_replay_is_rejected_by_the_file_store() {
 
     let path = scratch.dir.join(".approval_nonces");
     let peers = passlane_approval::store::load_peers(&scratch.dir).unwrap();
-    {
-        let mut nonces = FileNonceStore::load(&path).unwrap();
-        passlane_approval::envelope::open(
-            &scratch.cli,
+    // The response opens with the key its request carried.
+    let keys = scratch.response_keys.lock().unwrap();
+    let request_ts = passlane_time();
+    let open_with_its_key = |nonces: &mut FileNonceStore| {
+        passlane_approval::envelope::open_response(
+            &keys[&rid],
             &peers,
             &envelope,
+            request_ts,
+            request_ts + Policy::default().ttl_secs,
             passlane_time(),
             &Policy::default(),
-            &mut nonces,
+            nonces,
         )
-        .unwrap();
+    };
+    {
+        let mut nonces = FileNonceStore::load(&path).unwrap();
+        open_with_its_key(&mut nonces).unwrap();
         nonces.save().unwrap();
     }
     let mut nonces = FileNonceStore::load(&path).unwrap();
     let mut scratch_store = InMemoryNonceStore::default();
     let _ = &mut scratch_store;
-    assert!(matches!(
-        passlane_approval::envelope::open(
-            &scratch.cli,
-            &peers,
-            &envelope,
-            passlane_time(),
-            &Policy::default(),
-            &mut nonces
-        ),
-        Err(Error::Replay)
-    ));
+    assert!(matches!(open_with_its_key(&mut nonces), Err(Error::Replay)));
 }

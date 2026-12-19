@@ -4,7 +4,7 @@
 // the crate's committed vectors, node's WebCrypto standing in for the
 // browser's. With --write-fixture it also seals a WebAuthn-signed approval
 // response (a WebCrypto ECDSA key standing in for the passkey) and writes
-// tests/fixtures/page-response-v1.json, which the CLI's Rust integration
+// tests/fixtures/page-response-v2.json, which the CLI's Rust integration
 // test opens and verifies with passlane-approval — the JS↔Rust leg of the
 // end-to-end proof.
 //
@@ -21,7 +21,7 @@ const page = dirname(here);
 const root = dirname(page);
 
 const vectors = JSON.parse(
-  readFileSync(join(root, "crates", "passlane-approval", "vectors", "v1.json"), "utf8"),
+  readFileSync(join(root, "crates", "passlane-approval", "vectors", "v2.json"), "utf8"),
 );
 
 const { runTests, setVectors, mockedApprovalResponse } = await import(
@@ -51,13 +51,20 @@ if (process.argv.includes("--write-fixture")) {
   const pageKeys = response.sender; // the approver ("anssi-iphone") keys
   const cliPublic = request.sender_pin.enc_pub;
   const pagePublic = response.sender_pin.enc_pub;
+  // The one-time key the request carried: what the page seals its
+  // answer to, and what the Rust side opens it with.
+  const responseKey = response.response_key;
+  if (request.body.response_key !== responseKey.public) {
+    throw new Error("the vector request does not carry the vector response key");
+  }
+  const requestWindow = { ts: response.request.ts, exp: response.request.exp };
   const rid = "d13451de7160efa2b23076fd782de967"; // the unlock request's rid (case 1)
   const now = 1_760_000_050;
 
   const out = await mockedApprovalResponse({
     pagePrivateScalarHex: pageKeys.enc_secret,
     pagePublicSec1: hexToBytes(pagePublic),
-    cliPublicSec1: hexToBytes(cliPublic),
+    responseKeySec1: hexToBytes(responseKey.public),
     rid,
     decision: "Allow",
     origin: "https://approve.passlane.test",
@@ -67,12 +74,14 @@ if (process.argv.includes("--write-fixture")) {
   });
 
   const fixture = {
-    note: "Produced by page/tests/run.mjs --write-fixture (page/js logic, node WebCrypto). The Rust test opens this envelope with passlane-approval: the JS page side and the Rust CLI side speak the same protocol.",
-    version: 1,
+    note: "Produced by page/tests/run.mjs --write-fixture (page/js logic, node WebCrypto). The Rust test opens this envelope with passlane-approval, using the request's response key: the JS page side and the Rust CLI side speak the same protocol. It must not open with requester.enc_secret.",
+    version: 2,
     now,
     rid,
+    request: requestWindow,
     envelope_base64url: out.envelopeBase64Url,
-    recipient: cliKeys,
+    response_key: { secret: responseKey.secret, public: responseKey.public },
+    requester: cliKeys,
     sender_pin: {
       label: "approval-page",
       enc_pub: pagePublic,
@@ -84,7 +93,7 @@ if (process.argv.includes("--write-fixture")) {
   };
   const fixtureDir = join(here, "fixtures");
   mkdirSync(fixtureDir, { recursive: true });
-  const fixturePath = join(fixtureDir, "page-response-v1.json");
+  const fixturePath = join(fixtureDir, "page-response-v2.json");
   writeFileSync(fixturePath, JSON.stringify(fixture, null, 2) + "\n");
   console.log(`fixture written: ${fixturePath}`);
 
@@ -200,11 +209,11 @@ if (process.argv.includes("--write-fixture")) {
     const built = await buildApprovalResponse({
       rid,
       senderKid: await hpkeMod.kid("enc", bytesOf(pagePublic)),
-      recipientKid: await hpkeMod.kid("enc", bytesOf(cliPublic)),
+      responseKid: await hpkeMod.kid("rsp", bytesOf(responseKey.public)),
       decision: "Allow",
       scope: { kind: "once" },
       response: toHex(answer),
-      recipientPublicSec1: bytesOf(cliPublic),
+      responseKeySec1: bytesOf(responseKey.public),
       seal: hpkeMod.hpkeSeal,
       now: now2,
       ttl: 300,
@@ -237,14 +246,16 @@ if (process.argv.includes("--write-fixture")) {
     );
 
     const phoneFixture = {
-      note: "Produced by page/tests/run.mjs --write-fixture driving page/js/phonekey.js and envelope.js with node WebCrypto. The Rust test opens the envelope with passlane-approval and recomputes HMAC-SHA1(secret, challenge) itself.",
-      version: 1,
+      note: "Produced by page/tests/run.mjs --write-fixture driving page/js/phonekey.js and envelope.js with node WebCrypto. The Rust test opens the envelope with passlane-approval, using the request's response key, and recomputes HMAC-SHA1(secret, challenge) itself.",
+      version: 2,
       now: now2,
       rid,
+      request: requestWindow,
       secret_hex: secretHex,
       challenge_hex: challengeHex,
       envelope_base64url: toBase64Url(finalBytes),
-      recipient: cliKeys,
+      response_key: { secret: responseKey.secret, public: responseKey.public },
+      requester: cliKeys,
       sender_pin: {
         label: "approval-page",
         enc_pub: pagePublic,
@@ -253,7 +264,7 @@ if (process.argv.includes("--write-fixture")) {
         webauthn: { rp_id: rpId, origin: `https://${rpId}` },
       },
     };
-    const phonePath = join(fixtureDir, "page-phone-key-v1.json");
+    const phonePath = join(fixtureDir, "page-phone-key-v2.json");
     writeFileSync(phonePath, JSON.stringify(phoneFixture, null, 2) + "\n");
     console.log(`fixture written: ${phonePath}`);
   }

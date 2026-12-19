@@ -1,0 +1,31 @@
+{
+  "note": "Produced by page/tests/run.mjs --write-fixture driving page/js/phonekey.js and envelope.js with node WebCrypto. The Rust test opens the envelope with passlane-approval, using the request's response key, and recomputes HMAC-SHA1(secret, challenge) itself.",
+  "version": 2,
+  "now": 1760000050,
+  "rid": "d13451de7160efa2b23076fd782de967",
+  "request": {
+    "ts": 1760000000,
+    "exp": 1760000300
+  },
+  "secret_hex": "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c",
+  "challenge_hex": "2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a",
+  "envelope_base64url": "UExBUAIEArIAeyJ2IjoyLCJ0Ijo0LCJuIjoiZWE5ZjExZjhkZmIwY2EwOGE4ODEwZjllYTM5YzNhNmEiLCJ0cyI6MTc2MDAwMDA1MCwiZXhwIjoxNzYwMDAwMzUwLCJza2lkIjoiY2NjNDViZDU0MDE5NmVjMyIsInJraWQiOiI0MWQ0YThmYjYzOTU3NTg2IiwicmlkIjoiZDEzNDUxZGU3MTYwZWZhMmIyMzA3NmZkNzgyZGU5NjcifUEABOqGSSkEjUeSdbhyK4qD3fqg5LkjMvMP6ek49RLhNF8RbklXSAeOHPOlORl21jz0jMhHH2Sop-cVXhf8V-rU_M2NAAAADvzhwGMOo-jZcc5oIeM8pU2Ie-olN1cWIVLn_3Cr1RLTlUC7Y-CHThYgUC5x04OEAghk9VBSqVgmTMZTV-7VH440jY31eZ-0ThAIi5JgKsRzMxjBp5uBKPjRJgAEy0m32cDz146i5LYQ8yoGUTBx46eJDrZhUfeGH95PG-MiNpj03BCCgCA52jVZslD6cgF7ImF1dGhlbnRpY2F0b3JfZGF0YSI6Ik9wSHhrQmNQaHZUNEpyZTBuUldtMEx6dzJOVkJoVmJ4MnQ1bXVFZXp4cDRCQUFBQUFBIiwiY2xpZW50X2RhdGFfanNvbiI6ImV5SjBlWEJsSWpvaWQyVmlZWFYwYUc0dVoyVjBJaXdpWTJoaGJHeGxibWRsSWpvaVYxZEZTbll3VEdSVmNtMU9aMFo2TWpKaVYzUXRka1F4V21sc09YbDRhR3RaZVhNd2VWQTJjRFJaVVNJc0ltOXlhV2RwYmlJNkltaDBkSEJ6T2k4dllYQndjbTkyWlM1d1lYTnpiR0Z1WlM1MFpYTjBJbjAiLCJzaWduYXR1cmUiOiJNRVVDSVFDcktqYzJDeW1SZG9YNGRTWUF5c0tNYVBnVHU1eGc2Q2JGU0J0N1kxWU1xd0lnWVc3dGR3ZkFDUERXdUZ6SEpUdnJ5UmhhT1R6VV9jQnZsNXU5M0NoV3E3MCJ9",
+  "response_key": {
+    "secret": "6dd9c4a53ea15f18447b08fb96a13c5ab7dc7d24067b102fcbaaf7b39ca52e6d",
+    "public": "045053ec63fe42dfcfbf06f14b73f59594b18c7e5e13b64a584111db835cb368343954a2c5257b47bdea622fe3d1bd79c21ead57165794f14df17640a0749c80fd"
+  },
+  "requester": {
+    "enc_secret": "611830d3641a68f94a690dcc25d1f4b0dac948325ac18f6dd32564371735f32c",
+    "sig_secret": "54743dc5e24d2a413b159584c1226df6eccfc4caa8cd7b63c7cb56ff66cd60b5"
+  },
+  "sender_pin": {
+    "label": "approval-page",
+    "enc_pub": "043cf509826fd9bcb398c0f3278c4d5d930c3b1c11624693c9b27748f7967052da7d86f1bca861c839fede8a22980da8bfa45fde7376190a1b57da72d76cdceaf4",
+    "sig_pub": "044f87d1d67303c14ae0b3c1cf5493f68fc82d7e42fd8d96fb6af65512947ec6a7dc231dd749f64dc4485acf1266bae747daced34b7116f1859a4458aebe0617c4",
+    "paired_at": 1760000050,
+    "webauthn": {
+      "rp_id": "approve.passlane.test",
+      "origin": "https://approve.passlane.test"
+    }
+  }
+}

@@ -25,13 +25,20 @@
 //!
 //! `seal`/`open` handle HPKE-encrypted messages between pinned peers.
 //! Pairing envelopes (PSK mode, no recipient key yet) live in [`crate::pairing`].
+//!
+//! An **approval response** has a recipient of its own (SPEC §2): the
+//! one-time response key its request carried. [`seal_response`] and
+//! [`seal_webauthn`] seal to it and [`open_response`] opens with it; the
+//! identity-key functions refuse the message type in both directions, so
+//! there is no code path that seals an answer to a long-term key or opens
+//! one with it.
 
 use zeroize::Zeroizing;
 
 use crate::crypto;
 use crate::encoding::{base64url_decode, base64url_encode};
 use crate::error::{Error, Result};
-use crate::keys::{IdentityKeys, PeerPin, kid};
+use crate::keys::{IdentityKeys, PeerPin, PublicKey, ResponseKey, kid, response_kid};
 use crate::message::{Body, Header, MessageType, VERSION};
 use crate::policy::Policy;
 use crate::replay::NonceStore;
@@ -353,6 +360,10 @@ pub(crate) fn random_nonce_hex(rng: &mut (impl rand::CryptoRng + rand::RngCore))
 
 /// Seal a body into an HPKE envelope for a pinned peer, signed by us.
 /// Generates a fresh request id (`rid`).
+///
+/// Not for approval responses, which are sealed to their request's
+/// response key with [`seal_response`]: one here is refused with
+/// [`Error::ResponseKeyRequired`].
 pub fn seal(
     rng: &mut (impl rand::CryptoRng + rand::RngCore),
     local: &IdentityKeys,
@@ -361,10 +372,11 @@ pub fn seal(
     now: u64,
     policy: &Policy,
 ) -> Result<Envelope> {
+    refuse_approval_response(&body)?;
     seal_inner(
         rng,
         local,
-        peer,
+        &SealTo::peer(peer)?,
         body,
         None,
         Signature::EcdsaP256(Vec::new()),
@@ -373,9 +385,10 @@ pub fn seal(
     )
 }
 
-/// Seal a **response** that answers a specific request: the header echoes
-/// `in_reply_to` (the request's `rid`), as SPEC §4 requires — receivers
-/// match pending requests by `rid` before accepting an approval.
+/// Seal a reply to a pinned peer's identity key: the header echoes
+/// `in_reply_to` (the request's `rid`), as SPEC §4 requires. This is the
+/// pairing response's path; an approval response is refused with
+/// [`Error::ResponseKeyRequired`] — it goes through [`seal_response`].
 pub fn seal_reply(
     rng: &mut (impl rand::CryptoRng + rand::RngCore),
     local: &IdentityKeys,
@@ -385,10 +398,11 @@ pub fn seal_reply(
     now: u64,
     policy: &Policy,
 ) -> Result<Envelope> {
+    refuse_approval_response(&body)?;
     seal_inner(
         rng,
         local,
-        peer,
+        &SealTo::peer(peer)?,
         body,
         Some(in_reply_to),
         Signature::EcdsaP256(Vec::new()),
@@ -397,27 +411,56 @@ pub fn seal_reply(
     )
 }
 
-/// Begin a Phase 0 **WebAuthn** response: seals the body with the
+/// Seal an **approval response**: HPKE to `response_key` — the one-time
+/// public key the request carried in its body (SPEC §2) — signed by us,
+/// echoing `in_reply_to` (the request's `rid`). Only the holder of that
+/// key's private half can open it, and only until that half is erased.
+///
+/// `response_key` must be the key of the very request being answered,
+/// taken from its verified, decrypted body. Any other body than an
+/// approval response is refused.
+pub fn seal_response(
+    rng: &mut (impl rand::CryptoRng + rand::RngCore),
+    local: &IdentityKeys,
+    response_key: &PublicKey,
+    body: Body,
+    in_reply_to: &str,
+    now: u64,
+    policy: &Policy,
+) -> Result<Envelope> {
+    require_approval_response(&body)?;
+    seal_inner(
+        rng,
+        local,
+        &SealTo::response_key(response_key),
+        body,
+        Some(in_reply_to),
+        Signature::EcdsaP256(Vec::new()),
+        now,
+        policy,
+    )
+}
+
+/// Begin a Phase 0 **WebAuthn** approval response: seals the body to the
+/// request's `response_key` (as [`seal_response`] does) with the
 /// signature-kind byte set to 2 (so the AAD binds the assertion form) and
 /// returns the unsigned envelope plus the base64url challenge the page's
 /// `navigator.credentials.get()` must sign. Finish with
 /// [`attach_webauthn_assertion`].
-// Eight parameters: the pairing context (secret + request) is part of the
-// ceremony and splitting it into a builder would obscure the flow.
-#[allow(clippy::too_many_arguments)]
 pub fn seal_webauthn(
     rng: &mut (impl rand::CryptoRng + rand::RngCore),
     local: &IdentityKeys,
-    peer: &PeerPin,
+    response_key: &PublicKey,
     body: Body,
     in_reply_to: &str,
     now: u64,
     policy: &Policy,
 ) -> Result<(Envelope, String)> {
+    require_approval_response(&body)?;
     let env = seal_inner(
         rng,
         local,
-        peer,
+        &SealTo::response_key(response_key),
         body,
         Some(in_reply_to),
         Signature::WebauthnEs256(crate::webauthn::WebauthnAssertion {
@@ -430,6 +473,46 @@ pub fn seal_webauthn(
     )?;
     let challenge = env.webauthn_challenge();
     Ok((env, challenge))
+}
+
+/// What an envelope is sealed to: the public key, and the key id the
+/// header names it by.
+struct SealTo {
+    public: [u8; 65],
+    rkid: String,
+}
+
+impl SealTo {
+    /// A pinned peer's identity key.
+    fn peer(peer: &PeerPin) -> Result<Self> {
+        let public = peer.enc_pub_bytes()?;
+        Ok(Self {
+            public,
+            rkid: kid(b"enc", &public),
+        })
+    }
+
+    /// A request's one-time response key.
+    fn response_key(key: &PublicKey) -> Self {
+        Self {
+            public: key.0,
+            rkid: response_kid(&key.0),
+        }
+    }
+}
+
+fn refuse_approval_response(body: &Body) -> Result<()> {
+    match body {
+        Body::ApprovalResponse { .. } => Err(Error::ResponseKeyRequired),
+        _ => Ok(()),
+    }
+}
+
+fn require_approval_response(body: &Body) -> Result<()> {
+    match body {
+        Body::ApprovalResponse { .. } => Ok(()),
+        _ => Err(Error::ResponseKeyRequired),
+    }
 }
 
 /// Complete a [`seal_webauthn`] envelope with the assertion produced over
@@ -465,7 +548,7 @@ pub(crate) fn ensure_deliverable(env: &Envelope) -> Result<()> {
 fn seal_inner(
     rng: &mut (impl rand::CryptoRng + rand::RngCore),
     local: &IdentityKeys,
-    peer: &PeerPin,
+    to: &SealTo,
     body: Body,
     in_reply_to: Option<&str>,
     placeholder_signature: Signature,
@@ -489,7 +572,7 @@ fn seal_inner(
         ts: now,
         exp: now + policy.ttl_secs,
         skid: local.encryption_kid(),
-        rkid: kid(b"enc", &peer.enc_pub_bytes()?),
+        rkid: to.rkid.clone(),
         rid: match in_reply_to {
             Some(rid) => rid.to_string(),
             None => random_hex32(rng)?,
@@ -507,7 +590,7 @@ fn seal_inner(
         ct: Vec::new(),
         signature: Some(placeholder_signature),
     };
-    let (enc, ct) = crypto::hpke_seal(&peer.enc_pub_bytes()?, header.t, &frame.aad(), &plaintext)?;
+    let (enc, ct) = crypto::hpke_seal(&to.public, header.t, &frame.aad(), &plaintext)?;
 
     let mut env = Envelope {
         header,
@@ -529,11 +612,15 @@ fn seal_inner(
     Ok(env)
 }
 
-/// Open an HPKE envelope from a pinned peer.
+/// Open an HPKE envelope from a pinned peer, addressed to our identity key.
 ///
 /// Verification order (cheapest and least secret-leaking first):
 /// version → freshness policy → sender pinning → signature → AEAD →
 /// body consistency → replay recording.
+///
+/// An approval response is never opened here — it is not addressed to an
+/// identity key — and is refused with [`Error::ResponseKeyRequired`]
+/// before anything else is looked at. Use [`open_response`].
 pub fn open(
     local: &IdentityKeys,
     peers: &[PeerPin],
@@ -542,8 +629,14 @@ pub fn open(
     policy: &Policy,
     nonce_store: &mut dyn NonceStore,
 ) -> Result<Zeroizing<Body>> {
+    if envelope.header.t == MessageType::ApprovalResponse as u8 {
+        return Err(Error::ResponseKeyRequired);
+    }
     open_inner(
-        local,
+        &Recipient {
+            kid: local.encryption_kid(),
+            secret: local.hpke_secret(),
+        },
         peers,
         envelope,
         now,
@@ -553,27 +646,35 @@ pub fn open(
     )
 }
 
-/// Open an approval **response** that answers a request whose freshness
-/// window is `(request_ts, request_exp)` — the request envelope's own
-/// header, or the pending record a redeeming CLI holds for it.
+/// Open an **approval response** with the response key of the request it
+/// answers (SPEC §2). `(request_ts, request_exp)` is that request's
+/// freshness window — its envelope header, or the pending record a
+/// redeeming CLI holds for it.
 ///
-/// Identical verification to [`open`] except in freshness (SPEC §4,
-/// passlane#73): the response is judged by **when the decision was made**
-/// — its authenticated `ts`, tolerance-skewed against the request's
-/// window — not by when it is redeemed, so a relay round trip that
-/// outlasts the request does not void an in-time approval. Redemption is
-/// still bounded: it must happen before
-/// [`Policy::redemption_deadline`](crate::policy::Policy::redemption_deadline).
-/// The response's own `exp` no longer caps redemption, so the replay
-/// nonce is recorded until the redemption deadline rather than the
-/// response expiry — the entry must outlive the window in which the blob
-/// could otherwise be presented a second time.
-// Eight parameters, mirroring `open` plus the request window: the
-// freshness rules need the pair, and a builder would split a single
-// verification into call-chain fragments.
+/// The response must be addressed to exactly this key (its header's
+/// `rkid`), signed by a pinned peer, and decrypt under the key's private
+/// half; an envelope of any other message type is refused with
+/// [`Error::ResponseKeyRequired`]. Because every request has a key of its
+/// own, a response can only ever open against the request it was made
+/// for.
+///
+/// Freshness is by **decision time** (SPEC §4, passlane#73): the response
+/// is judged by when the decision was made — its authenticated `ts`,
+/// tolerance-skewed against the request's window — not by when it is
+/// redeemed, so a relay round trip that outlasts the request does not
+/// void an in-time approval. Redemption is still bounded: it must happen
+/// before
+/// [`Policy::redemption_deadline`](crate::policy::Policy::redemption_deadline),
+/// which is also when the caller must have erased `response_key`. The
+/// response's own `exp` does not cap redemption, so the replay nonce is
+/// recorded until the redemption deadline rather than the response expiry
+/// — the entry must outlive the window in which the blob could otherwise
+/// be presented a second time.
+// Eight parameters: the freshness rules need the request window, and a
+// builder would split a single verification into call-chain fragments.
 #[allow(clippy::too_many_arguments)]
-pub fn open_reply(
-    local: &IdentityKeys,
+pub fn open_response(
+    response_key: &ResponseKey,
     peers: &[PeerPin],
     envelope: &Envelope,
     request_ts: u64,
@@ -582,8 +683,14 @@ pub fn open_reply(
     policy: &Policy,
     nonce_store: &mut dyn NonceStore,
 ) -> Result<Zeroizing<Body>> {
+    if envelope.header.t != MessageType::ApprovalResponse as u8 {
+        return Err(Error::ResponseKeyRequired);
+    }
     open_inner(
-        local,
+        &Recipient {
+            kid: response_key.kid(),
+            secret: response_key.secret_bytes(),
+        },
         peers,
         envelope,
         now,
@@ -596,19 +703,25 @@ pub fn open_reply(
     )
 }
 
+/// The key an envelope is opened with, and the id its header must name.
+struct Recipient {
+    kid: String,
+    secret: Zeroizing<Vec<u8>>,
+}
+
 /// Which freshness rules [`open_inner`] applies.
 enum Freshness {
     /// Receiver wall-clock: reject `now >= exp` (requests, and responses
     /// with no request window at hand).
     Standalone,
-    /// Decision-time (passlane#73): the response's `ts` must fall inside
-    /// the request's skew-extended window, and `now` before the request's
-    /// redemption deadline.
+    /// Decision-time (passlane#73), for approval responses: the response's
+    /// `ts` must fall inside the request's skew-extended window, and `now`
+    /// before the request's redemption deadline.
     Reply { request_ts: u64, request_exp: u64 },
 }
 
 fn open_inner(
-    local: &IdentityKeys,
+    recipient: &Recipient,
     peers: &[PeerPin],
     envelope: &Envelope,
     now: u64,
@@ -654,14 +767,13 @@ fn open_inner(
         None => return Err(Error::Signature),
     }
 
-    let expected_rkid = kid(b"enc", &local.encryption_public());
-    if envelope.header.rkid != expected_rkid {
+    if envelope.header.rkid != recipient.kid {
         return Err(Error::WrongRecipient(envelope.header.rkid.clone()));
     }
 
     let plaintext = Zeroizing::new(crypto::hpke_open(
         &envelope.enc,
-        &local.hpke_secret(),
+        &recipient.secret,
         envelope.header.t,
         &envelope.aad(),
         &envelope.ct,
@@ -721,6 +833,11 @@ mod tests {
     }
 
     fn sample_request() -> Body {
+        sample_request_for(&ResponseKey::generate(&mut OsRng).unwrap())
+    }
+
+    /// A request carrying `key`'s public half as its response key.
+    fn sample_request_for(key: &ResponseKey) -> Body {
         Body::ApprovalRequest {
             vault_id: "vault-1".into(),
             vault_name: "Main".into(),
@@ -731,7 +848,20 @@ mod tests {
             requester: "anssi@macbook".into(),
             scope: Scope::Once,
             challenge: Some(crate::message::SecretHex::from_bytes(&[9u8; 32])),
+            response_key: key.public_hex(),
         }
+    }
+
+    fn allow_with_answer() -> Body {
+        Body::ApprovalResponse {
+            decision: Decision::Allow,
+            scope: Scope::Once,
+            response: Some(crate::message::SecretHex::from_bytes(&[3u8; 20])),
+        }
+    }
+
+    fn public(key: &ResponseKey) -> PublicKey {
+        PublicKey(key.public())
     }
 
     #[test]
@@ -740,11 +870,6 @@ mod tests {
         let policy = Policy::default();
         let bodies = vec![
             sample_request(),
-            Body::ApprovalResponse {
-                decision: Decision::Allow,
-                scope: Scope::Timed { seconds: 60 },
-                response: Some(crate::message::SecretHex::from_bytes(&[3u8; 20])),
-            },
             Body::SessionRevoke {
                 session_id: "s1".into(),
                 reason: "rotating".into(),
@@ -994,41 +1119,314 @@ mod tests {
         ));
     }
 
-    // -- late redemption (passlane#73, SPEC §4) --
+    // -- the response key (SPEC §2) --
 
-    /// Seal a phone→CLI Allow response answering a request sealed at
-    /// `request_now`, with the decision made at `decision_now`. Returns
-    /// the CLI keys, the phone pin, the request and the response.
-    fn sealed_reply_at(
-        request_now: u64,
-        decision_now: u64,
-    ) -> (IdentityKeys, PeerPin, Envelope, Envelope) {
+    /// A request and the response that answers it, sealed to the
+    /// request's response key at the same instant.
+    fn request_and_response() -> (ResponseKey, PeerPin, Envelope, Envelope) {
+        sealed_reply_at(1000, 1010)
+    }
+
+    #[test]
+    fn a_response_roundtrips_through_its_requests_key() {
+        let (key, phone_pin, request, answer) = request_and_response();
+        assert_eq!(answer.header().rkid, key.kid());
+        assert_eq!(answer.header().rid, request.header().rid);
+        let parsed = Envelope::from_bytes(&answer.to_bytes()).unwrap();
+        let opened = open_response(
+            &key,
+            std::slice::from_ref(&phone_pin),
+            &parsed,
+            request.header().ts,
+            request.header().exp,
+            1020,
+            &Policy::default(),
+            &mut crate::replay::InMemoryNonceStore::default(),
+        )
+        .unwrap();
+        assert_eq!(*opened, allow_with_answer());
+    }
+
+    /// Without the request's response key nothing opens the response: not
+    /// the recipient's identity key through the API, not the identity
+    /// key's scalar fed to HPKE directly, and not another request's key.
+    #[test]
+    fn nothing_but_the_requests_key_opens_a_response() {
+        let (cli, phone, phone_pin, _cli_pin) = cli_and_phone();
+        let policy = Policy::default();
+        let key = ResponseKey::generate(&mut OsRng).unwrap();
+        let request = seal(
+            &mut OsRng,
+            &cli,
+            &phone_pin,
+            sample_request_for(&key),
+            1000,
+            &policy,
+        )
+        .unwrap();
+        let answer = seal_response(
+            &mut OsRng,
+            &phone,
+            &public(&key),
+            allow_with_answer(),
+            &request.header().rid,
+            1010,
+            &policy,
+        )
+        .unwrap();
+        let window = (request.header().ts, request.header().exp);
+
+        // The identity-key path refuses the message type outright.
+        assert!(matches!(
+            open(
+                &cli,
+                std::slice::from_ref(&phone_pin),
+                &answer,
+                1020,
+                &policy,
+                &mut crate::replay::InMemoryNonceStore::default()
+            ),
+            Err(Error::ResponseKeyRequired)
+        ));
+        // ...and the identity key's scalar is simply not the recipient.
+        assert!(matches!(
+            crypto::hpke_open(
+                &answer.enc,
+                &cli.hpke_secret(),
+                answer.header().t,
+                &answer.aad(),
+                &answer.ct
+            ),
+            Err(Error::Decrypt)
+        ));
+        // Another request's key: refused by key id before any decryption.
+        let other = ResponseKey::generate(&mut OsRng).unwrap();
+        assert!(matches!(
+            open_response(
+                &other,
+                std::slice::from_ref(&phone_pin),
+                &answer,
+                window.0,
+                window.1,
+                1020,
+                &policy,
+                &mut crate::replay::InMemoryNonceStore::default()
+            ),
+            Err(Error::WrongRecipient(_))
+        ));
+        assert!(matches!(
+            crypto::hpke_open(
+                &answer.enc,
+                &other.secret_bytes(),
+                answer.header().t,
+                &answer.aad(),
+                &answer.ct
+            ),
+            Err(Error::Decrypt)
+        ));
+        // The right key still opens it: none of the refusals spent it.
+        assert!(
+            open_response(
+                &key,
+                std::slice::from_ref(&phone_pin),
+                &answer,
+                window.0,
+                window.1,
+                1020,
+                &policy,
+                &mut crate::replay::InMemoryNonceStore::default()
+            )
+            .is_ok()
+        );
+    }
+
+    /// An approval response cannot be sealed to an identity key through
+    /// the API, and one sealed that way by another implementation is
+    /// refused by every opening path.
+    #[test]
+    fn a_response_sealed_to_an_identity_key_is_refused_everywhere() {
         let (cli, phone, phone_pin, cli_pin) = cli_and_phone();
         let policy = Policy::default();
+        assert!(matches!(
+            seal(
+                &mut OsRng,
+                &phone,
+                &cli_pin,
+                allow_with_answer(),
+                1000,
+                &policy
+            ),
+            Err(Error::ResponseKeyRequired)
+        ));
+        assert!(matches!(
+            seal_reply(
+                &mut OsRng,
+                &phone,
+                &cli_pin,
+                allow_with_answer(),
+                &"a".repeat(32),
+                1000,
+                &policy
+            ),
+            Err(Error::ResponseKeyRequired)
+        ));
+
+        // What a responder that ignores the response key would produce.
+        let stray = seal_inner(
+            &mut OsRng,
+            &phone,
+            &SealTo::peer(&cli_pin).unwrap(),
+            allow_with_answer(),
+            Some(&"a".repeat(32)),
+            Signature::EcdsaP256(Vec::new()),
+            1000,
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(stray.header().rkid, cli.encryption_kid());
+        assert!(matches!(
+            open(
+                &cli,
+                std::slice::from_ref(&phone_pin),
+                &stray,
+                1010,
+                &policy,
+                &mut crate::replay::InMemoryNonceStore::default()
+            ),
+            Err(Error::ResponseKeyRequired)
+        ));
+        let key = ResponseKey::generate(&mut OsRng).unwrap();
+        assert!(matches!(
+            open_response(
+                &key,
+                std::slice::from_ref(&phone_pin),
+                &stray,
+                1000,
+                1300,
+                1010,
+                &policy,
+                &mut crate::replay::InMemoryNonceStore::default()
+            ),
+            Err(Error::WrongRecipient(_))
+        ));
+    }
+
+    /// The response key is for approval responses only: nothing else is
+    /// sealed to one or opened with one.
+    #[test]
+    fn only_an_approval_response_uses_a_response_key() {
+        let (cli, phone, phone_pin, cli_pin) = cli_and_phone();
+        let policy = Policy::default();
+        let key = ResponseKey::generate(&mut OsRng).unwrap();
+        assert!(matches!(
+            seal_response(
+                &mut OsRng,
+                &phone,
+                &public(&key),
+                sample_request(),
+                &"a".repeat(32),
+                1000,
+                &policy
+            ),
+            Err(Error::ResponseKeyRequired)
+        ));
+        assert!(matches!(
+            seal_webauthn(
+                &mut OsRng,
+                &phone,
+                &public(&key),
+                Body::SessionRevoke {
+                    session_id: "s".into(),
+                    reason: "r".into()
+                },
+                &"a".repeat(32),
+                1000,
+                &policy
+            ),
+            Err(Error::ResponseKeyRequired)
+        ));
         let request = seal(
             &mut OsRng,
             &cli,
             &phone_pin,
             sample_request(),
+            1000,
+            &policy,
+        )
+        .unwrap();
+        assert!(matches!(
+            open_response(
+                &key,
+                &[cli_pin],
+                &request,
+                1000,
+                1300,
+                1010,
+                &policy,
+                &mut crate::replay::InMemoryNonceStore::default()
+            ),
+            Err(Error::ResponseKeyRequired)
+        ));
+    }
+
+    /// An envelope of the previous wire version is refused when it is
+    /// parsed: nothing of it is verified, opened or answered.
+    #[test]
+    fn an_envelope_of_another_version_is_refused_at_parse() {
+        let (cli, _phone, phone_pin, _) = cli_and_phone();
+        let env = seal(
+            &mut OsRng,
+            &cli,
+            &phone_pin,
+            sample_request(),
+            1000,
+            &Policy::default(),
+        )
+        .unwrap();
+        for other in [1u8, 3] {
+            let mut wire = env.to_bytes();
+            wire[4] = other;
+            assert!(matches!(
+                Envelope::from_bytes(&wire),
+                Err(Error::Version(v)) if v == other
+            ));
+        }
+        assert_eq!(VERSION, 2);
+    }
+
+    // -- late redemption (passlane#73, SPEC §4) --
+
+    /// Seal a phone→CLI Allow response answering a request sealed at
+    /// `request_now`, with the decision made at `decision_now`. Returns
+    /// the request's response key, the phone pin, the request and the
+    /// response.
+    fn sealed_reply_at(
+        request_now: u64,
+        decision_now: u64,
+    ) -> (ResponseKey, PeerPin, Envelope, Envelope) {
+        let (cli, phone, phone_pin, _cli_pin) = cli_and_phone();
+        let policy = Policy::default();
+        let key = ResponseKey::generate(&mut OsRng).unwrap();
+        let request = seal(
+            &mut OsRng,
+            &cli,
+            &phone_pin,
+            sample_request_for(&key),
             request_now,
             &policy,
         )
         .unwrap();
-        let answer = seal_reply(
+        let answer = seal_response(
             &mut OsRng,
             &phone,
-            &cli_pin,
-            Body::ApprovalResponse {
-                decision: Decision::Allow,
-                scope: Scope::Once,
-                response: Some(crate::message::SecretHex::from_bytes(&[3u8; 20])),
-            },
+            &public(&key),
+            allow_with_answer(),
             &request.header().rid,
             decision_now,
             &policy,
         )
         .unwrap();
-        (cli, phone_pin, request, answer)
+        (key, phone_pin, request, answer)
     }
 
     /// An approval decided inside the request window is honored when it
@@ -1036,12 +1434,12 @@ mod tests {
     /// request's — inside the total-lifetime bound.
     #[test]
     fn reply_decided_in_time_opens_after_both_expiries() {
-        let (cli, phone_pin, request, answer) = sealed_reply_at(1000, 1250);
+        let (key, phone_pin, request, answer) = sealed_reply_at(1000, 1250);
         let policy = Policy::default();
         // request exp 1300, response exp 1550, redemption bound 1600.
         let mut store = crate::replay::InMemoryNonceStore::default();
-        let opened = open_reply(
-            &cli,
+        let opened = open_response(
+            &key,
             std::slice::from_ref(&phone_pin),
             &answer,
             request.header().ts,
@@ -1070,13 +1468,13 @@ mod tests {
     /// because it was recorded until the redemption deadline.
     #[test]
     fn reply_replay_refused_exactly_once_even_after_pruning() {
-        let (cli, phone_pin, request, answer) = sealed_reply_at(1000, 1250);
+        let (key, phone_pin, request, answer) = sealed_reply_at(1000, 1250);
         let policy = Policy::default();
         let mut store = crate::replay::InMemoryNonceStore::default();
         let window = (request.header().ts, request.header().exp);
         assert!(
-            open_reply(
-                &cli,
+            open_response(
+                &key,
                 std::slice::from_ref(&phone_pin),
                 &answer,
                 window.0,
@@ -1091,8 +1489,8 @@ mod tests {
         // blob: the entry lives to the redemption deadline (1600).
         store.prune(1580);
         assert!(matches!(
-            open_reply(
-                &cli,
+            open_response(
+                &key,
                 std::slice::from_ref(&phone_pin),
                 &answer,
                 window.0,
@@ -1113,11 +1511,11 @@ mod tests {
         let policy = Policy::default();
 
         // Decision made after the request expired, beyond skew.
-        let (cli, phone_pin, request, answer) =
+        let (key, phone_pin, request, answer) =
             sealed_reply_at(1000, 1300 + policy.max_clock_skew_secs + 1);
         assert!(matches!(
-            open_reply(
-                &cli,
+            open_response(
+                &key,
                 std::slice::from_ref(&phone_pin),
                 &answer,
                 request.header().ts,
@@ -1130,11 +1528,11 @@ mod tests {
         ));
 
         // In-time decision, redeemed past the total-lifetime bound.
-        let (cli, phone_pin, request, answer) = sealed_reply_at(1000, 1250);
+        let (key, phone_pin, request, answer) = sealed_reply_at(1000, 1250);
         let deadline = policy.redemption_deadline(request.header().ts, request.header().exp);
         assert!(matches!(
-            open_reply(
-                &cli,
+            open_response(
+                &key,
                 std::slice::from_ref(&phone_pin),
                 &answer,
                 request.header().ts,
@@ -1175,14 +1573,26 @@ mod tests {
 
     #[test]
     fn oversized_session_scope_rejected_at_seal() {
-        let (cli, _p, phone_pin, _) = cli_and_phone();
+        let (_cli, phone, _phone_pin, _) = cli_and_phone();
         let policy = Policy::default();
         let body = Body::ApprovalResponse {
             decision: Decision::Allow,
             scope: Scope::Timed { seconds: u32::MAX },
             response: None,
         };
-        assert!(seal(&mut OsRng, &cli, &phone_pin, body, 1, &policy).is_err());
+        let key = ResponseKey::generate(&mut OsRng).unwrap();
+        assert!(matches!(
+            seal_response(
+                &mut OsRng,
+                &phone,
+                &public(&key),
+                body,
+                &"a".repeat(32),
+                1,
+                &policy
+            ),
+            Err(Error::SessionTooLong(_))
+        ));
     }
 
     #[test]
@@ -1248,8 +1658,10 @@ mod tests {
         // key (the encryption identity) and a passkey (the signing
         // identity). A local key stands in for the authenticator. The CLI's
         // pin of the page carries the passkey's public key plus the WebAuthn
-        // RP metadata; the page's pin of the CLI is the recipient pin.
-        let (cli, page, _phone_pin, cli_pin) = cli_and_phone();
+        // RP metadata. The response is sealed to the request's response
+        // key, as every approval response is.
+        let (_cli, page, _phone_pin, _cli_pin) = cli_and_phone();
+        let key = ResponseKey::generate(&mut OsRng).unwrap();
         let passkey = SigningKey::from(&crate::crypto::random_secret_key(&mut OsRng).unwrap());
         let page_pin = crate::keys::PeerPin {
             label: "approval-page".into(),
@@ -1272,7 +1684,7 @@ mod tests {
         let (pending, challenge) = seal_webauthn(
             &mut OsRng,
             &page,
-            &cli_pin,
+            &public(&key),
             body.clone(),
             &"a".repeat(32),
             now,
@@ -1301,10 +1713,12 @@ mod tests {
 
         let env = attach_webauthn_assertion(pending, assertion).unwrap();
         let mut store = crate::replay::InMemoryNonceStore::default();
-        let opened = open(
-            &cli,
+        let opened = open_response(
+            &key,
             std::slice::from_ref(&page_pin),
             &env,
+            now,
+            now + policy.ttl_secs,
             now + 1,
             &policy,
             &mut store,
@@ -1312,5 +1726,6 @@ mod tests {
         .unwrap();
         assert_eq!(*opened, body);
         assert_eq!(env.header().rid, "a".repeat(32));
+        assert_eq!(env.header().rkid, key.kid());
     }
 }

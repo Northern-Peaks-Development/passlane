@@ -1091,6 +1091,23 @@ The link line stays on stdout with the request id. The QR code, the "paste the r
 instruction, the grace-period line, the session-agent warning and the second copy of the guidance
 are gone; the guidance is printed once.
 
+A request made without a terminal is answered through `passlane approve`, and until then the
+session agent keeps the request's one-time response key in memory (`docs/features/phone-held-key.md`,
+"The response key"). The command starts an agent when it may. When no agent can be had, no request
+is made: stdout stays empty, and stderr carries one message — what the vault needs, why nothing was
+asked, the agent's own reason, and the two ways on:
+
+```
+$ PASSLANE_AGENT_AUTOSTART=0 passlane show example < /dev/null    # stderr; stdout is empty
+Vault 'work' needs its phone-held key to open. There is no terminal here to paste the approval
+response at, so the response would come back through 'passlane approve' — and until then the
+session agent has to keep the request's one-time response key, in memory. The passlane session
+agent is not running, and starting it automatically is turned off (PASSLANE_AGENT_AUTOSTART is set
+to off). Start it with 'passlane-agent' (see docs/features/session-agent.md for autostart setup),
+or unset PASSLANE_AGENT_AUTOSTART, then try again. No request was made: run this command again once
+the agent runs, or run it in an interactive terminal.
+```
+
 ### 10.10 `approvals pair`: a second phone with the same name
 
 Every iPhone reports the name 'iPhone', so the second one needs a name of its own (#142). The

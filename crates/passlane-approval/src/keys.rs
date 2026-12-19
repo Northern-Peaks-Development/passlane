@@ -102,6 +102,78 @@ impl fmt::Debug for IdentityKeys {
     }
 }
 
+/// The one-time HPKE key pair of a single approval request (SPEC §2).
+///
+/// The requester generates one for every `approval_request`, carries the
+/// public half inside the request's encrypted body, and is the only party
+/// that ever holds the private half. The responder seals its
+/// `approval_response` to that public key — never to the requester's
+/// long-term identity key — so the response can be opened only while the
+/// requester still holds the private half: it is erased when the response
+/// is redeemed, or when the request's redemption deadline passes,
+/// whichever comes first.
+///
+/// The scalar wipes itself on drop.
+pub struct ResponseKey {
+    /// The raw 32-byte P-256 scalar.
+    secret: Zeroizing<Vec<u8>>,
+}
+
+impl ResponseKey {
+    /// Generate a fresh key pair for one request.
+    pub fn generate(rng: &mut (impl CryptoRng + RngCore)) -> Result<Self> {
+        let key = crypto::random_secret_key(rng)?;
+        Ok(Self {
+            secret: Zeroizing::new(key.to_bytes().to_vec()),
+        })
+    }
+
+    /// Restore a key pair from the 32-byte scalar its holder kept while
+    /// the request was pending.
+    pub fn from_bytes(secret: &[u8]) -> Result<Self> {
+        crypto::validate_secret_scalar(secret)?;
+        Ok(Self {
+            secret: Zeroizing::new(secret.to_vec()),
+        })
+    }
+
+    /// The private scalar, for whoever holds the key while the request is
+    /// pending. The returned buffer wipes itself on drop.
+    pub fn secret_bytes(&self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(self.secret.to_vec())
+    }
+
+    /// The public key (65-byte uncompressed SEC1).
+    pub fn public(&self) -> [u8; 65] {
+        crypto::encryption_public(&self.secret)
+    }
+
+    /// The public key as lower-case hex: the request body's
+    /// `response_key` field.
+    pub fn public_hex(&self) -> String {
+        hex_encode(&self.public())
+    }
+
+    /// The key id a response sealed to this key carries as its `rkid`.
+    pub fn kid(&self) -> String {
+        response_kid(&self.public())
+    }
+}
+
+impl fmt::Debug for ResponseKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResponseKey")
+            .field("kid", &self.kid())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The key id of a response key: [`kid`] with the purpose `rsp`, so it can
+/// never equal the `enc` key id of an identity key.
+pub fn response_kid(public: &[u8]) -> String {
+    kid(b"rsp", public)
+}
+
 /// Compute a key id: first 8 bytes of `SHA-256(purpose || public)` as hex.
 pub fn kid(purpose: &[u8], public: &[u8]) -> String {
     use sha2::{Digest, Sha256};
@@ -235,6 +307,22 @@ mod tests {
         );
         assert_eq!(restored.encryption_kid(), keys.encryption_kid());
         assert_eq!(restored.signing_kid(), keys.signing_kid());
+    }
+
+    #[test]
+    fn a_response_key_roundtrips_and_has_a_key_id_of_its_own() {
+        let key = ResponseKey::generate(&mut OsRng).unwrap();
+        let restored = ResponseKey::from_bytes(&key.secret_bytes()).unwrap();
+        assert_eq!(restored.public(), key.public());
+        assert_eq!(restored.kid(), key.kid());
+        assert_eq!(key.public_hex().len(), 130);
+        // The same point used as an identity key would have another id.
+        assert_ne!(key.kid(), kid(b"enc", &key.public()));
+        assert!(ResponseKey::from_bytes(&[0u8; 32]).is_err());
+        assert!(ResponseKey::from_bytes(&[1u8; 31]).is_err());
+        // Debug never prints the scalar.
+        let shown = format!("{key:?}");
+        assert!(!shown.contains(&hex_encode(&key.secret_bytes())), "{shown}");
     }
 
     #[test]

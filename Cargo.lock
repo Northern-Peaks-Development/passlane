@@ -2454,6 +2454,7 @@ dependencies = [
  "fs4",
  "hex",
  "hmac 0.12.1",
+ "hpke-rs",
  "inquire",
  "keepass-ng",
  "keyring",

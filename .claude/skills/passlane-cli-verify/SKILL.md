@@ -188,8 +188,23 @@ cargo build && cargo build --example sim-app
 S=<session temp dir>; mkdir -p $S/home $S/approvals
 export HOME=$S/home PASSLANE_APPROVALS_DIR=$S/approvals PASSLANE_APPROVAL_LOG=$S/approvals.log
 export PASSLANE_AGENT_AUTOSTART=0        # no session agent is started by a hold
-SIM="$PWD/target/debug/examples/sim-app"
+mkdir -m 700 $S/run; export TMPDIR=$S/run; unset XDG_RUNTIME_DIR PASSLANE_AGENT_SOCK
+SIM="$PWD/target/debug/examples/sim-app"; AG="$PWD/target/debug/passlane-agent"   # cargo build -p passlane-agent
 ```
+
+- **The session agent is found through `TMPDIR`** (or `XDG_RUNTIME_DIR`): without the two
+  lines above a scratch run talks to the user's own running agent. Set them, and start a
+  scratch agent only when the run needs one: `$AG --socket $S/run/passlane-agent.sock &`
+  (keep its pid and stop that pid afterwards). `cargo`, `rustup` and `npm` need the real
+  `HOME`: build first, export the scratch one after.
+- **Who can redeem a response** (the request's one-time response key, SPEC §2): a request
+  made at a terminal is answered at that command's own prompt, and `$P approve --response`
+  from a second shell refuses it with `this response (request …) cannot be opened: …`. A
+  request made without a terminal (`< /dev/null`) is answered with `$P approve --response`,
+  and needs the scratch agent to be running *before* the command asks; a vault that is
+  locked needs `$P unlock --session` (pty) first, since a scratch `HOME` has no keychain.
+  Stopping the agent, `sessions revoke all` or `lock` between the request and the response
+  drops the key: the response is then refused and the command is run again.
 
 - With a scratch `HOME` the macOS keychain is unreachable: every command prints
   `Warning: the master password stored for vault '<name>' could not be used (… A default
@@ -212,7 +227,8 @@ SIM="$PWD/target/debug/examples/sim-app"
   link <id>` prints its link. `$SIM answer '<link>' --state $S/sim.json` prints the
   response on its last line; send it and Enter to the waiting command. A "create the key"
   request (`vault add`, `init`, `hwkey add --phone`) needs `--scan-back`; `--timed <secs>`
-  approves an open with a time limit.
+  approves an open with a time limit; `--deny` refuses. The simulator also answers an
+  agent's reveal request (`show '<ask entry>' < /dev/null` prints the link on stdout).
 - `--no-qr` puts the link in the block itself, which is the simpler way when the QR code
   is not what is being verified. `--link` also **copies the link to the real
   clipboard**; so does a plain `show` with the password. Prefer `list` to `show`, and

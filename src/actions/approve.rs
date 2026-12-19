@@ -147,6 +147,9 @@ impl Action for ApproveAction {
             &crate::approvals::state_dir(),
             &blob,
             Disposition::Grant,
+            // A reveal's key is in its pending record; every other
+            // request's is in the session agent's memory, if anywhere.
+            &crate::session_agent::AgentResponseKeys,
             &keep_in_session_agent,
         )
         .map_err(|e| Error::new(&e))?;

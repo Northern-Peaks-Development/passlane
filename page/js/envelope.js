@@ -15,7 +15,34 @@
 import { concat, fromBase64Url, fromUtf8, sha256, toBase64Url, u16le, u32le, utf8 } from "./lib.js";
 
 export const MAGIC = utf8("PLAP");
-export const VERSION = 1;
+// Version 2: an approval request carries a one-time response key, and
+// its response is sealed to that key and to nothing else (SPEC §2, §3).
+// Envelopes of any other version are refused when they are parsed; there
+// is no fallback to another version's rules.
+export const VERSION = 2;
+
+/** An envelope in a protocol version this page does not speak. */
+export class UnsupportedVersionError extends Error {
+  constructor(got) {
+    super(`envelope: unsupported version ${got} (this page speaks version ${VERSION})`);
+    this.name = "UnsupportedVersionError";
+    this.got = got;
+    this.supported = VERSION;
+  }
+}
+
+/**
+ * The response key of a decrypted approval request, as the 65 bytes of
+ * an uncompressed P-256 point — or null when the body does not carry a
+ * well-formed one. Whether the bytes are a point on the curve is checked
+ * where the key is imported for sealing: a request without a usable
+ * response key cannot be answered at all.
+ */
+export function responseKeyBytes(body) {
+  const hex = body?.response_key;
+  if (typeof hex !== "string" || !/^04[0-9a-f]{128}$/.test(hex)) return null;
+  return new Uint8Array(hex.match(/.{2}/g).map((b) => parseInt(b, 16)));
+}
 
 export const MSG = {
   PAIRING_REQUEST: 1,
@@ -93,21 +120,32 @@ function encodeEnvelope({ msgType, sigKind, headerJson, enc, ct, sigKindFinal, a
  *   signature block. The transcript does not include the signature block,
  *   so the challenge is stable across both stages.
  *
+ * The response is sealed to the request's one-time response key
+ * (`responseKeySec1`, from the request body) and its header names that
+ * key as the recipient (`responseKid` = kid("rsp", key)). It is never
+ * sealed to the requester's identity key.
+ *
  * `seal` is the hpke.js hpkeSeal(recipientPubSec1, msgType, aad, pt).
  */
 export async function buildApprovalResponse({
   rid,
   senderKid,
-  recipientKid,
+  responseKid,
   decision, // "Allow" | { Deny: { reason?: string } }
   scope, // { kind: "once" } | { kind: "timed", seconds }
   response, // optional: 40 lower-case hex characters, the HMAC-SHA1 answer
-  recipientPublicSec1,
+  responseKeySec1,
   seal,
   now,
   ttl = 300,
   nonceHex, // 16-byte hex, tests supply deterministic values
 }) {
+  if (!(responseKeySec1 instanceof Uint8Array) || responseKeySec1.length !== 65) {
+    throw new Error("a response is sealed to the request's response key (65 bytes)");
+  }
+  if (typeof responseKid !== "string" || responseKid.length !== 16) {
+    throw new Error("a response names its request's response key as the recipient");
+  }
   const header = {
     v: VERSION,
     t: MSG.APPROVAL_RESPONSE,
@@ -115,7 +153,7 @@ export async function buildApprovalResponse({
     ts: now,
     exp: now + ttl,
     skid: senderKid,
-    rkid: recipientKid,
+    rkid: responseKid,
     rid,
   };
   const headerJson = JSON.stringify(header);
@@ -145,7 +183,7 @@ export async function buildApprovalResponse({
     u16le(stage1.headerBytes.length),
     stage1.headerBytes,
   );
-  const [enc, ct] = await seal(recipientPublicSec1, MSG.APPROVAL_RESPONSE, aad, utf8(bodyJson));
+  const [enc, ct] = await seal(responseKeySec1, MSG.APPROVAL_RESPONSE, aad, utf8(bodyJson));
 
   const framed = encodeEnvelope({
     msgType: MSG.APPROVAL_RESPONSE,
@@ -200,7 +238,7 @@ export function parseEnvelope(bytes) {
   const magic = take(4);
   if (fromUtf8(magic) !== "PLAP") throw new Error("envelope: bad magic");
   const version = take(1)[0];
-  if (version !== VERSION) throw new Error(`envelope: unsupported version ${version}`);
+  if (version !== VERSION) throw new UnsupportedVersionError(version);
   const msgType = take(1)[0];
   const sigKind = take(1)[0];
   const headerLen = u16();

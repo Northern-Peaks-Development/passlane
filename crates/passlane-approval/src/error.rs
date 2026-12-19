@@ -9,8 +9,20 @@ pub enum Error {
     Malformed(String),
 
     /// The envelope carries an unsupported protocol version.
-    #[error("unsupported envelope version {0}")]
+    #[error(
+        "unsupported envelope version {0} (this build speaks version {speaks})",
+        speaks = crate::message::VERSION
+    )]
     Version(u8),
+
+    /// An approval response is sealed to the response key of the request
+    /// it answers (SPEC §2). It is never sealed to, or opened with, an
+    /// identity key, and nothing else is sealed to a response key.
+    #[error(
+        "an approval response is sealed to the response key of its request, never to an \
+         identity key"
+    )]
+    ResponseKeyRequired,
 
     /// AEAD decryption failed (wrong key, tampering, or wrong recipient).
     #[error("decryption failed")]
