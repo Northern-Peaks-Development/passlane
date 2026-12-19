@@ -340,10 +340,10 @@ pub fn cli() -> Command {
         .subcommand(
             Command::new("approve")
                 .about("Verify an approval response pasted from the approval page and release the pending request it answers.")
-                .long_about("Verifies the response envelope against the pinned approver keys (replay-protected, request-id matched), then releases the pending request: an Allow turns into a grant the original command consumes on re-run. BLOB is the pasted envelope, or @<file> to read it from a file. Without --response, at a terminal, the response is pasted at a prompt (one that does not echo it, on macOS and Linux).")
+                .long_about("Verifies the response envelope against the pinned approver keys (replay-protected, request-id matched), then releases the pending request: an Allow turns into a grant the original command consumes on re-run. At a terminal the response is pasted at a prompt (one that does not echo it, on macOS and Linux). Without a terminal it is read from standard input: 'passlane approve --response -', or just 'passlane approve'. '--response @FILE' reads it from a file and removes the file. Giving the response itself as the argument still works and is deprecated.")
                 .arg(arg!(
-                    --response <BLOB> "The response envelope from the approval page (or @file). Omit it at a terminal to paste the response at a prompt."
-                ).required(false))
+                    --response [RESPONSE] "Where the response is: '-' (or no value) for standard input, or @FILE for a file that is removed once read. Omit it at a terminal to paste the response at a prompt."
+                ).required(false).num_args(0..=1).default_missing_value("-"))
         )
         .subcommand(
             Command::new("approvals")

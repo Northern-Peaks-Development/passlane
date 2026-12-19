@@ -22,10 +22,27 @@ use crate::approvals::pending::RequestKind;
 use crate::approvals::{ApproveOutcome, Disposition, ResponseHandoff};
 
 pub struct ApproveAction {
-    /// The pasted response envelope, or `@<file>` to read it from a file.
-    /// `None` when `--response` was not given: the response is then
-    /// asked for at the terminal (passlane#100).
+    /// What `--response` was given: `-` for standard input (also what
+    /// the flag without a value means), `@<file>` for a file that is
+    /// removed once read, or the response itself (deprecated). `None`
+    /// when the flag was not given.
     response: Option<String>,
+}
+
+/// The longest response read from standard input or a file. A response
+/// is under two thousand characters; this only stops a wrong pipe.
+const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
+
+/// What the response is read with, injected for the tests.
+struct Sources<'a> {
+    /// Whether standard input is a terminal.
+    at_a_terminal: bool,
+    /// The prompt that does not echo; `None` when nothing was pasted.
+    paste: &'a dyn Fn() -> Option<String>,
+    /// Everything on standard input.
+    stdin: &'a dyn Fn() -> std::io::Result<String>,
+    /// A notice for the user (stderr).
+    notice: &'a dyn Fn(&str),
 }
 
 impl ApproveAction {
@@ -35,42 +52,92 @@ impl ApproveAction {
         }
     }
 
-    /// The blob itself: given directly, as `@file` (scripting and
-    /// tests), or — without `--response` — pasted at a prompt that does
-    /// not echo it. A response is several hundred characters; pasted
-    /// there it never passes through the shell's line editor, its
-    /// history, or the screen (passlane#100).
+    /// The response itself. At a terminal it is pasted at a prompt that
+    /// does not echo it; without one it is read from standard input —
+    /// both with `--response -`, with a bare `--response`, and with no
+    /// flag at all. `--response @file` reads a file and removes it. A
+    /// response several hundred characters long then never is a
+    /// command-line argument (passlane#100).
     fn response_blob(&self) -> Result<String, Error> {
-        self.response_blob_with(crate::actions::at_a_terminal(), &|| {
-            crate::ui::paste::read_pasted_line(
-                "Paste the approval response (leave empty to cancel)",
-            )
+        self.response_blob_with(&Sources {
+            at_a_terminal: crate::actions::at_a_terminal(),
+            paste: &|| {
+                crate::ui::paste::read_pasted_line(
+                    "Paste the approval response (leave empty to cancel)",
+                )
+            },
+            stdin: &|| {
+                use std::io::Read;
+                let mut text = String::new();
+                std::io::stdin()
+                    .take(MAX_RESPONSE_BYTES)
+                    .read_to_string(&mut text)?;
+                Ok(text)
+            },
+            notice: &|text| eprintln!("{text}"),
         })
     }
 
-    fn response_blob_with(
-        &self,
-        at_a_terminal: bool,
-        paste: &dyn Fn() -> Option<String>,
-    ) -> Result<String, Error> {
-        let Some(response) = &self.response else {
-            if !at_a_terminal {
-                return Err(Error::new(
-                    "no response given: pass it with --response <BLOB> (or --response @file), \
-                     or run 'passlane approve' at a terminal and paste it at the prompt",
-                ));
+    fn response_blob_with(&self, sources: &Sources<'_>) -> Result<String, Error> {
+        let given = self.response.as_deref().map(str::trim);
+        match given {
+            None | Some("-") | Some("") => {
+                if sources.at_a_terminal {
+                    return (sources.paste)().ok_or_else(|| {
+                        Error::new("cancelled: no response was given, nothing changed")
+                    });
+                }
+                let text = (sources.stdin)().map_err(|e| {
+                    Error::new(&format!(
+                        "could not read the response from standard input: {e}"
+                    ))
+                })?;
+                // The response is one line; surrounding blank lines and
+                // a trailing newline are a pipe's, not the response's.
+                match text.lines().map(str::trim).find(|line| !line.is_empty()) {
+                    Some(line) => Ok(line.to_string()),
+                    None => Err(Error::new(
+                        "no response given: standard input was empty. Pipe the response in \
+                         ('passlane approve --response -'), name a file that holds it \
+                         ('--response @file', removed once read), or run 'passlane approve' \
+                         at a terminal and paste it at the prompt",
+                    )),
+                }
             }
-            return paste()
-                .ok_or_else(|| Error::new("cancelled: no response was given, nothing changed"));
-        };
-        let trimmed = response.trim();
-        if let Some(path) = trimmed.strip_prefix('@') {
-            std::fs::read_to_string(path)
-                .map_err(|e| Error::new(&format!("could not read the response file '{path}': {e}")))
-        } else {
-            Ok(trimmed.to_string())
+            Some(named) if named.starts_with('@') => {
+                let path = &named[1..];
+                let text = read_response_file(path)?;
+                // The file held a one-time response: it is not left
+                // behind. A file that cannot be removed does not stop
+                // the approval.
+                if let Err(e) = std::fs::remove_file(path) {
+                    (sources.notice)(&format!(
+                        "Warning: the response file '{path}' was read but could not be \
+                         removed: {e}"
+                    ));
+                }
+                Ok(text.trim().to_string())
+            }
+            Some(blob) => {
+                (sources.notice)(
+                    "Note: giving the response as a command-line argument is deprecated and \
+                     will be removed: an argument stays in the shell's history and shows in \
+                     the process list. Pipe it in instead ('passlane approve --response -'), \
+                     or use '--response @file'.",
+                );
+                Ok(blob.to_string())
+            }
         }
     }
+}
+
+fn read_response_file(path: &str) -> Result<String, Error> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_RESPONSE_BYTES).read_to_string(&mut text))
+        .map_err(|e| Error::new(&format!("could not read the response file '{path}': {e}")))?;
+    Ok(text)
 }
 
 /// What the verification hands a challenge response over to: the session
@@ -292,51 +359,106 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_given_response_is_used_as_is_or_read_from_its_file() {
-        let action = ApproveAction {
-            response: Some("  blob \n".into()),
-        };
-        for at_a_terminal in [true, false] {
-            assert_eq!(
-                action.response_blob_with(at_a_terminal, &no_paste).unwrap(),
-                "blob"
-            );
+    /// Sources that record the notices and serve `stdin` and `paste`.
+    fn blob_with(
+        action: &ApproveAction,
+        at_a_terminal: bool,
+        paste: Option<&str>,
+        stdin: &str,
+    ) -> (Result<String, Error>, Vec<String>) {
+        let notices = std::cell::RefCell::new(Vec::new());
+        let result = action.response_blob_with(&Sources {
+            at_a_terminal,
+            paste: &|| paste.map(str::to_string),
+            stdin: &|| Ok(stdin.to_string()),
+            notice: &|text| notices.borrow_mut().push(text.to_string()),
+        });
+        (result, notices.into_inner())
+    }
+
+    fn given(response: Option<&str>) -> ApproveAction {
+        ApproveAction {
+            response: response.map(str::to_string),
         }
-        let file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(file.path(), "from-file").unwrap();
-        let action = ApproveAction {
-            response: Some(format!("@{}", file.path().display())),
-        };
-        assert_eq!(
-            action.response_blob_with(false, &no_paste).unwrap(),
-            "from-file"
-        );
     }
 
     #[test]
-    fn without_a_response_it_is_pasted_at_the_terminal() {
-        let action = ApproveAction { response: None };
-        assert_eq!(
-            action
-                .response_blob_with(true, &|| Some("pasted".into()))
-                .unwrap(),
-            "pasted"
-        );
-        let cancelled = action.response_blob_with(true, &|| None).unwrap_err();
-        assert!(
-            cancelled.message.contains("cancelled"),
-            "{}",
-            cancelled.message
-        );
+    fn a_response_given_as_an_argument_still_works_with_a_deprecation_notice() {
+        for at_a_terminal in [true, false] {
+            let (blob, notices) = blob_with(&given(Some(" blob ")), at_a_terminal, None, "");
+            assert_eq!(blob.unwrap(), "blob");
+            assert_eq!(notices.len(), 1);
+            assert!(notices[0].contains("deprecated"), "{}", notices[0]);
+            assert!(notices[0].contains("--response -"), "{}", notices[0]);
+        }
     }
 
     #[test]
-    fn without_a_response_or_a_terminal_it_says_how_to_give_one() {
-        let action = ApproveAction { response: None };
-        let err = action.response_blob_with(false, &no_paste).unwrap_err();
-        assert!(err.message.contains("--response <BLOB>"), "{}", err.message);
-        assert!(err.message.contains("at a terminal"), "{}", err.message);
+    fn a_response_file_is_read_and_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("response.txt");
+        std::fs::write(&path, "from-file\n").unwrap();
+        let action = given(Some(&format!("@{}", path.display())));
+        let (blob, notices) = blob_with(&action, false, None, "");
+        assert_eq!(blob.unwrap(), "from-file");
+        assert!(notices.is_empty(), "{notices:?}");
+        assert!(!path.exists(), "the file is removed once read");
+
+        // A file that is not there is an error that names it.
+        let (missing, _) = blob_with(&action, false, None, "");
+        let message = missing.unwrap_err().message;
+        assert!(message.contains("could not read the response file"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_response_file_that_cannot_be_removed_is_a_warning_not_a_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("response.txt");
+        std::fs::write(&path, "from-file").unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let (blob, notices) = blob_with(
+            &given(Some(&format!("@{}", path.display()))),
+            false,
+            None,
+            "",
+        );
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(blob.unwrap(), "from-file");
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("could not be removed"), "{}", notices[0]);
+    }
+
+    #[test]
+    fn without_a_terminal_the_response_is_read_from_standard_input() {
+        // A dash, a bare flag (clap gives it the dash) and no flag at
+        // all read the same way.
+        for response in [Some("-"), Some(""), None] {
+            let (blob, notices) = blob_with(&given(response), false, None, "\n  piped-blob  \n\n");
+            assert_eq!(blob.unwrap(), "piped-blob");
+            assert!(notices.is_empty(), "{notices:?}");
+        }
+    }
+
+    #[test]
+    fn at_a_terminal_the_response_is_pasted_at_the_prompt() {
+        for response in [Some("-"), None] {
+            let (blob, _) = blob_with(&given(response), true, Some("pasted"), "not-read");
+            assert_eq!(blob.unwrap(), "pasted");
+            let (cancelled, _) = blob_with(&given(response), true, None, "not-read");
+            let message = cancelled.unwrap_err().message;
+            assert!(message.contains("cancelled"), "{message}");
+        }
+    }
+
+    #[test]
+    fn an_empty_standard_input_says_how_to_give_a_response() {
+        let (err, _) = blob_with(&given(None), false, None, " \n");
+        let message = err.unwrap_err().message;
+        for expected in ["standard input was empty", "--response -", "@file", "at a terminal"] {
+            assert!(message.contains(expected), "{message}");
+        }
     }
 
     fn handoff(kind: RequestKind) -> ResponseHandoff<'static> {
