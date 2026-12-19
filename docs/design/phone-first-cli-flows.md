@@ -464,7 +464,7 @@ Text that tests or skills match, and what this design does with it:
 | tip and second-approval wording | `src/phone_key/transport.rs` unit tests | **changes** (section 3) |
 | `Second factor removed`, `A phone-held key is already enrolled`, `'passlane approvals pair' at a terminal`, `re-run this command`, `phone-held key`, `held in memory`, `cannot exit and be re-run` and the other error substrings | `tests/phone_key.rs`, `tests/session_agent_unlock.rs`, unit tests | unchanged |
 | `existing one?`, `Enter vault location`, `Keyfile`, `hardware key`, `new master password`, `Retype`, `active vault?`, `added.` | the `passlane-cli-verify` skill's `expect` recipe | `added.` and `active vault?` kept; the rest **changes**, and the recipe is updated in the same PR. (The recipe is already stale: it waits for `hardware key`, which the second-factor question no longer prints.) |
-| `'passlane approve --response <blob-from-the-holder>'` | `src/phone_key/transport.rs` unit tests | **changes** to `<response>` |
+| `'passlane approve --response <blob-from-the-holder>'` | `src/phone_key/transport.rs` unit tests | **changes** to `give the response to 'passlane approve' (paste it at its prompt, or pipe it in)`: the response is not a command-line argument |
 | `Unlocking vault...` on stdout | the `passlane-cli-verify` skill filters it out | moves to stderr (see the bug list) |
 
 Each implementation issue updates the tests for the text it changes in the same PR.
@@ -1084,7 +1084,8 @@ Approval needed: open vault 'work' (request ecfd8127…): https://approve.exampl
 
 $ # stderr
 Vault 'work' needs its phone-held key to open (request ecfd8127…). The link is on stdout: open it
-on your phone and approve, then run 'passlane approve --response <response>' and re-run this command.
+on your phone and approve, then give the response to 'passlane approve' (paste it at its prompt, or
+pipe it in) and re-run this command.
 ```
 
 The link line stays on stdout with the request id. The QR code, the "paste the response below"

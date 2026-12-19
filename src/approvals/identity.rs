@@ -379,9 +379,10 @@ pub(crate) fn load(
 
 fn no_keychain(why: &str) -> String {
     format!(
-        "the approval identity's private keys could not be put into the keychain: {why}. \
+        "the approval identity's private keys could not be put into the keychain: {}. \
          Nothing was changed. To keep them in {IDENTITY_FILENAME} instead (owner-only, as a \
-         plain file), set {STORE_ENV}=file"
+         plain file), set {STORE_ENV}=file",
+        why.trim_end_matches('.')
     )
 }
 
@@ -648,6 +649,46 @@ mod tests {
         .unwrap();
         let err = load(dir.path(), Home::Keychain, &FakeKeychain::default()).unwrap_err();
         assert!(err.contains("does not know"), "{err}");
+    }
+
+    /// The same moves against the real macOS keychain, under a service
+    /// name of its own and in a scratch directory; the item is removed
+    /// at the end. Not part of the default run, because it writes to the
+    /// login keychain of whoever runs it:
+    /// `cargo test --bin passlane real_keychain -- --ignored`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "writes to (and cleans up in) the login keychain"]
+    fn the_real_keychain_takes_an_identity_and_gives_it_back() {
+        let service = format!("passlane_test_identity_{}", std::process::id());
+        // Bounded, as a command without a terminal is.
+        let keychain = OsKeychain {
+            service,
+            bound: Some(KEYCHAIN_TIMEOUT),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let before = legacy_identity(dir.path());
+        let account = before.encryption_kid();
+
+        let (keys, moved) = load(dir.path(), Home::Keychain, &keychain).unwrap();
+        assert_eq!(moved, Moved::IntoKeychain);
+        assert!(same(&before, &keys));
+        let on_disk = file(dir.path());
+        assert!(!on_disk.contains("secret"), "{on_disk}");
+        assert!(keychain.get(&account).unwrap().is_some());
+
+        // The second run changes nothing.
+        let (again, moved) = load(dir.path(), Home::Keychain, &keychain).unwrap();
+        assert_eq!(moved, Moved::No);
+        assert!(same(&before, &again));
+        assert_eq!(file(dir.path()), on_disk);
+
+        // And back into the file, which removes the item.
+        let (back, moved) = load(dir.path(), Home::File, &keychain).unwrap();
+        assert_eq!(moved, Moved::IntoFile);
+        assert!(same(&before, &back));
+        assert!(keychain.get(&account).unwrap().is_none(), "the item is gone");
+        keychain.delete(&account).unwrap();
     }
 
     #[test]
