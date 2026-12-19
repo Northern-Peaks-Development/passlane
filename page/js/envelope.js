@@ -12,6 +12,7 @@
 // exactly as the Rust seal_webauthn / attach_webauthn_assertion pair
 // defines it: the assertion is out-of-band, so it cannot cover itself.
 
+import { kid } from "./hpke.js";
 import { concat, fromBase64Url, fromUtf8, sha256, toBase64Url, u16le, u32le, utf8 } from "./lib.js";
 
 export const MAGIC = utf8("PLAP");
@@ -122,15 +123,15 @@ function encodeEnvelope({ msgType, sigKind, headerJson, enc, ct, sigKindFinal, a
  *
  * The response is sealed to the request's one-time response key
  * (`responseKeySec1`, from the request body) and its header names that
- * key as the recipient (`responseKid` = kid("rsp", key)). It is never
- * sealed to the requester's identity key.
+ * key as the recipient: `rkid` is derived here, as kid("rsp", key), so
+ * the key a response is sealed to and the key it names cannot differ.
+ * It is never sealed to the requester's identity key.
  *
  * `seal` is the hpke.js hpkeSeal(recipientPubSec1, msgType, aad, pt).
  */
 export async function buildApprovalResponse({
   rid,
   senderKid,
-  responseKid,
   decision, // "Allow" | { Deny: { reason?: string } }
   scope, // { kind: "once" } | { kind: "timed", seconds }
   response, // optional: 40 lower-case hex characters, the HMAC-SHA1 answer
@@ -143,9 +144,6 @@ export async function buildApprovalResponse({
   if (!(responseKeySec1 instanceof Uint8Array) || responseKeySec1.length !== 65) {
     throw new Error("a response is sealed to the request's response key (65 bytes)");
   }
-  if (typeof responseKid !== "string" || responseKid.length !== 16) {
-    throw new Error("a response names its request's response key as the recipient");
-  }
   const header = {
     v: VERSION,
     t: MSG.APPROVAL_RESPONSE,
@@ -153,7 +151,7 @@ export async function buildApprovalResponse({
     ts: now,
     exp: now + ttl,
     skid: senderKid,
-    rkid: responseKid,
+    rkid: await kid("rsp", responseKeySec1),
     rid,
   };
   const headerJson = JSON.stringify(header);

@@ -283,6 +283,10 @@ pub struct EmittedRequest {
 /// redemption deadline (unix seconds). `Err` says why it could not.
 pub type HoldKey<'a> = &'a dyn Fn(&str, &str, &ResponseKey, u64) -> Result<(), String>;
 
+/// Gives up a key a [`HoldKey`] took, by request id: the request it was
+/// held for could not be recorded and does not exist.
+pub type ReleaseKey<'a> = &'a dyn Fn(&str);
+
 /// Where the private half of a request's response key is while the
 /// request is pending (passlane-approval SPEC §2). The answer to the
 /// request opens with that key only, so this decides who can redeem it.
@@ -295,8 +299,9 @@ pub enum KeyCustody<'a> {
     /// A holder outside this process — the session agent — keeps it in
     /// memory, so that `passlane approve` can redeem the answer after
     /// this command has exited or while it waits. If the holder cannot
-    /// take the key, the request is not emitted at all.
-    Held(HoldKey<'a>),
+    /// take the key, the request is not emitted at all; if the request
+    /// then cannot be recorded, the holder gives the key up again.
+    Held(HoldKey<'a>, ReleaseKey<'a>),
     /// The pending record keeps it, in `approval_pending.json`. For
     /// reveal requests only: their answer is a decision, never a
     /// challenge response. [`emit_to`] refuses it for any other request.
@@ -445,7 +450,7 @@ pub fn emit_to(
     note_test_response_key(&rid, &response_key);
     let (stored_key, kept_key) = match custody {
         KeyCustody::Caller => (None, Some(std::sync::Arc::new(response_key))),
-        KeyCustody::Held(hold) => {
+        KeyCustody::Held(hold, _) => {
             hold(&rid, target.vault, &response_key, redeem_until).map_err(EmitError::KeyNotHeld)?;
             (None, None)
         }
@@ -473,7 +478,13 @@ pub fn emit_to(
             state: RequestState::Pending,
         });
     })
-    .map_err(|e| format!("could not record the pending request: {e}"))?;
+    .map_err(|e| {
+        // No request exists, so nothing is left holding a key for one.
+        if let KeyCustody::Held(_, release) = custody {
+            release(&rid);
+        }
+        format!("could not record the pending request: {e}")
+    })?;
     Ok(EmittedRequest {
         rid,
         link,
@@ -1524,6 +1535,14 @@ pub(crate) fn test_hold(
     Ok(())
 }
 
+/// The release half of [`test_hold`].
+#[cfg(test)]
+pub(crate) fn test_release(rid: &str) {
+    if let Some(keys) = TEST_HELD_KEYS.lock().unwrap().as_mut() {
+        keys.remove(rid);
+    }
+}
+
 #[cfg(test)]
 impl TestKeys {
     /// Whether a key is still held for the request.
@@ -2181,9 +2200,58 @@ mod tests {
             body,
             None,
             key,
-            KeyCustody::Held(&test_hold),
+            KeyCustody::Held(&test_hold, &test_release),
         )
         .unwrap()
+    }
+
+    /// A request that cannot be recorded does not exist, and the holder
+    /// of its response key gives the key up again.
+    #[test]
+    fn a_request_that_cannot_be_recorded_leaves_no_key_held() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path();
+        let (pin, _page, _passkey) = mock_page();
+        pin_approver(dir, pin, None).unwrap();
+        let peer = load_peers_pinned(dir).unwrap().remove(0);
+        // The pending store cannot be written: a directory is in its place.
+        std::fs::create_dir(dir.join("approval_pending.json")).unwrap();
+
+        let held = std::cell::RefCell::new(Vec::<String>::new());
+        let hold = |rid: &str, _: &str, _: &ResponseKey, _: u64| {
+            held.borrow_mut().push(rid.to_string());
+            Ok(())
+        };
+        let release = |rid: &str| held.borrow_mut().retain(|r| r != rid);
+
+        let challenge = [0x5fu8; 32];
+        let hex = passlane_approval::encoding::hex_encode(&challenge);
+        let key = new_response_key().unwrap();
+        let body = challenge_request_body(
+            "vault-1",
+            "default",
+            Operation::Unlock,
+            &challenge,
+            "test-user",
+            Scope::Once,
+            &key,
+        )
+        .unwrap();
+        let err = emit_to(
+            dir,
+            &peer,
+            RequestTarget::challenge("default", RequestKind::Unlock, &hex),
+            body,
+            None,
+            key,
+            KeyCustody::Held(&hold, &release),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, EmitError::Failed(m) if m.contains("could not record")),
+            "{err}"
+        );
+        assert!(held.borrow().is_empty(), "the key is given up again");
     }
 
     #[test]
@@ -2338,7 +2406,7 @@ mod tests {
                 body,
                 None,
                 key,
-                KeyCustody::Held(&test_hold),
+                KeyCustody::Held(&test_hold, &test_release),
             )
             .unwrap();
 

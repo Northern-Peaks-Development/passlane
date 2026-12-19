@@ -378,6 +378,31 @@ impl AgentClient {
         }
     }
 
+    /// Redeem a request whose response key the agent holds: create the
+    /// session its response grants and erase the key, as one step
+    /// ([`Request::RedeemResponseKey`]). [`AgentError::Server`] with
+    /// [`ErrorCode::NotFound`] when the agent holds no key for the request
+    /// — nothing was created.
+    pub fn redeem_response_key(
+        &mut self,
+        rid: &str,
+        vault: &str,
+        grant: GrantSpec,
+        scope: Scope,
+    ) -> Result<CreatedSession, AgentError> {
+        match self.call(Request::RedeemResponseKey {
+            rid: rid.to_string(),
+            vault: vault.to_string(),
+            grant,
+            scope,
+        })? {
+            Response::SessionCreated { id, expires_at } => Ok(CreatedSession { id, expires_at }),
+            other => Err(AgentError::Protocol(format!(
+                "unexpected answer: {other:?}"
+            ))),
+        }
+    }
+
     /// Revoke one session by id.
     pub fn revoke_session(&mut self, id: &str) -> Result<usize, AgentError> {
         match self.call(Request::RevokeSession { id: id.to_string() })? {
@@ -695,6 +720,16 @@ impl AgentClient {
     }
     /// Unsupported on this platform (see [`AgentClient::connect`]).
     pub fn drop_response_key(&mut self, _rid: &str) -> Result<bool, AgentError> {
+        unsupported!()
+    }
+    /// Unsupported on this platform (see [`AgentClient::connect`]).
+    pub fn redeem_response_key(
+        &mut self,
+        _rid: &str,
+        _vault: &str,
+        _grant: GrantSpec,
+        _scope: Scope,
+    ) -> Result<CreatedSession, AgentError> {
         unsupported!()
     }
     /// Unsupported on this platform (see [`AgentClient::connect`]).

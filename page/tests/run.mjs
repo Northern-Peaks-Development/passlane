@@ -209,7 +209,6 @@ if (process.argv.includes("--write-fixture")) {
     const built = await buildApprovalResponse({
       rid,
       senderKid: await hpkeMod.kid("enc", bytesOf(pagePublic)),
-      responseKid: await hpkeMod.kid("rsp", bytesOf(responseKey.public)),
       decision: "Allow",
       scope: { kind: "once" },
       response: toHex(answer),

@@ -320,7 +320,6 @@ export async function respond({
   const built = await buildApprovalResponse({
     rid: envelope.header.rid,
     senderKid: myKid,
-    responseKid: await kid("rsp", responseKey),
     decision:
       decision === "allow"
         ? "Allow"
