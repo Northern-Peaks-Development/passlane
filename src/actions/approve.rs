@@ -158,15 +158,23 @@ fn keep_in_session_agent(handoff: &ResponseHandoff<'_>) -> Result<(), String> {
                 .map(|_| ())
                 .map_err(|e| e.message)
         },
+        // The agent takes the answer and erases the request's response
+        // key as one step, and only while it still holds that key: a
+        // lock or a revocation in between leaves nothing to redeem.
         &|vault, challenge, answer, scope| {
-            crate::session_agent::create_challenge_response_session(vault, challenge, answer, scope)
-                .map(|_| ())
+            crate::session_agent::redeem_challenge_response(
+                handoff.rid,
+                vault,
+                challenge,
+                answer,
+                scope,
+            )
         },
     )
 }
 
 /// An agent that can take an answer: (vault, challenge, answer-hex, scope).
-type Hold = dyn Fn(&str, &str, &str, Scope) -> Result<(), Error>;
+type Hold<'a> = dyn Fn(&str, &str, &str, Scope) -> Result<(), Error> + 'a;
 
 /// Makes an agent reachable (starting one when allowed); `Err` explains
 /// why none could serve, and nothing has been handed over.
@@ -174,7 +182,7 @@ type Connect = dyn Fn() -> Result<(), String>;
 
 /// [`keep_in_session_agent`] with the agent injected: `connect` ensures
 /// an agent is reachable (or says why not), `hold` hands the answer over.
-fn hand_over(handoff: &ResponseHandoff<'_>, connect: &Connect, hold: &Hold) -> Result<(), String> {
+fn hand_over(handoff: &ResponseHandoff<'_>, connect: &Connect, hold: &Hold<'_>) -> Result<(), String> {
     if let Err(why) = connect() {
         return Err(format!(
             "this response (request {}…) carries the answer that {} but there is nowhere to \

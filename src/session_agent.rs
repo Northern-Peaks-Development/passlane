@@ -978,6 +978,45 @@ pub fn create_challenge_response_session(
     }
 }
 
+/// Redeem a request whose response key the agent holds: the agent takes
+/// the answer as a session and erases the key, as one step, and refuses
+/// when it no longer holds the key — then nothing is held and the caller
+/// records nothing.
+pub fn redeem_challenge_response(
+    rid: &str,
+    vault: &str,
+    challenge_hex: &str,
+    response_hex: &str,
+    scope: Scope,
+) -> Result<(), Error> {
+    let mut client = connect_or_error()?;
+    let grant = GrantSpec::ChallengeResponse {
+        challenge: SecretString::new(challenge_hex),
+        response: SecretString::new(response_hex),
+    };
+    match client.redeem_response_key(rid, vault, grant, scope) {
+        Ok(_) => Ok(()),
+        Err(AgentError::Server {
+            code: ErrorCode::TooLong,
+            message,
+        }) => Err(Error::new(&format!(
+            "{message}. Restart passlane-agent with a higher --max-session-secs if you \
+             really need a longer session (the hard cap is 28800s)."
+        ))),
+        Err(AgentError::Server {
+            code: ErrorCode::NotFound,
+            ..
+        }) => Err(Error::new(&format!(
+            "the session agent no longer holds the key of request {}…: it was locked, \
+             revoked or restarted while this response was being verified. Nothing was \
+             recorded. Run the command that asked again, and approve the new request it \
+             shows.",
+            &rid[..rid.len().min(8)]
+        ))),
+        Err(e) => Err(to_error(e)),
+    }
+}
+
 /// Hold a phone-held key's freshly pasted answer in the agent so it
 /// outlives the command that asked for it — the deposit-offer
 /// (passlane#77) for `DEPOSIT_SESSION_SECS`, or a timed-scoped approval
@@ -1068,6 +1107,10 @@ impl crate::phone_key::transport::AnswerStore for AgentAnswerStore {
         hold_response_key_with(rid, vault, key, expires_at, &|| {
             connect_or_start(session_secs)
         })
+    }
+
+    fn release_response_key(&self, rid: &str) {
+        erase_response_key_with(rid, &connect_result)
     }
 }
 

@@ -86,6 +86,11 @@ pub(crate) trait AnswerStore: Send + Sync {
         expires_at: u64,
         session_secs: u64,
     ) -> Result<(), String>;
+
+    /// Give up the key [`hold_response_key`](Self::hold_response_key)
+    /// took for `rid`: the request could not be recorded, so no response
+    /// to it will come. Stores that keep no keys have nothing to do.
+    fn release_response_key(&self, _rid: &str) {}
 }
 
 /// The session agent's held answers, minus the read. For verification
@@ -139,6 +144,10 @@ impl AnswerStore for FreshAnswerStore {
     ) -> Result<(), String> {
         self.inner
             .hold_response_key(rid, vault, key, expires_at, session_secs)
+    }
+
+    fn release_response_key(&self, rid: &str) {
+        self.inner.release_response_key(rid)
     }
 }
 
@@ -788,10 +797,11 @@ impl ResponseSource for LinkTransport {
             self.store
                 .hold_response_key(rid, vault, key, until, session_secs)
         };
+        let release = |rid: &str| self.store.release_response_key(rid);
         let custody = if self.interactive {
             KeyCustody::Caller
         } else {
-            KeyCustody::Held(&hold)
+            KeyCustody::Held(&hold, &release)
         };
         let emitted = approvals::emit_to(
             &self.dir,

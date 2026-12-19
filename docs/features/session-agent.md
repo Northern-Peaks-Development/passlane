@@ -80,8 +80,10 @@ keeps the one-time **response key** of each approval request that a
 command made without a terminal (`passlane-approval` SPEC §2; see [the
 phone-held key](phone-held-key.md#the-response-key)): the response to
 such a request comes back through `passlane approve`, which reads the
-key from the agent, opens the response with it, and has the agent erase
-it once the response is redeemed. A key is not a session — it grants
+key from the agent and opens the response with it. Redeeming is one
+step in the agent: it takes the answer as a session and erases the key
+together, and only while it still holds the key — after a lock or a
+revocation there is no key, and no session is created. A key is not a session — it grants
 nothing, `passlane sessions list` does not show it, and it opens no
 vault by itself. It is held in memory only and erased at redemption, at
 the request's redemption deadline (twice the request's lifetime, so at
@@ -153,8 +155,8 @@ The wire protocol is 4-byte big-endian length + JSON frames of
 requests/responses (`ping`, `create_session`, `get_unlock_factors`,
 `check_reveal`, `list_sessions`, `revoke_session`, `revoke_vault`,
 `revoke_all`, `lock`, `subscribe`, and `hold_response_key`,
-`get_response_key`, `drop_response_key` for the response keys of
-pending requests); see `crates/passlane-agent/src/protocol.rs`.
+`get_response_key`, `drop_response_key`, `redeem_response_key` for the
+response keys of pending requests); see `crates/passlane-agent/src/protocol.rs`.
 A client checks the agent's protocol dialect (`ping`) before trusting it
 with a session. The dialect is 4 since the response keys were added: an
 agent left running from an older passlane is refused with a message

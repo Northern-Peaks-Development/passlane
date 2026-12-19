@@ -673,6 +673,58 @@ fn dispatch(shared: &Shared, request: Request) -> Response {
     }
 
     match request {
+        Request::RedeemResponseKey {
+            rid,
+            vault,
+            grant,
+            scope,
+        } => {
+            // The key map stays locked from the check to the erasure, and
+            // a lock or a revocation erases keys before it ends sessions:
+            // either this whole step comes first and its session is ended
+            // with the others, or it finds no key and creates nothing.
+            let Ok(mut keys) = shared.response_keys.lock() else {
+                return error_response(ErrorCode::Protocol, "state mutex poisoned");
+            };
+            match keys.get(&rid) {
+                Some(held) if held.vault == vault => {}
+                Some(_) => {
+                    return error_response(
+                        ErrorCode::Invalid,
+                        "the response key of that request is held for another vault",
+                    );
+                }
+                None => {
+                    return error_response(
+                        ErrorCode::NotFound,
+                        "no response key is held for that request",
+                    );
+                }
+            }
+            let response = handle(
+                shared,
+                Request::CreateSession {
+                    vault,
+                    grant,
+                    scope,
+                },
+            );
+            if matches!(response, Response::SessionCreated { .. }) {
+                keys.remove(&rid);
+            }
+            response
+        }
+        other => handle(shared, other),
+    }
+}
+
+/// [`dispatch`] for every request that is one step on its own. It never
+/// holds the response-key map across a session change.
+fn handle(shared: &Shared, request: Request) -> Response {
+    match request {
+        Request::RedeemResponseKey { .. } => {
+            error_response(ErrorCode::Protocol, "internal: redeem is handled by dispatch")
+        }
         Request::Ping => {
             let sessions = shared.inner.lock().map(|s| s.len()).unwrap_or(0);
             Response::Pong {
@@ -1276,6 +1328,98 @@ mod tests {
             }
         ));
         assert!(shared.response_keys.lock().unwrap().is_empty());
+    }
+
+    fn redeem(shared: &Shared, rid: &str, vault: &str, scope: Scope) -> Response {
+        dispatch(
+            shared,
+            Request::RedeemResponseKey {
+                rid: rid.into(),
+                vault: vault.into(),
+                grant: GrantSpec::ChallengeResponse {
+                    challenge: crate::protocol::SecretString::new(&"11".repeat(32)),
+                    response: crate::protocol::SecretString::new(&"22".repeat(20)),
+                },
+                scope,
+            },
+        )
+    }
+
+    fn sessions(shared: &Shared) -> usize {
+        shared.inner.lock().unwrap().len()
+    }
+
+    /// Redeeming creates the session and erases the key as one step, and
+    /// only while the key is held: after a lock or a revocation there is
+    /// no key, and no session is created.
+    #[test]
+    fn redeeming_needs_the_held_key_and_erases_it_with_the_session() {
+        let shared = shared(600);
+        let rid = "aa".repeat(16);
+        let deadline = now_secs() + 600;
+
+        hold(&shared, &rid, "work", &"cd".repeat(32), deadline);
+        assert!(matches!(
+            redeem(&shared, &rid, "work", Scope::Once),
+            Response::SessionCreated { .. }
+        ));
+        assert_eq!(sessions(&shared), 1);
+        assert_eq!(held(&shared, &rid), None, "the key went with the redemption");
+        // The same request cannot be redeemed twice.
+        assert!(matches!(
+            redeem(&shared, &rid, "work", Scope::Once),
+            Response::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ));
+        assert_eq!(sessions(&shared), 1);
+
+        for clear in [
+            Request::Lock,
+            Request::RevokeAll,
+            Request::RevokeVault {
+                vault: "work".into(),
+            },
+        ] {
+            let shared = self::shared(600);
+            hold(&shared, &rid, "work", &"cd".repeat(32), deadline);
+            dispatch(&shared, clear);
+            assert!(matches!(
+                redeem(&shared, &rid, "work", Scope::Once),
+                Response::Error {
+                    code: ErrorCode::NotFound,
+                    ..
+                }
+            ));
+            assert_eq!(sessions(&shared), 0, "no session appears after the clearing");
+        }
+    }
+
+    /// A redemption that creates no session leaves the key where it was,
+    /// and a key is redeemed only for the vault it was held for.
+    #[test]
+    fn a_refused_redemption_keeps_the_key() {
+        let shared = shared(60);
+        let rid = "aa".repeat(16);
+        hold(&shared, &rid, "work", &"cd".repeat(32), now_secs() + 600);
+
+        assert!(matches!(
+            redeem(&shared, &rid, "work", Scope::Timed { seconds: 3600 }),
+            Response::Error {
+                code: ErrorCode::TooLong,
+                ..
+            }
+        ));
+        assert!(matches!(
+            redeem(&shared, &rid, "home", Scope::Once),
+            Response::Error {
+                code: ErrorCode::Invalid,
+                ..
+            }
+        ));
+        assert_eq!(sessions(&shared), 0);
+        assert!(held(&shared, &rid).is_some());
     }
 
     /// Locking, revoking everything and revoking a vault erase the keys

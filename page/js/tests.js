@@ -492,11 +492,7 @@ test("a response is never built without a response key", async () => {
     seal: hpke.hpkeSeal,
     now: 1_760_000_000,
   };
-  for (const missing of [
-    { responseKid: await hpke.kid("rsp", pub) },
-    { responseKeySec1: pub },
-    { responseKid: await hpke.kid("rsp", pub), responseKeySec1: pub.subarray(0, 33) },
-  ]) {
+  for (const missing of [{}, { responseKeySec1: pub.subarray(0, 33) }]) {
     let threw = false;
     try {
       await envelope.buildApprovalResponse({ ...base, ...missing });
@@ -505,6 +501,19 @@ test("a response is never built without a response key", async () => {
     }
     if (!threw) throw new Error("a response without its response key must not be built");
   }
+  // The recipient id is derived from the key the response is sealed to;
+  // a caller cannot name another one.
+  const built = await envelope.buildApprovalResponse({
+    ...base,
+    responseKeySec1: pub,
+    responseKid: "ffffffffffffffff",
+  });
+  eq(built.header.rkid, await hpke.kid("rsp", pub), "rkid is kid('rsp', key)");
+  eq(
+    envelope.parseEnvelope(built.framedBytes).header.rkid,
+    built.header.rkid,
+    "the framed header carries it",
+  );
 });
 
 test("seal→open roundtrip with fresh keys", async () => {
@@ -549,7 +558,6 @@ test("response envelope: framing, challenge stability, rid echo", async () => {
   const built = await envelope.buildApprovalResponse({
     rid,
     senderKid: await hpke.kid("enc", pagePub),
-    responseKid: await hpke.kid("rsp", cliPub),
     decision: "Allow",
     scope: { kind: "once" },
     responseKeySec1: cliPub,
@@ -620,7 +628,6 @@ export async function mockedApprovalResponse({
   const built = await envelope.buildApprovalResponse({
     rid,
     senderKid: await hpke.kid("enc", pagePublicSec1),
-    responseKid: await hpke.kid("rsp", responseKeySec1),
     decision,
     scope: { kind: "once" },
     responseKeySec1,
@@ -837,7 +844,6 @@ test("response envelope: an answer rides the encrypted body", async () => {
   const built = await envelope.buildApprovalResponse({
     rid,
     senderKid: await hpke.kid("enc", pagePub),
-    responseKid: await hpke.kid("rsp", cliPub),
     decision: "Allow",
     scope: { kind: "once" },
     response: answerHex,
@@ -859,7 +865,6 @@ test("response envelope: an answer rides the encrypted body", async () => {
   const bare = await envelope.buildApprovalResponse({
     rid,
     senderKid: await hpke.kid("enc", pagePub),
-    responseKid: await hpke.kid("rsp", cliPub),
     decision: "Deny",
     scope: { kind: "once" },
     responseKeySec1: cliPub,
@@ -881,7 +886,6 @@ test("response envelope: an answer rides the encrypted body", async () => {
       await envelope.buildApprovalResponse({
         rid,
         senderKid: await hpke.kid("enc", pagePub),
-        responseKid: await hpke.kid("rsp", cliPub),
         decision: "Allow",
         scope: { kind: "once" },
         response: bad,

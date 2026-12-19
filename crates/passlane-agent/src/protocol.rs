@@ -276,6 +276,23 @@ pub enum Request {
         /// The request id, 32 hex characters.
         rid: String,
     },
+    /// Redeem a request whose response key is held: create the session
+    /// its response grants and erase the key, as one step. The session is
+    /// created only while the key is still held for that request and
+    /// vault — a lock, a revocation or the deadline in between leaves no
+    /// key, and then no session — and the key is erased only when the
+    /// session was created. Answered like [`Request::CreateSession`], or
+    /// with [`ErrorCode::NotFound`] when no key is held.
+    RedeemResponseKey {
+        /// The request id, 32 hex characters.
+        rid: String,
+        /// Vault the session is for; the one the key was held for.
+        vault: String,
+        /// What the session grants.
+        grant: GrantSpec,
+        /// Once / timed, from the approval protocol.
+        scope: Scope,
+    },
 }
 
 /// Machine-readable error codes on [`Response::Error`].
