@@ -10,12 +10,17 @@ I/O, no CLI concepts: the CLI, the session agent, and — via UniFFI — the iOS
 app and the static approval page all speak this one wire format.
 
 - **Spec**: [SPEC.md](SPEC.md) — wire format, pairing, freshness, threat
-  model, and the HPKE-versus-Noise decision record.
+  model, and the decision records: HPKE versus Noise, and the one-time
+  response key every approval request carries.
 - **Crypto**: RFC 9180 HPKE (`DHKEM(P-256)` + `HKDF-SHA256` +
   `AES-256-GCM`) via [hpke-rs](https://crates.io/crates/hpke-rs); ECDSA
   P-256 sender signatures (Secure-Enclave- and WebAuthn-compatible); HKDF
-  PSK mode for pairing.
-- **Vectors**: [`vectors/v1.json`](vectors/v1.json) — regenerate with
+  PSK mode for pairing. An approval response is sealed to a one-time key
+  from its request (`ResponseKey`, `seal_response`, `open_response`) and is
+  never opened with an identity key.
+- **Version**: envelope version 2. Envelopes of any other version are
+  refused at parse; there is no fallback (SPEC §3, "Versions").
+- **Vectors**: [`vectors/v2.json`](vectors/v2.json) — regenerate with
   `cargo run --example gen-vectors`; consumed by the Swift/JS ports.
 
 ```sh

@@ -9,6 +9,16 @@
 //! answers no live request is refused — and a verified `Allow` turns the
 //! record into a **grant** the ask flow consumes to release the entry.
 //!
+//! A request's one-time **response key** (passlane-approval SPEC §2) is in
+//! this file only for a reveal request, whose response carries a decision
+//! and nothing else. The key of a request that is answered with a
+//! challenge response — the bytes that open a vault — is never written
+//! here or to any other file: it is held by the command that waits for
+//! the answer, or by the session agent, in memory (see
+//! [`crate::approvals::KeyCustody`]). A stored key is erased from the
+//! record when its response is redeemed, and by the pruning that every
+//! transaction runs once the request's redemption deadline has passed.
+//!
 //! File: `<approvals dir>/approval_pending.json`, owner-only, replaced
 //! atomically (temp file + rename). All mutations go through
 //! [`PendingStore::transaction`], which holds an exclusive lock on a
@@ -75,6 +85,39 @@ fn default_kind() -> RequestKind {
     RequestKind::Reveal
 }
 
+/// The private half of a reveal request's response key, lower-case hex,
+/// as the pending store keeps it. Never printed by `Debug`; wiped when
+/// dropped.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct StoredResponseKey(String);
+
+impl StoredResponseKey {
+    /// Wrap the scalar of `key`.
+    pub fn of(key: &passlane_approval::keys::ResponseKey) -> Self {
+        Self(passlane_approval::encoding::hex_encode(&key.secret_bytes()))
+    }
+
+    /// The key pair this scalar belongs to.
+    pub fn to_key(&self) -> Result<passlane_approval::keys::ResponseKey> {
+        let bytes = zeroize::Zeroizing::new(passlane_approval::encoding::hex_decode(&self.0)?);
+        passlane_approval::keys::ResponseKey::from_bytes(&bytes)
+    }
+}
+
+impl std::fmt::Debug for StoredResponseKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StoredResponseKey(***)")
+    }
+}
+
+impl Drop for StoredResponseKey {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.0.zeroize();
+    }
+}
+
 /// One recorded approval request and where it stands.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingRequest {
@@ -120,6 +163,12 @@ pub struct PendingRequest {
     /// from before the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holder_kid: Option<String>,
+    /// The request's response key, for a **reveal** request that is still
+    /// pending and nothing else (see the module documentation). `None`
+    /// for every request whose key is held in memory instead, and once
+    /// the key has been erased.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_key: Option<StoredResponseKey>,
     /// Where the request stands.
     pub state: RequestState,
 }
@@ -276,21 +325,25 @@ impl PendingStore {
         self.records.iter().find(|r| r.rid == rid)
     }
 
-    /// Mark a request granted. Returns false if the rid is unknown.
+    /// Mark a request granted and erase its response key. Returns false
+    /// if the rid is unknown.
     pub fn grant(&mut self, rid: &str, once: bool, until: u64) -> bool {
         let Some(record) = self.records.iter_mut().find(|r| r.rid == rid) else {
             return false;
         };
         record.state = RequestState::Granted { once, until };
+        record.response_key = None;
         true
     }
 
-    /// Mark a request denied. Returns false if the rid is unknown.
+    /// Mark a request denied and erase its response key. Returns false if
+    /// the rid is unknown.
     pub fn deny(&mut self, rid: &str) -> bool {
         let Some(record) = self.records.iter_mut().find(|r| r.rid == rid) else {
             return false;
         };
         record.state = RequestState::Denied;
+        record.response_key = None;
         true
     }
 
@@ -301,13 +354,24 @@ impl PendingStore {
             return false;
         };
         record.state = RequestState::Consumed;
+        record.response_key = None;
         true
     }
 
     /// Drop records that can no longer matter at `now`: past their
-    /// envelope expiry and (for grants) past their reuse window.
+    /// envelope expiry and (for grants) past their reuse window. A
+    /// response key goes first: it is erased as soon as its request is no
+    /// longer pending or can no longer be redeemed, even while the record
+    /// itself lives on (a timed grant).
     pub fn prune(&mut self, now: u64) {
         self.records.retain(|r| r.live_at(now));
+        for record in &mut self.records {
+            let redeemable = record.state == RequestState::Pending
+                && Policy::default().redemption_deadline(record.created, record.exp) > now;
+            if !redeemable {
+                record.response_key = None;
+            }
+        }
     }
 
     /// Consume a live grant for exactly this vault/entry-uuid/field and
@@ -369,8 +433,70 @@ mod tests {
             challenge: None,
             link: None,
             holder_kid: None,
+            response_key: None,
             state,
         }
+    }
+
+    fn a_key() -> StoredResponseKey {
+        StoredResponseKey::of(
+            &passlane_approval::keys::ResponseKey::from_bytes(&[0x42; 32]).unwrap(),
+        )
+    }
+
+    /// A stored response key is gone the moment its request is answered,
+    /// whichever way, and at the redemption deadline when it never is.
+    #[test]
+    fn a_stored_response_key_is_erased_at_redemption_and_at_the_deadline() {
+        let keyed = |rid: &str| {
+            let mut r = record(rid, "GitHub", RequestState::Pending);
+            r.response_key = Some(a_key());
+            r
+        };
+        let mut s = store(vec![keyed("a"), keyed("b"), keyed("c"), keyed("d")]);
+        assert!(s.grant("a", true, 1500));
+        assert!(s.deny("b"));
+        assert!(s.consume("c"));
+        for rid in ["a", "b", "c"] {
+            assert!(s.find(rid).unwrap().response_key.is_none(), "{rid}");
+        }
+        // Still pending, still redeemable (created 1000, exp 1300, so the
+        // deadline is 1600): the key stays through a prune...
+        s.prune(1599);
+        assert!(s.find("d").unwrap().response_key.is_some());
+        // ...and is gone with the deadline.
+        s.prune(1600);
+        assert!(s.find("d").is_none_or(|r| r.response_key.is_none()));
+
+        // A timed grant outlives its request; its key does not.
+        let mut granted = keyed("e");
+        granted.state = RequestState::Granted {
+            once: false,
+            until: 9000,
+        };
+        let mut s = store(vec![granted]);
+        s.prune(1001);
+        let record = s.find("e").expect("the grant is still live");
+        assert!(record.response_key.is_none());
+    }
+
+    #[test]
+    fn a_stored_response_key_roundtrips_and_is_never_printed() {
+        let key = passlane_approval::keys::ResponseKey::from_bytes(&[0x42; 32]).unwrap();
+        let stored = StoredResponseKey::of(&key);
+        assert_eq!(stored.to_key().unwrap().public(), key.public());
+        let mut r = record("a", "GitHub", RequestState::Pending);
+        r.response_key = Some(stored);
+        let shown = format!("{r:?}");
+        assert!(!shown.contains(&"42".repeat(32)), "{shown}");
+        let json = serde_json::to_string(&r).unwrap();
+        let back: PendingRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, r);
+        // Records written before the field existed still load.
+        let mut old = serde_json::to_value(&r).unwrap();
+        old.as_object_mut().unwrap().remove("response_key");
+        let old: PendingRequest = serde_json::from_value(old).unwrap();
+        assert!(old.response_key.is_none());
     }
 
     fn store(entries: Vec<PendingRequest>) -> PendingStore {

@@ -16,7 +16,8 @@
 //! ## Cryptographic profile
 //!
 //! - **HPKE** (RFC 9180) base mode, `DHKEM(P-256)` + `HKDF-SHA256` +
-//!   `AES-256-GCM` — one-shot public-key encryption to a pinned peer.
+//!   `AES-256-GCM` — one-shot public-key encryption to a pinned peer; an
+//!   approval response is sealed to a one-time key its request carried.
 //! - **ECDSA P-256 / SHA-256** sender signatures over the envelope
 //!   transcript; on the phone these are Secure Enclave keys gated by
 //!   biometry, on the Phase 0 page they are WebAuthn passkey assertions.
@@ -74,6 +75,10 @@
 //! assert_eq!(shown_on_phone, shown_on_terminal); // the human does this
 //!
 //! // -- an approval round-trip (link/QR transport) --
+//! // Every request carries a one-time response key; the requester keeps
+//! // the private half only until the answer is redeemed or the request's
+//! // redemption deadline passes.
+//! let response_key = ResponseKey::generate(&mut rng)?;
 //! let request = seal(&mut rng, &cli, &phone_pin, Body::ApprovalRequest {
 //!     vault_id: "v1".into(),
 //!     vault_name: "Main".into(),
@@ -81,12 +86,26 @@
 //!     requester: "anssi@macbook".into(),
 //!     scope: Scope::Once,
 //!     challenge: Some(SecretHex::from_bytes(&[0x11; 32])),
+//!     response_key: response_key.public_hex(),
 //! }, 2_000, &policy)?;
 //!
 //! // ... the envelope travels as `request.to_base64url()` ...
 //!
 //! let opened: Zeroizing<Body> = open(&phone, &[cli_pin], &request, 2_050, &policy, &mut store)?;
-//! assert_eq!(opened.message_type(), MessageType::ApprovalRequest);
+//! let Body::ApprovalRequest { response_key: sealed_to, .. } = &*opened else { unreachable!() };
+//!
+//! // The answer is sealed to the request's response key — never to the
+//! // requester's identity key — and opens only with its private half.
+//! let answer = seal_response(&mut rng, &phone, &PublicKey::from_hex(sealed_to)?,
+//!     Body::ApprovalResponse {
+//!         decision: Decision::Allow,
+//!         scope: Scope::Once,
+//!         response: Some(SecretHex::from_bytes(&[0x22; 20])),
+//!     }, &request.header().rid, 2_060, &policy)?;
+//! let answered = open_response(&response_key, &[phone_pin], &answer,
+//!     request.header().ts, request.header().exp, 2_070, &policy, &mut store)?;
+//! assert_eq!(answered.message_type(), MessageType::ApprovalResponse);
+//! drop(response_key); // erased once the answer is redeemed
 //! # Ok(())
 //! # }
 //! ```
@@ -115,11 +134,11 @@ pub use crate::error::{Error, Result};
 /// Everything worth importing in one `use`.
 pub mod prelude {
     pub use crate::envelope::{
-        Envelope, Signature, attach_webauthn_assertion, open, open_reply, seal, seal_reply,
-        seal_webauthn,
+        Envelope, Signature, attach_webauthn_assertion, open, open_response, seal, seal_reply,
+        seal_response, seal_webauthn,
     };
     pub use crate::error::{Error, Result};
-    pub use crate::keys::{IdentityKeys, PeerPin, PublicKey, WebauthnPin};
+    pub use crate::keys::{IdentityKeys, PeerPin, PublicKey, ResponseKey, WebauthnPin};
     pub use crate::message::{
         Body, Decision, DeviceInfo, Header, MessageType, Operation, Scope, SecretHex, VERSION,
         answer_challenge, generate_phone_key_secret,

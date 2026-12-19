@@ -142,10 +142,11 @@ struct ApprovalEvent<'a> {
     /// The policy that was in effect.
     policy: &'a str,
     requester: String,
-    /// The protocol approval request this event corresponds to; the body
-    /// the link transport will later carry to the approver.
+    /// The protocol approval request this event corresponds to: the body
+    /// the link transport carries to the approver, without the one-time
+    /// response key a sealed request adds to it (see [`logged`]).
     #[serde(skip_serializing_if = "Option::is_none")]
-    request: Option<Body>,
+    request: Option<serde_json::Value>,
     /// `approved` or `denied` on decisions.
     #[serde(skip_serializing_if = "Option::is_none")]
     decision: Option<&'a str>,
@@ -240,7 +241,7 @@ impl ApprovalLog {
             field,
             policy: policy.as_str(),
             requester: requester(),
-            request: Some(approval_request_body(vault, entry, field)),
+            request: logged(&approval_request_body(vault, entry, field)),
             decision: None,
             session_until: None,
         });
@@ -302,7 +303,7 @@ impl ApprovalLog {
             field: kind,
             policy: "phone-key",
             requester: requester(),
-            request: Some(request.clone()),
+            request: logged(request),
             decision: None,
             session_until: None,
         });
@@ -418,6 +419,9 @@ impl ApprovalLog {
 /// message the link transport (passlane#51) will seal and carry to the
 /// approver; the log records it so a pending request is already in its
 /// wire shape.
+///
+/// The response key is left empty: the log line is written whether or
+/// not a request is sealed, and [`logged`] drops the field either way.
 fn approval_request_body(vault: &str, entry: &str, field: &str) -> Body {
     Body::ApprovalRequest {
         vault_id: vault.to_string(),
@@ -429,7 +433,19 @@ fn approval_request_body(vault: &str, entry: &str, field: &str) -> Body {
         requester: requester(),
         scope: Scope::Once,
         challenge: None,
+        response_key: String::new(),
     }
+}
+
+/// A request body as the approval log records it: what was asked, in its
+/// wire shape, minus the request's one-time response key. The key belongs
+/// to one sealed request and says nothing about what was asked.
+fn logged(request: &Body) -> Option<serde_json::Value> {
+    let mut value = serde_json::to_value(request).ok()?;
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("response_key");
+    }
+    Some(value)
 }
 
 /// Append one line, creating the file owner-only on first use. Append

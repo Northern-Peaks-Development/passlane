@@ -29,7 +29,11 @@ after you confirm the codes match, so a substituted link or a raced-in
 blob cannot become your approver. From then on approval
 requests arrive HPKE-sealed to the ECDH key, and every answer leaves
 signed by the passkey (signature kind 2: the assertion covers the exact
-envelope bytes, SPEC §3).
+envelope bytes, SPEC §3) and sealed to the **one-time response key** its
+request carried (SPEC §2) — never to the computer's long-lived key. A
+request without a usable response key, or a link in another protocol
+version, is refused with a message that says which side to update; the
+page has no fallback to an older version's rules.
 
 The page has **no build step and no dependencies**: plain ES modules,
 WebCrypto, WebAuthn, IndexedDB. `lib.js`, `cbor.js`, `hpke.js` and
@@ -117,6 +121,14 @@ page enrollment keeps working — overridable per enrollment with `--page`
 or `$PASSLANE_APPROVAL_PAGE`. See `deploy.md` for how the canonical
 domain was provisioned and verified.
 
+## Protocol version
+
+The page speaks envelope version 2 (`VERSION` in `js/envelope.js`) and
+nothing else. It deploys versionlessly, so it has to go out together
+with the passlane release that speaks the same version: between the two,
+the side that is behind refuses the other's envelopes — safely, with an
+"update" message — and approvals do not complete.
+
 ## Testing
 
 ```
@@ -125,12 +137,14 @@ cd page && node tests/run.mjs --write-fixture  # regenerate the Rust-verified fi
 ```
 
 `tests/run.mjs` opens the envelopes in
-`../crates/passlane-approval/vectors/v1.json` with node's WebCrypto — the
+`../crates/passlane-approval/vectors/v2.json` with node's WebCrypto — the
 same primitives the browser uses — proving the DHKEM composition in
 `hpke.js` matches the Rust reference byte for byte. With
 `--write-fixture` it seals a WebAuthn-signed approval response (an ECDSA
 WebCrypto key stands in for the passkey, exactly like the Rust tests'
-mock) into `tests/fixtures/page-response-v1.json`, and drives the real
+mock) into `tests/fixtures/page-response-v2.json` — sealed, as every
+response is, to the one-time response key its request carried — and
+`tests/fixtures/page-phone-key-v2.json`, and drives the real
 `runEnrollment` ceremony into `tests/fixtures/page-enrollment-v1.json`;
 the CLI's Rust tests then open the response envelope and verify the
 enrollment blob with passlane-approval — the JS↔Rust legs of the

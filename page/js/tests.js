@@ -2,7 +2,7 @@
 // (tests/run.mjs) and in the browser (test.html). It proves the wasm-free
 // protocol layer composes DHKEM exactly as SPEC §3 specifies by opening
 // the crate's committed cross-implementation vectors
-// (crates/passlane-approval/vectors/v1.json), and by sealing envelopes
+// (crates/passlane-approval/vectors/v2.json), and by sealing envelopes
 // the Rust side opens (tests/fixtures/, verified by the CLI's Rust tests).
 
 import * as cbor from "./cbor.js";
@@ -336,7 +336,7 @@ test("vectors: key ids derive as the headers claim", async () => {
 test("vectors: envelope parses with exact header", () => {
   const c = caseByName("approval_request_unlock");
   const e = envelope.parseEnvelopeB64Url(c.envelope_base64url);
-  eq(e.version, 1, "version");
+  eq(e.version, 2, "version");
   eq(e.msgType, 3, "type");
   eq(e.sigKind, 1, "sig kind");
   for (const [k, v] of Object.entries(c.expected_header)) {
@@ -407,21 +407,113 @@ test("vectors: the page verifies the CLI's request signature", async () => {
   if (await verify(other)) throw new Error("a foreign key must not verify the request");
 });
 
-test("vectors: CLI opens the approver's response the same way", async () => {
+test("vectors: the response opens with the request's response key", async () => {
   const c = caseByName("approval_response_with_secret");
   const e = envelope.parseEnvelopeB64Url(c.envelope_base64url);
-  const recipientPub = fromHex(caseByName("approval_request_unlock").sender_pin.enc_pub);
-  const priv = await importEcdhPrivate(c.recipient.enc_secret, recipientPub);
-  const plaintext = await hpke.hpkeOpen(
-    e.enc,
-    priv,
-    recipientPub,
-    e.msgType,
-    e.aad,
-    e.ct,
-  );
+  const responsePub = fromHex(c.response_key.public);
+  eq(await hpke.kid("rsp", responsePub), c.response_key.kid, "kid('rsp', key)");
+  eq(e.header.rkid, c.response_key.kid, "the header names the response key");
+  // The request carried exactly this key.
+  eq(caseByName("approval_request_unlock").body.response_key, c.response_key.public, "request");
+  const priv = await importEcdhPrivate(c.response_key.secret, responsePub);
+  const plaintext = await hpke.hpkeOpen(e.enc, priv, responsePub, e.msgType, e.aad, e.ct);
   const body = JSON.parse(new TextDecoder().decode(plaintext));
   eq(body, c.body, "decrypted body equals the vector body");
+});
+
+test("vectors: the requester's identity key does not open the response", async () => {
+  const c = caseByName("approval_response_with_secret");
+  const e = envelope.parseEnvelopeB64Url(c.envelope_base64url);
+  const identityPub = fromHex(caseByName("approval_request_unlock").sender_pin.enc_pub);
+  const identity = await importEcdhPrivate(c.requester.enc_secret, identityPub);
+  // Both ways of trying: as the key it is, and claiming to be the
+  // response key.
+  for (const claimed of [identityPub, fromHex(c.response_key.public)]) {
+    let opened = false;
+    try {
+      await hpke.hpkeOpen(e.enc, identity, claimed, e.msgType, e.aad, e.ct);
+      opened = true;
+    } catch {
+      // expected
+    }
+    if (opened) throw new Error("the identity key must not open a response");
+  }
+});
+
+test("an envelope of another version is refused at parse", () => {
+  const c = caseByName("approval_request_unlock");
+  const bytes = fromBase64Url(c.envelope_base64url);
+  for (const other of [1, 3]) {
+    const copy = new Uint8Array(bytes);
+    copy[4] = other;
+    let error = null;
+    try {
+      envelope.parseEnvelope(copy);
+    } catch (e) {
+      error = e;
+    }
+    if (!(error instanceof envelope.UnsupportedVersionError)) {
+      throw new Error(`version ${other} must be refused as unsupported, got ${error}`);
+    }
+    eq(error.got, other, "the refused version");
+    eq(error.supported, 2, "the supported version");
+  }
+});
+
+test("a request's response key: well-formed or nothing", () => {
+  const good = caseByName("approval_request_unlock").body.response_key;
+  eq(envelope.responseKeyBytes({ response_key: good }).length, 65, "65 bytes");
+  for (const bad of [
+    undefined,
+    "",
+    good.slice(2), // short
+    good.toUpperCase(),
+    "02" + good.slice(2, 66), // compressed
+    "05" + good.slice(2), // not an uncompressed point
+    42,
+  ]) {
+    if (envelope.responseKeyBytes({ response_key: bad }) !== null) {
+      throw new Error(`a malformed response key must be refused: ${bad}`);
+    }
+  }
+  if (envelope.responseKeyBytes({}) !== null) throw new Error("a missing key is refused");
+});
+
+test("a response is never built without a response key", async () => {
+  const pair = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, [
+    "deriveBits",
+  ]);
+  const pub = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
+  const base = {
+    rid: "d13451de7160efa2b23076fd782de967",
+    senderKid: "0011223344556677",
+    decision: "Allow",
+    scope: { kind: "once" },
+    seal: hpke.hpkeSeal,
+    now: 1_760_000_000,
+  };
+  for (const missing of [{}, { responseKeySec1: pub.subarray(0, 33) }]) {
+    let threw = false;
+    try {
+      await envelope.buildApprovalResponse({ ...base, ...missing });
+    } catch {
+      threw = true;
+    }
+    if (!threw) throw new Error("a response without its response key must not be built");
+  }
+  // The recipient id is derived from the key the response is sealed to;
+  // a caller cannot name another one.
+  const built = await envelope.buildApprovalResponse({
+    ...base,
+    responseKeySec1: pub,
+    responseKid: "ffffffffffffffff",
+  });
+  eq(built.header.rkid, await hpke.kid("rsp", pub), "rkid is kid('rsp', key)");
+  eq(
+    envelope.parseEnvelope(built.framedBytes).header.rkid,
+    built.header.rkid,
+    "the framed header carries it",
+  );
 });
 
 test("seal→open roundtrip with fresh keys", async () => {
@@ -466,10 +558,9 @@ test("response envelope: framing, challenge stability, rid echo", async () => {
   const built = await envelope.buildApprovalResponse({
     rid,
     senderKid: await hpke.kid("enc", pagePub),
-    recipientKid: await hpke.kid("enc", cliPub),
     decision: "Allow",
     scope: { kind: "once" },
-    recipientPublicSec1: cliPub,
+    responseKeySec1: cliPub,
     seal: hpke.hpkeSeal,
     now: 1_760_000_000,
     ttl: 300,
@@ -518,13 +609,13 @@ test("response envelope: framing, challenge stability, rid echo", async () => {
 /**
  * Run the page side of an approval with a WebCrypto ECDSA key standing in
  * for the passkey (exactly the mock the Rust tests use). Produces the
- * final response envelope. `keys` carries the deterministic vector keys:
- * {cliPublicSec1, cliPrivateJwk? not needed — the CLI opens}.
+ * final response envelope, sealed to `responseKeySec1` — the one-time
+ * key the request carried.
  */
 export async function mockedApprovalResponse({
   pagePrivateScalarHex,
   pagePublicSec1,
-  cliPublicSec1,
+  responseKeySec1,
   rid,
   decision,
   origin,
@@ -537,10 +628,9 @@ export async function mockedApprovalResponse({
   const built = await envelope.buildApprovalResponse({
     rid,
     senderKid: await hpke.kid("enc", pagePublicSec1),
-    recipientKid: await hpke.kid("enc", cliPublicSec1),
     decision,
     scope: { kind: "once" },
-    recipientPublicSec1: cliPublicSec1,
+    responseKeySec1,
     seal: hpke.hpkeSeal,
     now,
     ttl: 300,
@@ -598,12 +688,12 @@ export async function mockedApprovalResponse({
 }
 
 test("mocked approval: JS produces a response the same JS framing accepts", async () => {
-  const cli = caseByName("approval_request_unlock").sender_pin.enc_pub; // macbook = CLI
+  const responseKey = caseByName("approval_response_with_secret").response_key.public;
   const page = caseByName("approval_response_with_secret").sender_pin.enc_pub; // iphone = page
   const out = await mockedApprovalResponse({
     pagePrivateScalarHex: caseByName("approval_response_with_secret").sender.enc_secret,
     pagePublicSec1: fromHex(page),
-    cliPublicSec1: fromHex(cli),
+    responseKeySec1: fromHex(responseKey),
     rid: "d13451de7160efa2b23076fd782de967",
     decision: "Allow",
     origin: "https://approve.passlane.test",
@@ -754,11 +844,10 @@ test("response envelope: an answer rides the encrypted body", async () => {
   const built = await envelope.buildApprovalResponse({
     rid,
     senderKid: await hpke.kid("enc", pagePub),
-    recipientKid: await hpke.kid("enc", cliPub),
     decision: "Allow",
     scope: { kind: "once" },
     response: answerHex,
-    recipientPublicSec1: cliPub,
+    responseKeySec1: cliPub,
     seal: hpke.hpkeSeal,
     now: 1_760_000_000,
     ttl: 300,
@@ -776,10 +865,9 @@ test("response envelope: an answer rides the encrypted body", async () => {
   const bare = await envelope.buildApprovalResponse({
     rid,
     senderKid: await hpke.kid("enc", pagePub),
-    recipientKid: await hpke.kid("enc", cliPub),
     decision: "Deny",
     scope: { kind: "once" },
-    recipientPublicSec1: cliPub,
+    responseKeySec1: cliPub,
     seal: hpke.hpkeSeal,
     now: 1_760_000_000,
     ttl: 300,
@@ -798,11 +886,10 @@ test("response envelope: an answer rides the encrypted body", async () => {
       await envelope.buildApprovalResponse({
         rid,
         senderKid: await hpke.kid("enc", pagePub),
-        recipientKid: await hpke.kid("enc", cliPub),
         decision: "Allow",
         scope: { kind: "once" },
         response: bad,
-        recipientPublicSec1: cliPub,
+        responseKeySec1: cliPub,
         seal: hpke.hpkeSeal,
         now: 1_760_000_000,
         ttl: 300,
@@ -818,6 +905,97 @@ test("response envelope: an answer rides the encrypted body", async () => {
 // -- the approval page's decision wiring for phone-held keys ------------------
 
 const { phoneKeyGate, challengeBytes, describeBody } = await import("./approve.js");
+
+// -- the page's answer is sealed to the request's response key ----------------
+
+test("respond: sealed to the request's response key, not to the computer's key", async () => {
+  const { respond } = await import("./approve.js");
+  const gen = () =>
+    crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+  const raw = async (pair) => new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
+  const cli = await gen(); // the computer's long-lived key, as the page pinned it
+  const oneTime = await gen(); // the key this one request carried
+  const cliPub = await raw(cli);
+  const oneTimePub = await raw(oneTime);
+  const record = {
+    rkid: "0011223344556677",
+    credentialId: new Uint8Array(8),
+    cliPublicSec1: cliPub,
+  };
+  const request = { header: { rid: "d13451de7160efa2b23076fd782de967" } };
+  const assert = async () => ({
+    authenticatorData: new Uint8Array(37).buffer,
+    clientDataJSON: utf8("{}").buffer,
+    signature: new Uint8Array(8).buffer,
+  });
+
+  for (const [decision, answerHex] of [
+    ["allow", "77".repeat(20)],
+    ["deny", "77".repeat(20)],
+  ]) {
+    const blob = await respond({
+      envelope: request,
+      record,
+      decision,
+      assert,
+      answerHex,
+      responseKey: oneTimePub,
+    });
+    const e = envelope.parseEnvelopeB64Url(blob);
+    eq(e.header.rkid, await hpke.kid("rsp", oneTimePub), "rkid names the response key");
+    eq(e.header.rid, request.header.rid, "rid echo");
+    const body = JSON.parse(
+      new TextDecoder().decode(
+        await hpke.hpkeOpen(e.enc, oneTime.privateKey, oneTimePub, 4, e.aad, e.ct),
+      ),
+    );
+    eq(body.response, decision === "allow" ? answerHex : undefined, "answer only on Allow");
+    // The computer's long-lived key opens nothing.
+    for (const claimed of [cliPub, oneTimePub]) {
+      let opened = false;
+      try {
+        await hpke.hpkeOpen(e.enc, cli.privateKey, claimed, 4, e.aad, e.ct);
+        opened = true;
+      } catch {
+        // expected
+      }
+      if (opened) throw new Error("the computer's identity key must not open the answer");
+    }
+  }
+
+  // Without the request's key there is no answer at all — no fallback
+  // to the pinned key.
+  for (const responseKey of [undefined, null, cliPub.subarray(0, 33)]) {
+    let threw = false;
+    try {
+      await respond({ envelope: request, record, decision: "allow", assert, responseKey });
+    } catch {
+      threw = true;
+    }
+    if (!threw) throw new Error("no response key, no response");
+  }
+});
+
+test("a request's response key must be a point on the curve", async () => {
+  const { usableResponseKey } = await import("./approve.js");
+  const good = caseByName("approval_request_unlock").body.response_key;
+  eq((await usableResponseKey({ response_key: good })).length, 65, "a real key");
+  // Well-formed hex that is not a curve point.
+  const offCurve = "04" + "00".repeat(31) + "01" + "00".repeat(31) + "01";
+  eq(await usableResponseKey({ response_key: offCurve }), null, "off the curve");
+  eq(await usableResponseKey({}), null, "missing");
+  eq(await usableResponseKey({ response_key: good.slice(0, 128) }), null, "short");
+});
+
+test("a link in another protocol version says which side to update", async () => {
+  const { versionMismatchMessage } = await import("./approve.js");
+  const older = versionMismatchMessage(1, 2);
+  if (!older.includes("Update passlane on the computer")) throw new Error(older);
+  if (!older.includes("Nothing was answered")) throw new Error(older);
+  const newer = versionMismatchMessage(3, 2);
+  if (!newer.includes("Reload this page")) throw new Error(newer);
+  if (!newer.includes("Nothing was answered")) throw new Error(newer);
+});
 
 test("approve page: an unlock with a held key and a challenge is approvable", () => {
   const record = { keys: { work: { key: {} } } };

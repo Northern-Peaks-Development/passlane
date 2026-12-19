@@ -16,6 +16,8 @@ import {
   assertionToJson,
   buildApprovalResponse,
   parseEnvelopeB64Url,
+  responseKeyBytes,
+  UnsupportedVersionError,
 } from "./envelope.js";
 import { hpkeOpen, hpkeSeal, kid } from "./hpke.js";
 import { getApprover, heldKey, mutateApprover } from "./keystore.js";
@@ -205,6 +207,36 @@ export function ensureResponseLabel(doc = document) {
 
 
 /**
+ * What to say about a link made in another protocol version. Nothing was
+ * decrypted and nothing is answered: which side to update is the whole
+ * message.
+ */
+export function versionMismatchMessage(got, supported) {
+  return got < supported
+    ? `This link was made by an older version of passlane on the computer (protocol ${got}; ` +
+        `this page speaks protocol ${supported}). Nothing was answered. Update passlane on ` +
+        "the computer and run the command again."
+    : `This link was made by a newer version of passlane (protocol ${got}; this page speaks ` +
+        `protocol ${supported}). Nothing was answered. Reload this page to get its current ` +
+        "version, then open the link again.";
+}
+
+/**
+ * The request's response key as bytes when it is a point on P-256, else
+ * null. WebCrypto's import is the on-curve check.
+ */
+export async function usableResponseKey(body) {
+  const bytes = responseKeyBytes(body);
+  if (!bytes) return null;
+  try {
+    await crypto.subtle.importKey("raw", bytes, { name: "ECDH", namedCurve: "P-256" }, false, []);
+  } catch {
+    return null;
+  }
+  return bytes;
+}
+
+/**
  * The challenge of a phone-held-key request, as bytes — or null when the
  * request carries none (then this device cannot answer it usefully).
  */
@@ -270,20 +302,31 @@ export function phoneKeyGate(record, body, requestTs) {
  * before the assertion is made, and it leaves this page only together
  * with a valid passkey assertion over it.
  */
-export async function respond({ envelope, record, decision, reason, assert, answerHex }) {
+export async function respond({
+  envelope,
+  record,
+  decision,
+  reason,
+  assert,
+  answerHex,
+  responseKey,
+}) {
   const myKid = record.rkid;
-  const cliKid = await kid("enc", record.cliPublicSec1);
+  // The answer — a denial too — is sealed to the one-time key the
+  // request carried, never to the computer's long-lived key.
+  if (!(responseKey instanceof Uint8Array) || responseKey.length !== 65) {
+    throw new Error("the request carries no response key; it cannot be answered");
+  }
   const built = await buildApprovalResponse({
     rid: envelope.header.rid,
     senderKid: myKid,
-    recipientKid: cliKid,
     decision:
       decision === "allow"
         ? "Allow"
         : { Deny: reason ? { reason } : {} },
     scope: { kind: "once" },
     response: answerForDecision(decision, answerHex),
-    recipientPublicSec1: record.cliPublicSec1,
+    responseKeySec1: responseKey,
     seal: hpkeSeal,
     now: nowSeconds(),
   });
@@ -399,7 +442,10 @@ async function main() {
   try {
     envelope = parseEnvelopeB64Url(fragment);
   } catch (e) {
-    $("status").textContent = `The link does not carry a valid request envelope: ${e.message}`;
+    $("status").textContent =
+      e instanceof UnsupportedVersionError
+        ? versionMismatchMessage(e.got, e.supported)
+        : `The link does not carry a valid request envelope: ${e.message}`;
     return;
   }
 
@@ -447,6 +493,16 @@ async function main() {
   }
 
   const body = JSON.parse(fromUtf8(plaintext));
+  // The answer is sealed to the request's one-time response key. A
+  // request without a usable one is not shown as something to decide:
+  // nothing this page produced for it could be opened.
+  const responseKey = await usableResponseKey(body);
+  if (!responseKey) {
+    $("status").textContent =
+      "Refused: this request carries no usable response key, so it cannot be answered. " +
+      "Update passlane on the computer and ask again.";
+    return;
+  }
   const view = describeBody(body);
   const phoneKeyRequest = isPhoneKeyOperation(body.operation);
 
@@ -621,6 +677,7 @@ async function main() {
         reason,
         assert: assertWithPasskey,
         answerHex,
+        responseKey,
       });
       // The envelope's ts was stamped when this decision started; the
       // human-present authorization has only just completed, and a

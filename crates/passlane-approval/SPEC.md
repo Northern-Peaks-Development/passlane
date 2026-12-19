@@ -1,9 +1,13 @@
-# passlane approval protocol — specification (draft 1)
+# passlane approval protocol — specification (draft 2)
 
-Status: **implementable draft** for passlane#49. The reference implementation
-is this crate; the Swift (UniFFI, passlane#44) and JavaScript (static
-approval page, passlane#51) ports must interoperate with it via
-[`vectors/v1.json`](vectors/v1.json).
+Status: **implementable draft** for passlane#49, protocol **version 2**.
+The reference implementation is this crate; the Swift (UniFFI,
+passlane#44) and JavaScript (static approval page, passlane#51) ports must
+interoperate with it via [`vectors/v2.json`](vectors/v2.json).
+
+Version 2 seals every approval response to a one-time key that its request
+carries (§2, "Response keys"). The versions do not interoperate, by rule:
+see "Versions" in §3.
 
 ## 1. Purpose and constraints
 
@@ -59,6 +63,91 @@ QR-borne secret (§5).
 Libraries: Rust uses `hpke-rs` 0.8 (Cryspen; MPL-2.0, GPL-compatible) with
 its RustCrypto backend — this crate never implements HPKE itself.
 
+### Response keys
+
+**Decision: an approval response is sealed to a one-time P-256 key that its
+request carries, and to nothing else. It is never sealed to an identity
+key.**
+
+- The requester generates a fresh key pair for every approval request (a
+  *response key*; `ResponseKey` in `src/keys.rs`) and puts the public half
+  in the request body (`response_key`, §3). The body is encrypted to the
+  approver and the whole envelope is signed by the requester, so the
+  approver knows the key came from the pinned requester, and nobody on the
+  path learns or replaces it.
+- The responder seals its `approval_response` with HPKE base mode, exactly
+  as §2 describes for every other envelope, with that public key as the
+  recipient. The response header's `rkid` is the key id of the response
+  key, `kid("rsp", key)` (§3), never the requester's identity key id.
+- The requester keeps the private half **only while the request is
+  pending**. It is erased when the response is redeemed (an approval or a
+  denial), and otherwise when the request's redemption deadline (§4)
+  passes — whichever comes first. A response that fails verification does
+  not erase it: the genuine response must still be redeemable.
+
+What this gives. The requester's identity encryption key receives the
+pairing response and nothing after it; in particular it does not open an
+approval response, the one message that can carry a vault's challenge
+response (§7). A response can be opened only with its request's one-time
+key, and only until that key is erased — which is, at the latest, the
+moment the response would be refused as too late anyway. The bytes of a
+response, kept by anyone, are of no use afterwards, whatever else they
+hold.
+
+A response is bound to its request three ways: it is sealed to a key only
+that request carried; `rid` is in the header, and so in the AEAD's
+associated data; and its decision time must fall in the request's window
+(§4).
+
+**Where the private half lives** is the requester's choice, under one rule:
+
+> The response key of a request that is answered with a challenge response
+> (`unlock`, `save`, `enroll_key`) MUST NOT be written to persistent
+> storage.
+
+The reference CLI follows it this way, and refuses to emit a request it
+could not follow it for:
+
+| Request | The response comes back… | The private half is kept… |
+|---|---|---|
+| `unlock`, `save`, `enroll_key` at a terminal | pasted at the prompt of the command that asked | in that command's memory; nothing else can redeem the response |
+| `unlock`, `save`, `enroll_key` without a terminal | through `passlane approve`, another process | in the session agent's memory (`passlane-agent`), where `passlane approve` reads it and erases it once the response is redeemed; with no agent the request is not made |
+| `reveal` | through `passlane approve`, another process | in the pending-request record (an owner-only file) — its response is a decision and carries no secret |
+
+What remains, stated plainly:
+
+- While a request is pending, its response key is in the memory of a
+  running process: the command, or the agent (which locks that memory
+  against swapping where the platform allows it, best-effort). That window
+  ends at redemption or at the deadline: at most 2 × 300 s for an unlock
+  request, 2 × 900 s for a save or an enrollment. A compromised live host
+  is out of scope (§8), as it is for the vault itself.
+- A `reveal` request's key is in a file until its response is redeemed. If
+  it never is, the key is erased by the first passlane command that
+  touches the pending store after the deadline — there is no timer. What
+  that key opens is an Allow or a Deny for one entry field.
+- Erasure is of the key material this implementation holds (zeroized
+  memory, a rewritten file). It makes no claim about copies a storage
+  medium or a backup keeps of a file's earlier contents; that is why the
+  keys that matter are never written to one.
+
+Alternatives considered, and what was chosen:
+
+- *An HPKE mode keyed by the request* (PSK mode with a per-request secret)
+  would bind the response to the request as well, but needs HPKE PSK
+  mode on every responder platform and still leaves the identity key as
+  the KEM recipient. A per-request recipient key keeps the suite, the
+  one-shot shape and base mode — each platform already seals to a P-256
+  public key — and takes the identity key out of responses entirely.
+- *HPKE base mode plus a signature is kept* for sender authentication, for
+  the reason given above (the approver's signing key is a Secure Enclave
+  or WebAuthn key).
+- *A hash of the request inside the response* is not added. The response
+  key is unique to the request and travels only inside it, so a response
+  sealed to it is already a response to that request and no other; `rid`
+  stays in the header for matching. Both points are open to an external
+  review of this draft.
+
 ## 3. Envelope wire format
 
 All integers little-endian. One envelope = one message.
@@ -66,7 +155,7 @@ All integers little-endian. One envelope = one message.
 ```text
 offset size field
 0      4    magic "PLAP"
-4      1    version (= 1)
+4      1    version (= 2)
 5      1    message type: 1 pairing_req, 2 pairing_resp, 3 approval_req,
                       4 approval_resp, 5 session_revoke
 6      1    signature kind: 0 none, 1 ECDSA-P256 DER, 2 WebAuthn ES256
@@ -83,7 +172,7 @@ offset size field
 **Header** (cleartext, deliberately compact — it rides in QR codes):
 
 ```json
-{ "v":1, "t":3, "n":"<16B nonce hex>", "ts":1732000000, "exp":1732000300,
+{ "v":2, "t":3, "n":"<16B nonce hex>", "ts":1732000000, "exp":1732000300,
   "skid":"<sender enc kid>", "rkid":"<recipient enc kid>", "rid":"<16B request id hex>" }
 ```
 
@@ -91,7 +180,10 @@ Everything sensitive (vault name, entry titles, challenges, responses) is in
 the encrypted body, never the header. A relay learns only: a message exists,
 its lifetime, and opaque key ids. `skid`/`rkid` are the first 8 bytes of
 `SHA-256("enc" ‖ public_key)` in hex — routing/pinning handles, not
-identities.
+identities. An `approval_response` is the exception for `rkid`: its
+recipient is the request's response key (§2), so its `rkid` is the first 8
+bytes of `SHA-256("rsp" ‖ response_public_key)`. A receiver refuses a
+response whose `rkid` is not that of the response key it holds for `rid`.
 
 **Body** (inside the ciphertext, JSON, `#[serde(tag="type")]`):
 `pairing_request`, `pairing_response`, `approval_request`,
@@ -99,9 +191,37 @@ identities.
 authoritative field list. Bodies wipe themselves on drop
 (`zeroize`); `Debug` prints secrets as `[redacted]`.
 
+An `approval_request` carries `response_key`: the public half of the
+request's response key (§2) as an uncompressed SEC1 point, 130 lower-case
+hex characters. It is required. A receiver refuses a request whose
+`response_key` is missing, malformed or not a point on P-256 — before
+showing it to anyone — because nothing it could answer would be readable.
+
+**Versions.** The version byte is 2 and is also the header's `v`. An
+envelope of any other version is refused when it is parsed, by every
+implementation and for every message type; nothing is negotiated and there
+is no fallback to another version's rules. So:
+
+- a responder that speaks only version 1 cannot read a version 2 request,
+  and never produces a response to one;
+- a version 2 responder refuses a version 1 request and tells its user to
+  update passlane on the computer;
+- a version 2 requester refuses a version 1 response without opening it,
+  and tells its user to update the app (or reload the approval page) and
+  approve again.
+
+On top of the version check, the identity-key functions (`seal`,
+`seal_reply`, `open`) refuse the `approval_response` type outright
+(`Error::ResponseKeyRequired`): no code path seals a response to an
+identity key or opens one with it. The CLI, the app and the approval page
+therefore have to be updated together. Pairings made before the update
+stay valid — identity keys and pins did not change, only the envelopes.
+
 **AEAD binding**: AAD = `magic ‖ version ‖ type ‖ sig_kind ‖ header_len ‖
-header`. HPKE `info` = `"passlane-approval/v1" ‖ type`. The header is
-cleartext but cannot be modified without breaking decryption.
+header`. HPKE `info` = `"passlane-approval/v1" ‖ type` — a fixed label,
+the same in protocol version 2 (the version is bound through the AAD).
+The header is cleartext but cannot be modified without breaking
+decryption.
 
 **Signatures** cover the entire prefix through the ciphertext (AAD ‖ `enc_len
 ‖ enc ‖ ct_len ‖ ct`), including the signature-kind byte. ECDSA nonces are
@@ -151,6 +271,11 @@ characters, comfortably inside QR capacity and URL fragments.
   refuses a second redemption of the same `rid` on top of that.
 - `rid`: request id; a response for a request must echo it (the CLI matches
   pending requests by `rid` before accepting an approval).
+- The request's **response key** (§2) lives exactly as long as the request
+  is redeemable: its private half is erased when the response is redeemed
+  and, failing that, at the redemption deadline `request.ts + 2 ×
+  (request.exp - request.ts)`. After that no response to the request can
+  be opened, in time or not.
 - Request TTLs: 300 s for repeated asks (agent reveals), 900 s for the
   single-shot human ceremonies (`enroll_key`, `save`), whose round trip
   includes printing a recovery sheet and finding a terminal. The
@@ -274,13 +399,17 @@ CLI                                              Phone / page
 ---                                              ------------
 pair: QR(secret, pubs) ─── scan, confirm code ──> pin CLI
       <──────── pairing_response (HPKE, signed) ── pin phone
-open: approval_request{ Unlock, challenge }
+open: make a one-time response key (k, K)
+      approval_request{ Unlock, challenge, response_key = K }
       ── QR/link fragment ──────────────────────> display, Face ID
       <─ approval_response{ response = HMAC-SHA1(secret, challenge) } ─
-derive composite key with the response
+         (HPKE-sealed to K)
+open it with k, erase k; derive composite key with the response
 ```
 
-The response crosses only inside the HPKE ciphertext. Sessions
+The response crosses only inside an HPKE ciphertext that the request's
+one-time key opens (§2); `k` is held in memory only and is gone once the
+response is redeemed or can no longer be. Sessions
 (`Scope::Timed`, passlane#54) let one approval serve until expiry while the
 vault's challenge is unchanged (it rotates on save).
 
@@ -331,6 +460,7 @@ cancelled assertion discards the sealed envelope.
 | Relay/chat/link host | read, drop, delay, replay envelopes | sees opaque bytes; replays rejected (§4); drops = DoS only |
 | Malicious page host (post-app) | serves its own JS on the domain | cannot decrypt (fragment never sent; keys pinned at enrollment); origin pinning fails closed |
 | Stolen Mac, locked vault | full disk + memory of a dead process | no factors; unlock requires the phone's approval |
+| The computer's stored keys and files, at any later time | the identity keys, the pending store, any envelope that was ever relayed | approval responses do not open: each was sealed to a one-time key that was erased at redemption or at its deadline, and the ones that carry a challenge response never had their key in a file (§2) |
 | Compromised Mac (live) | anything | **out of scope** — the CLI holds decrypted vault data by design; approvals defend entry *access*, not a rooted host |
 | Phone thief | the device and its biometrics | `biometryCurrentSet` invalidation + recovery sheet re-import (PLAN §9) |
 | QR swap at enrollment | attacker's QR in place of the CLI's | confirmation-code mismatch — pairing aborts |
@@ -344,9 +474,12 @@ approval screen; BLE adds it in v1.1).
 
 ## 9. Test vectors
 
-[`vectors/v1.json`](vectors/v1.json) — fixed keys, exact envelope bytes, and
-expected bodies for: an unlock request with challenge, a response carrying
-the HMAC secret, and a PSK pairing request with its confirmation code.
+[`vectors/v2.json`](vectors/v2.json) — fixed keys, exact envelope bytes, and
+expected bodies for: an unlock request with challenge and response key, the
+response to it carrying the HMAC answer, and a PSK pairing request with its
+confirmation code. The response case gives the response key
+(`response_key.secret`, `.public`, `.kid`), the window of the request it
+answers, and the requester's identity keys, which must **not** open it.
 Regenerate with `cargo run --example gen-vectors`. Cross-implementation
 tests (Swift, JS) open these exact envelopes — no shared code required.
 
@@ -355,6 +488,10 @@ tests (Swift, JS) open these exact envelopes — no shared code required.
 - `#![forbid(unsafe_code)]`; zeroize on keys, bodies, and HPKE secrets.
 - `open()` order: version → freshness → sender pinning → signature →
   AEAD → body consistency → replay record (never before verification).
+  `open_response()` runs the same order with the request's response key as
+  the recipient and the decision-time rules of §4 for freshness; it is the
+  only function that opens an `approval_response`.
+- A `ResponseKey` zeroizes its scalar on drop and prints nothing of it.
 - Decode limits (header 4 KiB, enc 1 KiB, ct 1 MiB) cap hostile allocations.
 - All randomness enters through caller-provided RNGs; no hidden global state.
 - `rand` 0.8 at the API boundary (matches the CLI); p256 0.14 shares one

@@ -144,6 +144,12 @@ fn paired(now: u64) -> Paired {
     }
 }
 
+/// The response key of every request these tests seal: the CLI's
+/// one-time key, fixed here so a test can hold its private half.
+fn response_key() -> passlane_approval::keys::ResponseKey {
+    passlane_approval::keys::ResponseKey::from_bytes(&[0x51; 32]).unwrap()
+}
+
 /// A sealed approval request from the CLI to the phone, in link form.
 fn unlock_request(paired: &Paired, now: u64) -> String {
     let policy = Policy::default();
@@ -158,6 +164,7 @@ fn unlock_request(paired: &Paired, now: u64) -> String {
             requester: "anssi@mbp".into(),
             scope: Scope::Once,
             challenge: Some(SecretHex::from_bytes(&CHALLENGE)),
+            response_key: response_key().public_hex(),
         },
         now,
         &policy,
@@ -341,6 +348,8 @@ fn a_request_opens_and_a_decision_round_trips() {
     assert_eq!(view.sent_at, NOW);
     assert_eq!(view.expires_at, NOW + Policy::default().ttl_secs);
     assert!(!view.request_id.is_empty());
+    // The key the decision must be sealed to: the request's own.
+    assert_eq!(view.response_key, response_key().public().to_vec());
 
     // The request's challenge comes out as a zeroized secret.
     let challenge = opened.challenge().expect("Unlock carries a challenge");
@@ -354,7 +363,7 @@ fn a_request_opens_and_a_decision_round_trips() {
 
     let response = approval_seal_decision(
         paired.phone.clone(),
-        paired.cli_pin.clone(),
+        view.response_key.clone(),
         ApprovalDecision::Allow,
         ApprovalScope::Once,
         Some(answer.clone()),
@@ -365,13 +374,26 @@ fn a_request_opens_and_a_decision_round_trips() {
     .unwrap();
     assert!(!response.contains('='));
 
-    // The CLI redeems it the way the CLI does: open_reply against the
-    // request's window.
+    // The CLI redeems it the way the CLI does: with the request's
+    // response key, against the request's window.
     let response = envelope::Envelope::from_base64url(&response).unwrap();
     assert_eq!(response.header().rid, view.request_id);
+    assert_eq!(response.header().rkid, response_key().kid());
+    // The CLI's identity key is not a recipient of the decision.
+    assert!(matches!(
+        envelope::open(
+            &paired.cli,
+            std::slice::from_ref(&paired.phone_pin),
+            &response,
+            NOW + 30,
+            &Policy::default(),
+            &mut InMemoryNonceStore::default(),
+        ),
+        Err(passlane_approval::Error::ResponseKeyRequired)
+    ));
     let mut store = InMemoryNonceStore::default();
-    let body = envelope::open_reply(
-        &paired.cli,
+    let body = envelope::open_response(
+        &response_key(),
         std::slice::from_ref(&paired.phone_pin),
         &response,
         NOW,
@@ -419,7 +441,7 @@ fn a_denial_round_trips_with_its_reason() {
 
     let response = approval_seal_decision(
         paired.phone.clone(),
-        paired.cli_pin.clone(),
+        opened.view().response_key,
         ApprovalDecision::Deny {
             reason: Some("not now".to_string()),
         },
@@ -432,8 +454,8 @@ fn a_denial_round_trips_with_its_reason() {
     .unwrap();
 
     let response = envelope::Envelope::from_base64url(&response).unwrap();
-    let body = envelope::open_reply(
-        &paired.cli,
+    let body = envelope::open_response(
+        &response_key(),
         std::slice::from_ref(&paired.phone_pin),
         &response,
         NOW,

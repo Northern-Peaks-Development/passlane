@@ -34,7 +34,9 @@ use super::sheet::looks_like_sheet_secret;
 use super::{Answer, AnswerGrant, AnswerOrigin, PhoneRequest, ResponseError, ResponseSource};
 use crate::approvals::display::{self, DisplayOptions, Qr};
 use crate::approvals::pending::{PendingStore, RequestKind, RequestState};
-use crate::approvals::{self, ApproveOutcome, Disposition, EmittedRequest, RequestTarget};
+use crate::approvals::{
+    self, ApproveOutcome, Disposition, EmittedRequest, KeyCustody, RequestTarget,
+};
 
 /// How often a waiting command looks for its answer.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -68,6 +70,27 @@ pub(crate) trait AnswerStore: Send + Sync {
         answer_hex: &str,
         secs: u32,
     ) -> Result<u64, String>;
+
+    /// Keep the one-time response key of a request this command is about
+    /// to emit, in memory that outlives the command, until the request's
+    /// redemption deadline `expires_at` (unix seconds): what lets
+    /// `passlane approve` open the answer when there is no terminal to
+    /// paste it at. Starts an agent when none is running and that is
+    /// allowed, sized for a session of `session_secs`. `Err` explains
+    /// why the key is not held; the request is then not emitted.
+    fn hold_response_key(
+        &self,
+        rid: &str,
+        vault: &str,
+        key: &passlane_approval::keys::ResponseKey,
+        expires_at: u64,
+        session_secs: u64,
+    ) -> Result<(), String>;
+
+    /// Give up the key [`hold_response_key`](Self::hold_response_key)
+    /// took for `rid`: the request could not be recorded, so no response
+    /// to it will come. Stores that keep no keys have nothing to do.
+    fn release_response_key(&self, _rid: &str) {}
 }
 
 /// The session agent's held answers, minus the read. For verification
@@ -109,6 +132,22 @@ impl AnswerStore for FreshAnswerStore {
         secs: u32,
     ) -> Result<u64, String> {
         self.inner.deposit(vault, challenge_hex, answer_hex, secs)
+    }
+
+    fn hold_response_key(
+        &self,
+        rid: &str,
+        vault: &str,
+        key: &passlane_approval::keys::ResponseKey,
+        expires_at: u64,
+        session_secs: u64,
+    ) -> Result<(), String> {
+        self.inner
+            .hold_response_key(rid, vault, key, expires_at, session_secs)
+    }
+
+    fn release_response_key(&self, rid: &str) {
+        self.inner.release_response_key(rid)
     }
 }
 
@@ -735,6 +774,14 @@ impl ResponseSource for LinkTransport {
             _ => (passlane_approval::message::Scope::Once, None),
         };
         let kind = RequestKind::from_operation(&request.operation);
+        // The request's one-time response key (passlane-approval SPEC
+        // §2): the answer is sealed to it and opens with nothing else.
+        // It is never written to a file. At a terminal this command
+        // keeps it and takes the answer at its own prompt; without one
+        // the answer comes back through `passlane approve`, another
+        // process, so the session agent keeps the key in memory — and
+        // when no agent can, no request is made.
+        let response_key = approvals::new_response_key().map_err(ResponseError::Unavailable)?;
         let body = approvals::challenge_request_body(
             &request.vault_id,
             &request.vault_name,
@@ -742,20 +789,40 @@ impl ResponseSource for LinkTransport {
             &request.challenge,
             &self.requester,
             scope,
+            &response_key,
         )
         .map_err(ResponseError::Unavailable)?;
+        let session_secs = u64::from(requested_timed.unwrap_or(0));
+        let hold = |rid: &str, vault: &str, key: &passlane_approval::keys::ResponseKey, until: u64| {
+            self.store
+                .hold_response_key(rid, vault, key, until, session_secs)
+        };
+        let release = |rid: &str| self.store.release_response_key(rid);
+        let custody = if self.interactive {
+            KeyCustody::Caller
+        } else {
+            KeyCustody::Held(&hold, &release)
+        };
         let emitted = approvals::emit_to(
             &self.dir,
             &self.holder,
             RequestTarget::challenge(&request.vault_name, kind, &challenge_hex),
             body.clone(),
             requested_timed,
+            response_key,
+            custody,
         )
-        .map_err(|e| {
-            ResponseError::Unavailable(format!(
+        .map_err(|e| match e {
+            approvals::EmitError::KeyNotHeld(why) => {
+                // An open that ends here is the command's own error: the
+                // unlock chain must not ask again with its next source.
+                super::note_approval_left_pending();
+                ResponseError::Unavailable(nowhere_to_answer(request, &why))
+            }
+            approvals::EmitError::Failed(e) => ResponseError::Unavailable(format!(
                 "could not ask the holder of vault '{}': {e}",
                 request.vault_name
-            ))
+            )),
         })?;
         self.log
             .log_challenge_request(&emitted.rid, &request.vault_name, kind.label(), &body);
@@ -850,11 +917,9 @@ impl ResponseSource for LinkTransport {
                 // phone again with the next source's (passlane#120).
                 _ => {
                     super::note_approval_left_pending();
-                    Err(ResponseError::Unavailable(format!(
-                        "{}{}",
+                    Err(ResponseError::Unavailable(
                         self.relay_guidance(request, &emitted, qr_drawn),
-                        self.no_agent_note()
-                    )))
+                    ))
                 }
             }
         };
@@ -1050,14 +1115,21 @@ impl LinkTransport {
         // The scope rides along: it is the approver's choice of how far
         // the answer may reach (passlane#94).
         let handed = std::cell::RefCell::new(None);
-        let verified =
-            approvals::verify_response(&self.dir, &blob, Disposition::ConsumeNow, &|handoff| {
+        // It opens with the response key this command kept for the
+        // request, and with nothing else.
+        let verified = approvals::verify_response(
+            &self.dir,
+            &blob,
+            Disposition::ConsumeNow,
+            &approvals::CallersKey(emitted),
+            &|handoff| {
                 *handed.borrow_mut() = Some((
                     Zeroizing::new(handoff.response.to_vec()),
                     handoff.scope,
                 ));
                 Ok(())
-            });
+            },
+        );
         match verified {
             Ok(verified) => match verified.outcome {
                 ApproveOutcome::Allowed { until, .. } => {
@@ -1153,27 +1225,6 @@ impl LinkTransport {
         emitted: &EmittedRequest,
         qr_drawn: bool,
     ) -> Result<Answer, ResponseError> {
-        if !self.store.is_running() {
-            // What cannot exit and be re-run, and why: the seed the
-            // request answers only exists during this command's own
-            // write, so an approval given to it dies with it. Approving
-            // would lead nowhere, so the message does not ask for it.
-            let (what, when) = match request.operation {
-                Operation::Save => ("Saving", "during the save"),
-                // EnrollKey is the only other operation that gets here.
-                _ => ("Creating the key", "during the re-key write"),
-            };
-            return Err(ResponseError::Unavailable(format!(
-                "{} There is no terminal to paste the approval response at and the session \
-                 agent is not running, so the response has nowhere to go. {what} needs a \
-                 response to a seed that only exists {when}, so this command cannot exit and \
-                 be re-run, and this request can no longer be answered: start \
-                 'passlane-agent' (see docs/features/session-agent.md), then run the command \
-                 again and approve the request it prints with 'passlane approve --response' \
-                 — or run it in an interactive terminal.",
-                need(request, emitted),
-            )));
-        }
         // The one copy of the guidance for a command that waits: nothing
         // else on stderr says what the link on stdout is for.
         let until = clock_time(emitted.redeem_until, &chrono::Local)
@@ -1212,6 +1263,17 @@ impl LinkTransport {
                 return Err(ResponseError::Denied(
                     "the approver denied the request".into(),
                 ));
+            }
+            // The request's response key is in the agent's memory and
+            // nowhere else: without the agent no response to this request
+            // can be opened any more, so the wait is over.
+            if !self.store.is_running() {
+                return Err(ResponseError::Unavailable(format!(
+                    "the session agent stopped while this command waited for request {}…, and \
+                     the request's one-time response key went with it: a response to it can \
+                     no longer be opened. Run the command again to ask again.",
+                    short(&emitted.rid)
+                )));
             }
             if Instant::now() >= deadline {
                 return Err(ResponseError::Unavailable(format!(
@@ -1257,18 +1319,25 @@ impl LinkTransport {
         )
     }
 
-    /// What a command that exits adds when no session agent is running:
-    /// `passlane approve --response` would have nowhere to put the
-    /// answer.
-    fn no_agent_note(&self) -> &'static str {
-        if self.store.is_running() {
-            ""
-        } else {
-            " The session agent is not running, so there is nowhere to keep that answer: \
-             start 'passlane-agent', or run this command in an interactive terminal and \
-             paste the response at its prompt."
-        }
-    }
+}
+
+/// Why no request was made: there is no terminal to take the answer at,
+/// and nothing that could keep the request's response key for `passlane
+/// approve` to open the answer with. `why` is the holder's own reason.
+fn nowhere_to_answer(request: &PhoneRequest, why: &str) -> String {
+    let vault = &request.vault_name;
+    let what = match request.operation {
+        Operation::Unlock => format!("Vault '{vault}' needs its phone-held key to open."),
+        Operation::Save => format!("Vault '{vault}' needs its phone-held key to save."),
+        Operation::EnrollKey => format!("Creating the key for vault '{vault}' needs an approval."),
+        Operation::Reveal { .. } => format!("Vault '{vault}' needs an approval."),
+    };
+    format!(
+        "{what} There is no terminal here to paste the approval response at, so the response \
+         would come back through 'passlane approve' — and until then the session agent has to \
+         keep the request's one-time response key, in memory. {why} No request was made: run \
+         this command again once the agent runs, or run it in an interactive terminal."
+    )
 }
 
 /// The first sentence of the no-terminal guidance: which vault needs
@@ -1452,6 +1521,17 @@ pub(crate) mod tests {
             );
             Ok(crate::approvals::now_secs() + secs as u64)
         }
+
+        fn hold_response_key(
+            &self,
+            rid: &str,
+            vault: &str,
+            key: &passlane_approval::keys::ResponseKey,
+            expires_at: u64,
+            _session_secs: u64,
+        ) -> Result<(), String> {
+            crate::approvals::test_hold(rid, vault, key, expires_at)
+        }
     }
 
     /// A session agent that is not running.
@@ -1478,6 +1558,18 @@ pub(crate) mod tests {
             _secs: u32,
         ) -> Result<u64, String> {
             Err("the session agent is not running".into())
+        }
+
+        fn hold_response_key(
+            &self,
+            rid: &str,
+            vault: &str,
+            key: &passlane_approval::keys::ResponseKey,
+            expires_at: u64,
+            _session_secs: u64,
+        ) -> Result<(), String> {
+            let _ = (rid, vault, key, expires_at);
+            Err(crate::session_agent::not_running_error().message)
         }
     }
 
@@ -2653,7 +2745,8 @@ pub(crate) mod tests {
                 Qr::Off,
             ),
         ] {
-            let mut rig = Rig::new(false, false, pasting(|_, _| None));
+            // (An agent is running: without one no request is made.)
+            let mut rig = Rig::new(false, true, pasting(|_, _| None));
             rig.transport.options = options;
             rig.transport.holder.webauthn = None;
             *rig.terminal.qr.lock().unwrap() = qr.clone();
@@ -2738,7 +2831,7 @@ pub(crate) mod tests {
     fn a_headless_run_never_touches_the_clipboard() {
         // No terminal, no person: the link is stdout, for an agent to
         // relay — the clipboard is not the CLI's to write.
-        let rig = Rig::new(false, false, pasting(|_, _| None));
+        let rig = Rig::new(false, true, pasting(|_, _| None));
         rig.ask(Operation::Unlock).unwrap_err();
         assert!(
             rig.terminal().copied_links().is_empty(),
@@ -2928,6 +3021,20 @@ pub(crate) mod tests {
             )
             .map_err(|e| e.message)
         }
+
+        fn hold_response_key(
+            &self,
+            rid: &str,
+            vault: &str,
+            key: &passlane_approval::keys::ResponseKey,
+            expires_at: u64,
+            _session_secs: u64,
+        ) -> Result<(), String> {
+            let socket = self.socket.clone();
+            crate::session_agent::hold_response_key_with(rid, vault, key, expires_at, &|| {
+                serve_on(&socket)
+            })
+        }
     }
 
     /// Bind an in-process agent on `socket` and return a client to it —
@@ -3074,6 +3181,18 @@ pub(crate) mod tests {
                 &move |_| Err(Error::new(&why)),
             )
             .map_err(|e| e.message)
+        }
+
+        fn hold_response_key(
+            &self,
+            rid: &str,
+            vault: &str,
+            key: &passlane_approval::keys::ResponseKey,
+            expires_at: u64,
+            _session_secs: u64,
+        ) -> Result<(), String> {
+            let _ = (rid, vault, key, expires_at);
+            Err(self.0.clone())
         }
     }
 
@@ -3248,7 +3367,7 @@ pub(crate) mod tests {
     /// same run carries no advice, and nothing is copied.
     #[test]
     fn a_run_without_a_terminal_gets_no_advice() {
-        let rig = Rig::new(false, false, pasting(|_, _| None));
+        let rig = Rig::new(false, true, pasting(|_, _| None));
         // An open without a terminal exits with guidance, every time.
         assert!(rig.ask(Operation::Unlock).is_err());
         assert!(rig.ask(Operation::Unlock).is_err());
@@ -3362,6 +3481,7 @@ pub(crate) mod tests {
             envelope: String::new(),
             exp: now - 301,
             redeem_until: now - 1,
+            response_key: None,
         };
         let err = rig
             .transport
@@ -3457,14 +3577,24 @@ pub(crate) mod tests {
             "one prompt per command, no retry"
         );
         // The refusal happened before verification, so it spent nothing:
-        // the abandoned request is still pending, and its response still
-        // verifies for whoever asks under that rid again.
+        // the abandoned request is still pending. Its response opens
+        // with the key the command that asked kept, and with nothing
+        // else — that command is gone, so nobody else can redeem it.
         assert_eq!(pending[0].state, RequestState::Pending, "{message}");
-        let redeemed = approvals::verify_response(&rig.dir, &blob, Disposition::Grant, &|_| Ok(()));
-        assert!(
-            redeemed.is_ok(),
-            "the wrong-pasted blob is still redeemable: {redeemed:?}"
+        let redeemed = approvals::verify_response(
+            &rig.dir,
+            &blob,
+            Disposition::Grant,
+            &crate::approvals::TestKeys,
+            &|_| Ok(()),
         );
+        assert!(
+            redeemed
+                .as_ref()
+                .is_err_and(|e| e.contains("no response key is held")),
+            "{redeemed:?}"
+        );
+        assert_eq!(rig.pending()[0].state, RequestState::Pending);
     }
 
     #[test]
@@ -3562,7 +3692,7 @@ pub(crate) mod tests {
 
     #[test]
     fn non_interactive_open_prints_the_link_and_explains_the_relay() {
-        let rig = Rig::new(false, false, pasting(|_, _| None));
+        let rig = Rig::new(false, true, pasting(|_, _| None));
         let err = rig.ask(Operation::Unlock).unwrap_err();
         let ResponseError::Unavailable(message) = &err else {
             panic!("{err:?}")
@@ -3574,10 +3704,6 @@ pub(crate) mod tests {
             "{message}"
         );
         assert!(message.contains("re-run this command"), "{message}");
-        assert!(
-            message.contains("session agent is not running"),
-            "no agent: the owner is told what that means: {message}"
-        );
         // The whole guidance, once (design section 10.9), in the words
         // of the approval block: the rig's holder is the approval page,
         // and its terminal draws the QR code.
@@ -3587,13 +3713,13 @@ pub(crate) mod tests {
             &format!(
                 "Vault 'work' needs its phone-held key to open (request {rid}…). The link is \
                  on stdout and in the QR code above: open it and approve on the approval page, \
-                 then run 'passlane approve --response <response>' and re-run this command. \
-                 The session agent is \
-                 not running, so there is nowhere to keep that answer: start 'passlane-agent', \
-                 or run this command in an interactive terminal and paste the response at its \
-                 prompt."
+                 then run 'passlane approve --response <response>' and re-run this command."
             )
         );
+        // The request's response key is where 'passlane approve' finds
+        // it — the agent's memory — and in no file.
+        assert!(crate::approvals::TestKeys::holds(&pending[0].rid));
+        assert!(pending[0].response_key.is_none());
         // The chain is told that this refusal is a pending approval, not
         // factors that failed. Reading it clears it.
         assert!(crate::phone_key::take_approval_left_pending());
@@ -3690,7 +3816,7 @@ pub(crate) mod tests {
             reacting(|keys, dir, agent, shown| {
                 let blob = page_answer(keys, shown, Some(ANSWER));
                 let verified =
-                    approvals::verify_response(dir, &blob, Disposition::Grant, &|handoff| {
+                    approvals::verify_response(dir, &blob, Disposition::Grant, &crate::approvals::TestKeys, &|handoff| {
                         assert_eq!(handoff.kind, RequestKind::Save);
                         assert_eq!(handoff.response, ANSWER);
                         agent.deposit("work", handoff.challenge.unwrap(), ANSWER);
@@ -3747,7 +3873,7 @@ pub(crate) mod tests {
             true,
             reacting(|keys, dir, agent, shown| {
                 let blob = page_answer(keys, shown, Some(ANSWER));
-                approvals::verify_response(dir, &blob, Disposition::Grant, &|handoff| {
+                approvals::verify_response(dir, &blob, Disposition::Grant, &crate::approvals::TestKeys, &|handoff| {
                     assert_eq!(handoff.kind, RequestKind::EnrollKey);
                     agent.deposit("work", handoff.challenge.unwrap(), ANSWER);
                     Ok(())
@@ -3784,37 +3910,34 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn non_interactive_enrollment_without_an_agent_says_why_it_cannot_wait() {
-        // No terminal and no agent: the request is emitted and shown, but
-        // the answer would have nowhere to go — the command refuses to
-        // wait for a timeout and says what it needs instead.
+    fn non_interactive_enrollment_without_an_agent_makes_no_request() {
+        // No terminal and no agent: the response could only come back
+        // through 'passlane approve', and nothing could keep the key it
+        // opens with until then. No request is made, and the command
+        // says what it needs.
         let rig = Rig::new(false, false, pasting(|_, _| None));
         let err = rig.ask(Operation::EnrollKey).unwrap_err();
         let ResponseError::Unavailable(message) = &err else {
             panic!("{err:?}")
         };
         assert!(
-            message.contains("only exists during the re-key write"),
+            message.starts_with(
+                "Creating the key for vault 'work' needs an approval. There is no terminal"
+            ),
             "{message}"
         );
-        assert!(message.contains("'passlane-agent'"), "{message}");
-        assert!(message.contains("interactive terminal"), "{message}");
-        assert!(
-            !message.contains("re-run this command"),
-            "the enrollment cannot resume; the guidance must not say to re-run: {message}"
-        );
-        // Said once: the agent and the terminal are each named one time.
+        assert!(message.contains("No request was made"), "{message}");
+        // Said once: the agent and the terminal are each named one time
+        // as something to do.
         assert_eq!(message.matches("'passlane-agent'").count(), 1, "{message}");
         assert_eq!(
             message.matches("interactive terminal").count(),
             1,
             "{message}"
         );
-        assert!(
-            rig.terminal().notes().is_empty(),
-            "the error is the only copy"
-        );
-        assert_eq!(rig.terminal().shown().len(), 1, "the link is still shown");
+        assert!(rig.terminal().notes().is_empty(), "the error is the only copy");
+        assert!(rig.terminal().shown().is_empty(), "nothing is shown");
+        assert!(rig.pending().is_empty(), "nothing is pending");
     }
 
     #[test]
@@ -3843,34 +3966,68 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn non_interactive_save_without_an_agent_says_why_it_cannot_wait() {
-        let rig = Rig::new(false, false, pasting(|_, _| None));
-        let err = rig.ask(Operation::Save).unwrap_err();
-        let ResponseError::Unavailable(message) = &err else {
-            panic!("{err:?}")
-        };
-        assert!(message.contains("only exists during the save"), "{message}");
-        assert!(message.contains("'passlane-agent'"), "{message}");
-        assert!(message.contains("interactive terminal"), "{message}");
-        let rid = &rig.pending()[0].rid[..8];
-        assert_eq!(
-            message,
-            &format!(
-                "Vault 'work' needs its phone-held key to save (request {rid}…). There is no \
-                 terminal to paste the approval response at and the session agent is not \
-                 running, so the response has nowhere to go. Saving needs a response to a seed \
-                 that only exists during the save, so this command cannot exit and be re-run, \
-                 and this request can no longer be answered: start 'passlane-agent' (see \
-                 docs/features/session-agent.md), then run the command again and approve the \
-                 request it prints with 'passlane approve --response' — or run it in an \
-                 interactive terminal."
-            )
+    fn non_interactive_requests_without_an_agent_are_not_made() {
+        for (operation, what) in [
+            (
+                Operation::Unlock,
+                "Vault 'work' needs its phone-held key to open.",
+            ),
+            (
+                Operation::Save,
+                "Vault 'work' needs its phone-held key to save.",
+            ),
+        ] {
+            let rig = Rig::new(false, false, pasting(|_, _| None));
+            let err = rig.ask(operation).unwrap_err();
+            let ResponseError::Unavailable(message) = &err else {
+                panic!("{err:?}")
+            };
+            assert_eq!(
+                message,
+                &format!(
+                    "{what} There is no terminal here to paste the approval response at, so \
+                     the response would come back through 'passlane approve' — and until then \
+                     the session agent has to keep the request's one-time response key, in \
+                     memory. The passlane session agent is not running. Start it with \
+                     'passlane-agent' (see docs/features/session-agent.md for autostart \
+                     setup), then try again. No request was made: run this command again once \
+                     the agent runs, or run it in an interactive terminal."
+                )
+            );
+            // The unlock chain is told that the command ends here: it
+            // must not go on to its next source and ask again.
+            assert!(crate::phone_key::take_approval_left_pending());
+            assert!(rig.terminal().notes().is_empty(), "the error is the only copy");
+            assert!(rig.terminal().shown().is_empty(), "no link, no QR code");
+            assert!(rig.pending().is_empty(), "nothing is pending");
+            let log = std::fs::read_to_string(&rig.log_path).unwrap_or_default();
+            assert!(
+                !log.contains("\"request\""),
+                "nothing was asked, nothing is logged as asked: {log}"
+            );
+        }
+    }
+
+    /// The interactive request's key stays with the command: nothing
+    /// else holds it, and it is in no file.
+    #[test]
+    fn interactive_the_response_key_never_leaves_the_command() {
+        let rig = Rig::new(
+            true,
+            true,
+            pasting(|keys, shown| {
+                // While the command waits at its prompt: nothing was
+                // handed to the agent, nothing is in the pending store.
+                assert!(!crate::approvals::TestKeys::holds(&shown.rid));
+                Some(page_answer(keys, shown, Some(ANSWER)))
+            }),
         );
-        assert!(
-            rig.terminal().notes().is_empty(),
-            "the error is the only copy"
-        );
-        assert_eq!(rig.terminal().shown().len(), 1, "the link is still shown");
+        let answer = rig.ask(Operation::Unlock).unwrap();
+        assert_eq!(answer.response.as_slice(), ANSWER);
+        let pending = rig.pending();
+        assert!(pending.iter().all(|record| record.response_key.is_none()));
+        let stored = std::fs::read_to_string(rig.dir.join("approval_pending.json")).unwrap();
+        assert!(!stored.contains("response_key"), "{stored}");
     }
 
     #[test]
@@ -3950,6 +4107,17 @@ pub(crate) mod tests {
             secs: u32,
         ) -> Result<u64, String> {
             AnswerStore::deposit(&*self.inner, vault, challenge_hex, answer_hex, secs)
+        }
+
+        fn hold_response_key(
+            &self,
+            rid: &str,
+            vault: &str,
+            key: &passlane_approval::keys::ResponseKey,
+            expires_at: u64,
+            _session_secs: u64,
+        ) -> Result<(), String> {
+            crate::approvals::test_hold(rid, vault, key, expires_at)
         }
     }
 
@@ -4190,6 +4358,17 @@ pub(crate) mod tests {
             _secs: u32,
         ) -> Result<u64, String> {
             Err("session of 900s exceeds this agent's cap of 300s".into())
+        }
+
+        fn hold_response_key(
+            &self,
+            rid: &str,
+            vault: &str,
+            key: &passlane_approval::keys::ResponseKey,
+            expires_at: u64,
+            _session_secs: u64,
+        ) -> Result<(), String> {
+            crate::approvals::test_hold(rid, vault, key, expires_at)
         }
     }
 

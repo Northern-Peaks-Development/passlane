@@ -24,7 +24,14 @@
 //! # reusable window instead of once — the CLI holds the answer as a
 //! # session for exactly this many seconds.
 //! cargo run --example sim-app -- answer '<approve.html#… link>' --timed 900 --state sim.json
+//!
+//! # Refuse a request instead, or answer an agent's reveal request (an
+//! # Allow or a Deny; it carries no challenge and gets no answer bytes).
+//! cargo run --example sim-app -- answer '<approve.html#… link>' --deny --state sim.json
 //! ```
+//!
+//! Every answer is sealed to the one-time response key the request
+//! carried (passlane-approval SPEC §2), as the app's is.
 //!
 //! State (`--state`, default `.sim-app-state.json` in the cwd): the
 //! app's protocol identity (raw secrets, hex), the CLI it paired with,
@@ -55,12 +62,14 @@ fn main() {
     // The approval screen's timed choice (passlane#94): the granted
     // reuse window, in seconds. `None` approves once, as ever.
     let mut timed_secs = None;
+    let mut deny = false;
     let mut rest = args.into_iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "pair" | "answer" => command = Some(arg),
             "--state" => state_path = PathBuf::from(rest.next().expect("--state needs a path")),
             "--scan-back" => scan_back = true,
+            "--deny" => deny = true,
             "--timed" => {
                 timed_secs = Some(
                     rest.next()
@@ -74,19 +83,21 @@ fn main() {
     }
     let (Some(command), Some(link)) = (command, link) else {
         eprintln!(
-            "usage: sim-app pair|answer <link> [--state <file>] [--scan-back] [--timed <secs>]\n\n\
+            "usage: sim-app pair|answer <link> [--state <file>] [--scan-back] [--timed <secs>] \
+             [--deny]\n\n\
              pair   <pair.html#s=…&e=… link>   pair with the CLI that printed it\n\
              answer <approve.html#… link>     answer an approval request\n\
              --state <file>  state file (default .sim-app-state.json)\n\
              --scan-back     the recovery sheet was printed and read back from a copy\n\
-             --timed <secs>  approve for a reusable window (once, if omitted)"
+             --timed <secs>  approve for a reusable window (once, if omitted)\n\
+             --deny          refuse the request"
         );
         std::process::exit(2);
     };
     let mut state = State::load(&state_path);
     let result = match command.as_str() {
         "pair" => pair(&link, &mut state, &state_path),
-        "answer" => answer(&link, &mut state, &state_path, scan_back, timed_secs),
+        "answer" => answer(&link, &mut state, &state_path, scan_back, timed_secs, deny),
         _ => unreachable!(),
     };
     if let Err(e) = result {
@@ -336,6 +347,7 @@ fn answer(
     state_path: &Path,
     scan_back: bool,
     timed_secs: Option<u32>,
+    deny: bool,
 ) -> Result<(), String> {
     if state.enc_secret.is_empty() {
         return Err("not paired yet: run 'sim-app pair <link>' first".into());
@@ -360,11 +372,58 @@ fn answer(
         vault_name,
         operation,
         challenge,
+        response_key,
         ..
     } = &*body
     else {
         return Err("not an approval request".into());
     };
+    // The answer is sealed to the one-time key the request carried, and
+    // to nothing else.
+    let response_key = passlane_approval::encoding::hex_decode(response_key)
+        .and_then(|bytes| PublicKey::from_bytes(&bytes))
+        .map_err(|e| format!("the request's response key is unusable: {e}"))?;
+    let seal = |decision: Decision, scope: Scope, response: Option<SecretHex>| {
+        passlane_approval::envelope::seal_response(
+            &mut OsRng,
+            &app,
+            &response_key,
+            Body::ApprovalResponse {
+                decision,
+                scope,
+                response,
+            },
+            &request.header().rid,
+            now_secs(),
+            &policy,
+        )
+        .map(|envelope| envelope.to_base64url())
+        .map_err(|e| format!("could not seal the response: {e}"))
+    };
+    if deny {
+        println!(
+            "Denied ({} for vault '{}') — paste this back, or 'passlane approve --response':\n{}",
+            describe(operation),
+            vault_name,
+            seal(
+                Decision::Deny {
+                    reason: Some("denied on the simulator".into())
+                },
+                Scope::Once,
+                None
+            )?
+        );
+        return Ok(());
+    }
+    if let Operation::Reveal { entry, field } = operation {
+        // An agent's reveal request: a decision, and no answer bytes.
+        println!(
+            "Approved (reveal the {field} of '{entry}' in vault '{vault_name}', once) — \
+             'passlane approve --response':\n{}",
+            seal(Decision::Allow, Scope::Once, None)?
+        );
+        return Ok(());
+    }
     let challenge = challenge
         .as_ref()
         .and_then(|c| c.as_bytes().ok())
@@ -445,20 +504,11 @@ fn answer(
         None => Scope::Once,
         Some(seconds) => Scope::Timed { seconds },
     };
-    let response = passlane_approval::envelope::seal_reply(
-        &mut OsRng,
-        &app,
-        &cli_pin,
-        Body::ApprovalResponse {
-            decision: Decision::Allow,
-            scope,
-            response: Some(SecretHex::from_bytes(&answer)),
-        },
-        &request.header().rid,
-        now_secs(),
-        &policy,
-    )
-    .map_err(|e| format!("could not seal the response: {e}"))?;
+    let response = seal(
+        Decision::Allow,
+        scope,
+        Some(SecretHex::from_bytes(&answer)),
+    )?;
     println!(
         "Answered ({} for vault '{}', {}) — paste this back, or 'passlane approve --response':\n{}",
         describe(operation),
@@ -467,7 +517,7 @@ fn answer(
             Scope::Once => "once".into(),
             Scope::Timed { seconds } => format!("reusable for {seconds}s"),
         },
-        response.to_base64url()
+        response
     );
     if created_sheet {
         // The enrolled key is kept for the vault's later save/unlock

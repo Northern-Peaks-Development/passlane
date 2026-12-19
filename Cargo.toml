@@ -98,3 +98,7 @@ tempfile = "3.24.0"
 # versions as passlane-approval's, so the workspace unifies.
 hmac = "0.12"
 sha1 = "0.10"
+# The phone-held-key tests read an approval response's ciphertext with
+# the HPKE library itself, to show which key opens it and which do not.
+# Same version and features as passlane-approval's.
+hpke-rs = { version = "0.8", default-features = false, features = ["rustcrypto", "std"] }

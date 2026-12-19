@@ -7,7 +7,7 @@
 // *labeling* (RFC 9180 §4: LabeledExtract / LabeledExpand) around them.
 //
 // Cross-implementation correctness is enforced by
-// crates/passlane-approval/vectors/v1.json (see tests/run.mjs).
+// crates/passlane-approval/vectors/v2.json (see tests/run.mjs).
 
 import { concat, sha256, u16be, utf8 } from "./lib.js";
 
@@ -110,7 +110,8 @@ export async function kemSeal(recipientPublicSec1) {
 
 /**
  * HPKE `info` for passlane: "passlane-approval/v1" || message type
- * (SPEC §3 — binds the schedule to the message type byte).
+ * (SPEC §3 — binds the schedule to the message type byte). The string is
+ * a fixed label; it did not change with envelope version 2.
  */
 function infoFor(msgType) {
   return concat(utf8("passlane-approval/v1"), new Uint8Array([msgType]));

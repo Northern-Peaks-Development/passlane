@@ -802,6 +802,93 @@ fn stopping_the_agent_closes_open_connections() {
     }
 }
 
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn no_key(result: Result<Zeroizing<String>, AgentError>) -> bool {
+    matches!(
+        result,
+        Err(AgentError::Server {
+            code: ErrorCode::NotFound,
+            ..
+        })
+    )
+}
+
+/// A pending request's response key over the real socket: held, read
+/// without being spent, erased on request, and by a lock.
+#[test]
+fn response_keys_are_held_read_and_erased() {
+    let agent = RunningAgent::start();
+    let mut client = agent.client();
+    let (rid, other) = ("ab".repeat(16), "cd".repeat(16));
+    let key = "5a".repeat(32);
+    let deadline = unix_now() + 600;
+
+    client
+        .hold_response_key(&rid, "work", &key, deadline)
+        .unwrap();
+    // Another connection — another process, as `passlane approve` is —
+    // reads it, as often as it needs to.
+    for _ in 0..2 {
+        assert_eq!(*agent.client().response_key(&rid).unwrap(), key);
+    }
+    assert!(no_key(client.response_key(&other)));
+    // It is no session: nothing lists it, nothing serves it as a factor.
+    assert!(client.list_sessions().unwrap().is_empty());
+    assert!(client.get_unlock_factors("work").is_err());
+
+    assert!(client.drop_response_key(&rid).unwrap());
+    assert!(no_key(client.response_key(&rid)));
+    assert!(!client.drop_response_key(&rid).unwrap());
+
+    // A lock erases what is still held.
+    client
+        .hold_response_key(&rid, "work", &key, deadline)
+        .unwrap();
+    client
+        .hold_response_key(&other, "home", &key, deadline)
+        .unwrap();
+    client.lock().unwrap();
+    assert!(no_key(client.response_key(&rid)));
+    assert!(no_key(client.response_key(&other)));
+    agent.stop();
+}
+
+/// A response key is gone at its request's redemption deadline — the
+/// sweep erases it — whether or not anything asked in the meantime.
+#[test]
+fn a_response_key_is_gone_at_its_deadline() {
+    let agent = RunningAgent::start();
+    let mut client = agent.client();
+    let rid = "ab".repeat(16);
+    let deadline = unix_now() + 2;
+    client
+        .hold_response_key(&rid, "work", &"5a".repeat(32), deadline)
+        .unwrap();
+    assert!(client.response_key(&rid).is_ok());
+
+    let give_up = Instant::now() + Duration::from_secs(10);
+    while unix_now() <= deadline {
+        assert!(Instant::now() < give_up);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(no_key(client.response_key(&rid)));
+    // And a deadline that has passed is not accepted at all.
+    assert!(matches!(
+        client.hold_response_key(&rid, "work", &"5a".repeat(32), unix_now()),
+        Err(AgentError::Server {
+            code: ErrorCode::Expired,
+            ..
+        })
+    ));
+    agent.stop();
+}
+
 #[test]
 fn key_material_never_reaches_disk() {
     let dir = tempfile::tempdir().unwrap();
@@ -827,8 +914,19 @@ fn key_material_never_reaches_disk() {
     // canary is a random hex string rather than a spelled-out word.
     let canary_answer = format!("deadbeef{:032x}", uuid::Uuid::new_v4().as_u128());
     assert_eq!(canary_answer.len(), 40);
+    // A pending request's response key: 64 hex characters.
+    let canary_key = format!(
+        "{:032x}{:032x}",
+        uuid::Uuid::new_v4().as_u128(),
+        0xc0ffee_u128
+    );
+    assert_eq!(canary_key.len(), 64);
     {
         let mut client = AgentClient::connect(&socket).unwrap();
+        client
+            .hold_response_key(&"ab".repeat(16), "work", &canary_key, unix_now() + 300)
+            .unwrap();
+        assert_eq!(*client.response_key(&"ab".repeat(16)).unwrap(), canary_key);
         client
             .create_session(
                 "work",
@@ -886,7 +984,13 @@ fn key_material_never_reaches_disk() {
     for root in [dir.path(), home.path()] {
         assert_no_canary(
             root,
-            &[&canary_pw, &canary_entry, &canary_secret, &canary_answer],
+            &[
+                &canary_pw,
+                &canary_entry,
+                &canary_secret,
+                &canary_answer,
+                &canary_key,
+            ],
         );
     }
 }

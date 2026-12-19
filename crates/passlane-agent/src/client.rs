@@ -327,6 +327,82 @@ impl AgentClient {
         }
     }
 
+    /// Hand the agent the one-time response key of a pending approval
+    /// request (the private scalar, lower-case hex), to be held in memory
+    /// until [`AgentClient::drop_response_key`], `expires_at` (the
+    /// request's redemption deadline), a lock, or shutdown.
+    pub fn hold_response_key(
+        &mut self,
+        rid: &str,
+        vault: &str,
+        key_hex: &str,
+        expires_at: u64,
+    ) -> Result<(), AgentError> {
+        match self.call(Request::HoldResponseKey {
+            rid: rid.to_string(),
+            vault: vault.to_string(),
+            key: crate::protocol::SecretString::new(key_hex),
+            expires_at,
+        })? {
+            Response::ResponseKeyHeld => Ok(()),
+            other => Err(AgentError::Protocol(format!(
+                "unexpected answer: {other:?}"
+            ))),
+        }
+    }
+
+    /// The response key held for a request (lower-case hex). The agent
+    /// keeps holding it; erase it with [`AgentClient::drop_response_key`]
+    /// once the response is redeemed.
+    pub fn response_key(&mut self, rid: &str) -> Result<Zeroizing<String>, AgentError> {
+        match self.call(Request::GetResponseKey {
+            rid: rid.to_string(),
+        })? {
+            Response::ResponseKey { key } => Ok(key.into_inner()),
+            other => Err(AgentError::Protocol(format!(
+                "unexpected answer: {other:?}"
+            ))),
+        }
+    }
+
+    /// Erase the response key held for a request. `Ok(false)` when none
+    /// was held (already erased, or expired).
+    pub fn drop_response_key(&mut self, rid: &str) -> Result<bool, AgentError> {
+        match self.call(Request::DropResponseKey {
+            rid: rid.to_string(),
+        })? {
+            Response::ResponseKeyDropped { existed } => Ok(existed),
+            other => Err(AgentError::Protocol(format!(
+                "unexpected answer: {other:?}"
+            ))),
+        }
+    }
+
+    /// Redeem a request whose response key the agent holds: create the
+    /// session its response grants and erase the key, as one step
+    /// ([`Request::RedeemResponseKey`]). [`AgentError::Server`] with
+    /// [`ErrorCode::NotFound`] when the agent holds no key for the request
+    /// — nothing was created.
+    pub fn redeem_response_key(
+        &mut self,
+        rid: &str,
+        vault: &str,
+        grant: GrantSpec,
+        scope: Scope,
+    ) -> Result<CreatedSession, AgentError> {
+        match self.call(Request::RedeemResponseKey {
+            rid: rid.to_string(),
+            vault: vault.to_string(),
+            grant,
+            scope,
+        })? {
+            Response::SessionCreated { id, expires_at } => Ok(CreatedSession { id, expires_at }),
+            other => Err(AgentError::Protocol(format!(
+                "unexpected answer: {other:?}"
+            ))),
+        }
+    }
+
     /// Revoke one session by id.
     pub fn revoke_session(&mut self, id: &str) -> Result<usize, AgentError> {
         match self.call(Request::RevokeSession { id: id.to_string() })? {
@@ -626,6 +702,34 @@ impl AgentClient {
     }
     /// Unsupported on this platform (see [`AgentClient::connect`]).
     pub fn list_sessions(&mut self) -> Result<Vec<SessionInfo>, AgentError> {
+        unsupported!()
+    }
+    /// Unsupported on this platform (see [`AgentClient::connect`]).
+    pub fn hold_response_key(
+        &mut self,
+        _rid: &str,
+        _vault: &str,
+        _key_hex: &str,
+        _expires_at: u64,
+    ) -> Result<(), AgentError> {
+        unsupported!()
+    }
+    /// Unsupported on this platform (see [`AgentClient::connect`]).
+    pub fn response_key(&mut self, _rid: &str) -> Result<Zeroizing<String>, AgentError> {
+        unsupported!()
+    }
+    /// Unsupported on this platform (see [`AgentClient::connect`]).
+    pub fn drop_response_key(&mut self, _rid: &str) -> Result<bool, AgentError> {
+        unsupported!()
+    }
+    /// Unsupported on this platform (see [`AgentClient::connect`]).
+    pub fn redeem_response_key(
+        &mut self,
+        _rid: &str,
+        _vault: &str,
+        _grant: GrantSpec,
+        _scope: Scope,
+    ) -> Result<CreatedSession, AgentError> {
         unsupported!()
     }
     /// Unsupported on this platform (see [`AgentClient::connect`]).

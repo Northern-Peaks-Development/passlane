@@ -978,6 +978,45 @@ pub fn create_challenge_response_session(
     }
 }
 
+/// Redeem a request whose response key the agent holds: the agent takes
+/// the answer as a session and erases the key, as one step, and refuses
+/// when it no longer holds the key — then nothing is held and the caller
+/// records nothing.
+pub fn redeem_challenge_response(
+    rid: &str,
+    vault: &str,
+    challenge_hex: &str,
+    response_hex: &str,
+    scope: Scope,
+) -> Result<(), Error> {
+    let mut client = connect_or_error()?;
+    let grant = GrantSpec::ChallengeResponse {
+        challenge: SecretString::new(challenge_hex),
+        response: SecretString::new(response_hex),
+    };
+    match client.redeem_response_key(rid, vault, grant, scope) {
+        Ok(_) => Ok(()),
+        Err(AgentError::Server {
+            code: ErrorCode::TooLong,
+            message,
+        }) => Err(Error::new(&format!(
+            "{message}. Restart passlane-agent with a higher --max-session-secs if you \
+             really need a longer session (the hard cap is 28800s)."
+        ))),
+        Err(AgentError::Server {
+            code: ErrorCode::NotFound,
+            ..
+        }) => Err(Error::new(&format!(
+            "the session agent no longer holds the key of request {}…: it was locked, \
+             revoked or restarted while this response was being verified. Nothing was \
+             recorded. Run the command that asked again, and approve the new request it \
+             shows.",
+            &rid[..rid.len().min(8)]
+        ))),
+        Err(e) => Err(to_error(e)),
+    }
+}
+
 /// Hold a phone-held key's freshly pasted answer in the agent so it
 /// outlives the command that asked for it — the deposit-offer
 /// (passlane#77) for `DEPOSIT_SESSION_SECS`, or a timed-scoped approval
@@ -1055,6 +1094,134 @@ impl crate::phone_key::transport::AnswerStore for AgentAnswerStore {
         secs: u32,
     ) -> Result<u64, String> {
         deposit_answer_session(vault, challenge_hex, answer_hex, secs).map_err(|e| e.message)
+    }
+
+    fn hold_response_key(
+        &self,
+        rid: &str,
+        vault: &str,
+        key: &passlane_approval::keys::ResponseKey,
+        expires_at: u64,
+        session_secs: u64,
+    ) -> Result<(), String> {
+        hold_response_key_with(rid, vault, key, expires_at, &|| {
+            connect_or_start(session_secs)
+        })
+    }
+
+    fn release_response_key(&self, rid: &str) {
+        erase_response_key_with(rid, &connect_result)
+    }
+}
+
+/// Hand the agent the one-time response key of a request about to be
+/// emitted (memory only, until `expires_at`), with the connect step
+/// injected for the tests.
+pub(crate) fn hold_response_key_with(
+    rid: &str,
+    vault: &str,
+    key: &passlane_approval::keys::ResponseKey,
+    expires_at: u64,
+    connect: &dyn Fn() -> Result<AgentClient, Error>,
+) -> Result<(), String> {
+    let mut client = connect().map_err(|e| e.message)?;
+    // Zeroized: the scalar in the clear, on its way to the agent's own
+    // locked buffer.
+    let key_hex = Zeroizing::new(passlane_approval::encoding::hex_encode(&key.secret_bytes()));
+    client
+        .hold_response_key(rid, vault, &key_hex, expires_at)
+        .map_err(|e| to_error(e).message)
+}
+
+/// The session agent as the keeper of pending requests' response keys:
+/// where `passlane approve` finds the key an answer opens with, and
+/// erases it once the answer is redeemed.
+pub(crate) struct AgentResponseKeys;
+
+impl crate::approvals::ResponseKeys for AgentResponseKeys {
+    fn key(
+        &self,
+        rid: &str,
+    ) -> Result<std::sync::Arc<passlane_approval::keys::ResponseKey>, String> {
+        response_key_with(rid, &connect_result)
+    }
+
+    fn erase(&self, rid: &str) {
+        erase_response_key_with(rid, &connect_result)
+    }
+}
+
+/// [`AgentResponseKeys::key`] with the connect step injected.
+pub(crate) fn response_key_with(
+    rid: &str,
+    connect: &dyn Fn() -> Result<AgentClient, AgentError>,
+) -> Result<std::sync::Arc<passlane_approval::keys::ResponseKey>, String> {
+    let short = &rid[..rid.len().min(8)];
+    let rerun = "Run the command that asked again, and approve the new request it shows.";
+    let mut client = match connect() {
+        Ok(client) => client,
+        // No agent — absent, or named by the environment and not served:
+        // either way the key, if the agent had it, went with it.
+        Err(AgentError::NotRunning(_) | AgentError::NotListening(_)) => {
+            return Err(format!(
+                "this response (request {short}…) cannot be opened: the key it opens with was \
+                 kept in memory only, by the session agent or by the command that asked, and \
+                 the session agent is not running. If the command that asked is waiting at a \
+                 prompt, paste the response there. Otherwise the key is gone: {}",
+                lower_first(rerun)
+            ));
+        }
+        Err(e) => return Err(to_error(e).message),
+    };
+    match client.response_key(rid) {
+        Ok(hex) => {
+            let bytes = Zeroizing::new(
+                passlane_approval::encoding::hex_decode(&hex)
+                    .map_err(|e| format!("the session agent returned a malformed key: {e}"))?,
+            );
+            passlane_approval::keys::ResponseKey::from_bytes(&bytes)
+                .map(std::sync::Arc::new)
+                .map_err(|e| format!("the session agent returned a malformed key: {e}"))
+        }
+        Err(AgentError::Server {
+            code: ErrorCode::NotFound | ErrorCode::Invalid,
+            ..
+        }) => Err(format!(
+            "this response (request {short}…) cannot be opened: the session agent holds no key \
+             for that request. The key is kept in memory only: it is gone once the response \
+             was used, the request ran out of time, or the agent was locked or restarted — and \
+             when the command that asked is waiting at a prompt, the key is with that command: \
+             paste the response there. {rerun}"
+        )),
+        Err(e) => Err(to_error(e).message),
+    }
+}
+
+fn lower_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_lowercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// [`AgentResponseKeys::erase`] with the connect step injected. The
+/// answer is already redeemed, so a failure is a warning: the agent
+/// erases the key itself at the request's deadline.
+pub(crate) fn erase_response_key_with(
+    rid: &str,
+    connect: &dyn Fn() -> Result<AgentClient, AgentError>,
+) {
+    let result = connect().and_then(|mut client| client.drop_response_key(rid));
+    match result {
+        // No agent, no key.
+        Ok(_) | Err(AgentError::NotRunning(_) | AgentError::NotListening(_)) => {}
+        Err(e) => eprintln!(
+            "Warning: the session agent did not confirm erasing the key of request {}…: {e}. \
+             It erases the key itself when the request runs out of time; 'passlane lock --all' \
+             erases it now.",
+            &rid[..rid.len().min(8)]
+        ),
     }
 }
 

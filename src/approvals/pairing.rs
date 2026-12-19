@@ -508,15 +508,19 @@ pub(crate) mod tests {
                 &mut InMemoryNonceStore::default(),
             )
             .ok()?;
-            assert!(
-                matches!(&*body, Body::ApprovalRequest { .. }),
-                "what the app opened is an approval request"
-            );
+            let Body::ApprovalRequest { response_key, .. } = &*body else {
+                panic!("what the app opened is an approval request");
+            };
+            // The app seals its answer to the key the request carries.
+            let response_key = passlane_approval::keys::PublicKey::from_bytes(
+                &passlane_approval::encoding::hex_decode(response_key).unwrap(),
+            )
+            .unwrap();
             Some(
-                passlane_approval::envelope::seal_reply(
+                passlane_approval::envelope::seal_response(
                     &mut OsRng,
                     &self.keys,
-                    &Self::cli_pin(cli),
+                    &response_key,
                     Body::ApprovalResponse {
                         decision: Decision::Allow,
                         scope: Scope::Once,
@@ -751,6 +755,7 @@ pub(crate) mod tests {
             dir.path(),
             &blob,
             super::super::Disposition::Grant,
+            &crate::approvals::TestKeys,
             &|_| Ok(()),
         )
         .expect("the app's answer verifies against the pin");
