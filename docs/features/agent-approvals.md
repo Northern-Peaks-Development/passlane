@@ -130,6 +130,37 @@ the CLI's protocol identity (`approval_identity.json`), pinned approvers
 pending requests (`approval_pending.json`). See
 `crates/passlane-approval/SPEC.md` for the protocol itself.
 
+**Where the identity's private keys are.** The protocol identity is two
+long-lived private keys. On macOS they are in the **login keychain**
+(service `passlane_approval_identity`, the account is the identity's
+key id), and `approval_identity.json` holds the two public keys only.
+An identity file made by an earlier passlane, which holds the private
+keys, is moved the first time a command needs the identity: the keys
+are written to the keychain, read back and compared, and only then is
+the file replaced by its public form; one line on stderr says so, and
+later runs change nothing. If the keychain cannot take them, the
+command stops with the reason and the file is left as it was.
+
+- **Linux and Windows:** this build has no keychain store there, so the
+  private keys stay in `approval_identity.json`, readable by the owner
+  only (mode 0600) — a plain file, protected by the file system's
+  permissions and whatever encrypts the disk, and by nothing else.
+- **Choosing the file on macOS:** `PASSLANE_APPROVAL_IDENTITY_STORE=file`
+  keeps (or moves) the private keys in the file, for a computer without
+  a usable keychain — a headless login, a scratch `HOME`. The variable
+  names where the keys live, and passlane moves them there: set it and
+  run `passlane approvals list` to take an identity out of the
+  keychain, for example before copying the approval state to another
+  computer; unset it there and the next command moves the keys into
+  that computer's keychain.
+- **Without a terminal** a keychain read waits at most five seconds.
+  macOS may ask for permission in a dialog — after passlane was
+  upgraded, for instance — and nobody answers one from a script: the
+  command then ends with an error that says to run a passlane command
+  at a terminal once and allow the access.
+- `PASSLANE_APPROVAL_KEYCHAIN_SERVICE` names another keychain service,
+  for tests.
+
 1. An agent requests an `ask` entry through an agent-facing path. The CLI
    does not reveal. Two earlier approvals can cover it, in this order:
 
@@ -166,11 +197,18 @@ pending requests (`approval_pending.json`). See
    no secret. (The key of a request that opens or saves a vault is never
    written to a file; see [the phone-held
    key](phone-held-key.md#the-response-key).)
-4. `passlane approve --response '<blob>'` (or `--response @file`; or,
-   at a terminal, plain `passlane approve`, which asks for the response
-   at a prompt that does not echo it on Unix builds — the blob then
-   never passes through the shell's line editor or history; a Windows
-   build prompts with the echoing line editor)
+4. `passlane approve` takes the response without it ever being a
+   command-line argument. At a terminal it asks for the response at a
+   prompt that does not echo it on Unix builds — the response then
+   never passes through the shell's line editor or history (a Windows
+   build prompts with the echoing line editor). Without a terminal it
+   reads the response from standard input: `passlane approve --response
+   -`, a bare `--response`, or plain `passlane approve`, as in
+   `pbpaste | passlane approve`. `--response @file` reads it from a
+   file and removes the file once read (a file that cannot be removed
+   is a warning). `--response '<response>'`, the response itself as the
+   argument, still works and is **deprecated**: it prints a notice, and
+   will be removed. The command
    verifies the reply — pinned keys, replay store, and the reply's
    request id must match a pending request — and releases it: an `Allow`
    becomes a **single-use grant** for exactly that entry and field.

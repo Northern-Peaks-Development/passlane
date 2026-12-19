@@ -818,7 +818,8 @@ where
                         Err(Error::new(&format!(
                             "Entry '{}' needs owner approval (agent=ask). Approval request {} has \
                              been emitted: scan the QR or relay the link to the approver, approve \
-                             it on the page, then run 'passlane approve --response <blob-from-the-page>' \
+                             it on the page, then give the response to 'passlane approve' (paste it at its \
+                             prompt, or pipe it in) \
                              and re-run this command to receive the {}. The request is recorded in \
                              the approval log ({}).",
                             entry,
@@ -1437,7 +1438,7 @@ mod tests {
         );
         let err = result.expect_err("ask must still withhold until approved");
         assert!(
-            err.message.contains("passlane approve --response"),
+            err.message.contains("give the response to 'passlane approve'"),
             "{}",
             err.message
         );
@@ -1472,7 +1473,7 @@ mod tests {
         )
         .expect_err("still withheld before the approval");
         assert!(
-            err.message.contains("passlane approve --response"),
+            err.message.contains("give the response to 'passlane approve'"),
             "{}",
             err.message
         );

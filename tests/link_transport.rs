@@ -336,10 +336,13 @@ impl Scratch {
     /// subprocess also gets a scratch `HOME`: approval-only commands must
     /// not touch the developer's real `~/.passlane` (legacy migration,
     /// completion-cache refresh) or their keychain.
-    fn run(&self, args: &[&str]) -> std::process::Output {
-        Command::new(env!("CARGO_BIN_EXE_passlane"))
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_passlane"));
+        command
             .args(args)
             .env("HOME", self.keeper.path().join("home"))
+            // The identity stays in the scratch directory, never in a keychain.
+            .env("PASSLANE_APPROVAL_IDENTITY_STORE", "file")
             .env("PASSLANE_APPROVALS_DIR", &self.dir)
             // No agent but one a test starts: the socket a command would
             // discover is looked for in the scratch directory, never in the
@@ -351,9 +354,34 @@ impl Scratch {
             .env(
                 "PASSLANE_APPROVAL_LOG",
                 self.dir.join("approvals.log").to_string_lossy().as_ref(),
-            )
+            );
+        command
+    }
+
+    /// Run the CLI with no terminal and nothing on standard input.
+    fn run(&self, args: &[&str]) -> std::process::Output {
+        self.command(args)
+            .stdin(std::process::Stdio::null())
             .output()
             .expect("the passlane binary runs")
+    }
+
+    /// Run the CLI with `input` on its standard input.
+    fn run_with_stdin(&self, args: &[&str], input: &str) -> std::process::Output {
+        let mut child = self
+            .command(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("the passlane binary runs");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
     }
 }
 
@@ -415,6 +443,8 @@ impl Scratch {
         let mut child = Command::new(env!("CARGO_BIN_EXE_passlane"))
             .args(args)
             .env("HOME", self.keeper.path().join("home"))
+            // The identity stays in the scratch directory, never in a keychain.
+            .env("PASSLANE_APPROVAL_IDENTITY_STORE", "file")
             .env("PASSLANE_APPROVALS_DIR", &self.dir)
             // No agent but one a test starts: the socket a command would
             // discover is looked for in the scratch directory, never in the
@@ -715,28 +745,66 @@ fn a_paste_cancelled_midway_leaves_no_suffix_for_the_next_reader() {
     assert!(String::from_utf8_lossy(&pending.stdout).contains(&rid[..8]));
 }
 
-/// Without a terminal there is no prompt to paste at: the command says
-/// how to hand the response over instead of waiting.
+/// Without a terminal the response is read from standard input: with
+/// `--response -`, with a bare `--response`, and with no flag at all.
 #[test]
-fn approve_without_a_response_or_a_terminal_says_how_to_give_one() {
+fn approve_reads_the_response_from_standard_input_without_a_terminal() {
+    for args in [
+        &["approve", "--response", "-"][..],
+        &["approve", "--response"][..],
+        &["approve"][..],
+    ] {
+        let scratch = Scratch::new();
+        let rid = scratch.emit_request("GitHub", "password");
+        let blob = scratch.page_response(&rid, Decision::Allow);
+        let out = scratch.run_with_stdin(args, &format!("{blob}\n"));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {stderr}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("Approved"),
+            "{args:?}"
+        );
+        assert!(!stderr.contains("deprecated"), "{args:?}: {stderr}");
+    }
+}
+
+/// An empty standard input is not waited on: the command says how to
+/// hand the response over.
+#[test]
+fn approve_with_nothing_on_standard_input_says_how_to_give_a_response() {
     let scratch = Scratch::new();
-    let out = Command::new(env!("CARGO_BIN_EXE_passlane"))
-        .arg("approve")
-        .env("HOME", scratch.keeper.path().join("home"))
-        .env("PASSLANE_APPROVALS_DIR", &scratch.dir)
-        // No agent but one a test starts: the socket a command would
-        // discover is looked for in the scratch directory, never in the
-        // developer's own runtime directory, and none is started.
-        .env("TMPDIR", scratch.keeper.path())
-        .env_remove("XDG_RUNTIME_DIR")
-        .env_remove("PASSLANE_AGENT_SOCK")
-        .env("PASSLANE_AGENT_AUTOSTART", "0")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
+    for args in [&["approve"][..], &["approve", "--response", "-"][..]] {
+        let out = scratch.run(args);
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("standard input was empty"), "{stderr}");
+        assert!(stderr.contains("--response @file"), "{stderr}");
+    }
+}
+
+/// A response file is removed once it has been read, and the response
+/// given as an argument still works, with a notice.
+#[test]
+fn approve_removes_the_response_file_and_deprecates_the_argument() {
+    let scratch = Scratch::new();
+    let rid = scratch.emit_request("GitHub", "password");
+    let blob = scratch.page_response(&rid, Decision::Allow);
+    let named = response_file(&scratch.dir, &blob);
+    let path = std::path::PathBuf::from(&named[1..]);
+    assert!(path.exists());
+    let out = scratch.run(&["approve", "--response", &named]);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("--response <BLOB>"), "{stderr}");
+    assert!(out.status.success(), "{stderr}");
+    assert!(!path.exists(), "the response file is removed once read");
+    assert!(!stderr.contains("deprecated"), "{stderr}");
+
+    let rid = scratch.emit_request("Stripe", "password");
+    let blob = scratch.page_response(&rid, Decision::Allow);
+    let out = scratch.run(&["approve", "--response", &blob]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("deprecated"), "{stderr}");
+    assert!(stderr.contains("--response -"), "{stderr}");
 }
 
 #[test]

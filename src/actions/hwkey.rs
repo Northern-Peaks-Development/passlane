@@ -521,9 +521,10 @@ pub(crate) fn choose_registered_holder(
             "No approver is pinned on this machine, so the phone that holds this vault's key \
              cannot be asked to verify it. The phone answers only the CLI it was paired with: \
              register the vault on the machine where it was enrolled, or bring that machine's \
-             approval state over — approval_peers.json AND approval_identity.json, the latter \
-             holding this CLI's private keys, so move it securely and never over an existing \
-             identity — or strip the factor there with the recovery sheet ('passlane hwkey \
+             approval state over — approval_peers.json AND the approval identity, this CLI's \
+             private keys (on macOS they are in the keychain: see \
+             docs/features/agent-approvals.md for taking them out into \
+             approval_identity.json), moved securely and never over an existing identity — or strip the factor there with the recovery sheet ('passlane hwkey \
              remove --secret') and enroll a key here afresh. Pairing here would not help: a \
              fresh pairing is a new device identity that holds no key for this vault.",
         )),

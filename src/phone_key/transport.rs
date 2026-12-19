@@ -1314,7 +1314,8 @@ impl LinkTransport {
             _ => " and re-run this command",
         };
         format!(
-            "{} {link}: {approve}, then run 'passlane approve --response <response>'{resume}.",
+            "{} {link}: {approve}, then give the response to 'passlane approve' (paste it at its \
+             prompt, or pipe it in){resume}.",
             need(request, emitted)
         )
     }
@@ -3700,7 +3701,7 @@ pub(crate) mod tests {
         let pending = rig.pending();
         assert!(message.contains(&pending[0].rid[..8]), "{message}");
         assert!(
-            message.contains("'passlane approve --response <response>'"),
+            message.contains("give the response to 'passlane approve'"),
             "{message}"
         );
         assert!(message.contains("re-run this command"), "{message}");
@@ -3713,7 +3714,7 @@ pub(crate) mod tests {
             &format!(
                 "Vault 'work' needs its phone-held key to open (request {rid}…). The link is \
                  on stdout and in the QR code above: open it and approve on the approval page, \
-                 then run 'passlane approve --response <response>' and re-run this command."
+                 then give the response to 'passlane approve' (paste it at its prompt, or pipe it in) and re-run this command."
             )
         );
         // The request's response key is where 'passlane approve' finds
@@ -3794,8 +3795,7 @@ pub(crate) mod tests {
                 err,
                 ResponseError::Unavailable(format!(
                     "Vault 'work' needs its phone-held key to open (request {rid}…). {link_is}: \
-                     open it on your phone and approve, then run 'passlane approve --response \
-                     <response>' and re-run this command."
+                     open it on your phone and approve, then give the response to 'passlane approve' (paste it at its prompt, or pipe it in) and re-run this command."
                 )),
                 "{qr:?}"
             );
@@ -3848,7 +3848,7 @@ pub(crate) mod tests {
             notes[0].starts_with(&format!(
                 "Vault 'work' needs its phone-held key to save (request {rid}…). The link is \
                  on stdout and in the QR code above: open it and approve on the approval page, \
-                 then run 'passlane approve --response <response>'. This command waits for it \
+                 then give the response to 'passlane approve' (paste it at its prompt, or pipe it in). This command waits for it \
                  until "
             )),
             "{notes:?}"
