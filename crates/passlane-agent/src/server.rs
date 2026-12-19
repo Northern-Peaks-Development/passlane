@@ -366,10 +366,13 @@ impl AgentServer {
     }
 
     fn shutdown(&self) {
+        // The response keys of requests still pending go first, as they
+        // do on a lock or a revocation: a redemption holds the key map
+        // while it creates its session, so it either finished before this
+        // line — and its session is wiped below — or finds no key.
+        self.shared.response_keys.lock().map(|mut m| m.clear()).ok();
         // Dropping the map drops every Session → key material zeroized.
         self.shared.inner.lock().map(|mut m| m.clear()).ok();
-        // The same for the response keys of requests still pending.
-        self.shared.response_keys.lock().map(|mut m| m.clear()).ok();
         // Dropping the senders closes the channels; the pump threads
         // exit and the connection threads notice the closed peer.
         self.shared.subscribers.lock().map(|mut s| s.clear()).ok();
@@ -686,6 +689,14 @@ fn dispatch(shared: &Shared, request: Request) -> Response {
             let Ok(mut keys) = shared.response_keys.lock() else {
                 return error_response(ErrorCode::Protocol, "state mutex poisoned");
             };
+            // The deadline is checked here, under the lock: the sweep at
+            // the top of this dispatch may have run before it passed.
+            if keys
+                .get(&rid)
+                .is_some_and(|held| held.expires_at <= now_secs())
+            {
+                keys.remove(&rid);
+            }
             match keys.get(&rid) {
                 Some(held) if held.vault == vault => {}
                 Some(_) => {
@@ -1394,6 +1405,34 @@ mod tests {
             ));
             assert_eq!(sessions(&shared), 0, "no session appears after the clearing");
         }
+    }
+
+    /// A key past its deadline is not redeemed, whether or not a sweep
+    /// has removed it yet.
+    #[test]
+    fn a_key_past_its_deadline_is_not_redeemed() {
+        let shared = shared(600);
+        let rid = "aa".repeat(16);
+        hold(&shared, &rid, "work", &"cd".repeat(32), now_secs() + 600);
+        // The deadline passes without a sweep having run.
+        shared
+            .response_keys
+            .lock()
+            .unwrap()
+            .get_mut(&rid)
+            .unwrap()
+            .expires_at = now_secs();
+        let keys = shared.response_keys.lock().unwrap().len();
+        assert_eq!(keys, 1);
+        assert!(matches!(
+            redeem(&shared, &rid, "work", Scope::Once),
+            Response::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ));
+        assert_eq!(sessions(&shared), 0);
+        assert!(shared.response_keys.lock().unwrap().is_empty());
     }
 
     /// A redemption that creates no session leaves the key where it was,
