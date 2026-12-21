@@ -188,6 +188,7 @@ cargo build && cargo build --example sim-app
 S=<session temp dir>; mkdir -p $S/home $S/approvals
 export HOME=$S/home PASSLANE_APPROVALS_DIR=$S/approvals PASSLANE_APPROVAL_LOG=$S/approvals.log
 export PASSLANE_AGENT_AUTOSTART=0        # no session agent is started by a hold
+export PASSLANE_APPROVAL_IDENTITY_STORE=file   # a scratch HOME has no keychain for the identity
 mkdir -m 700 $S/run; export TMPDIR=$S/run; unset XDG_RUNTIME_DIR PASSLANE_AGENT_SOCK
 SIM="$PWD/target/debug/examples/sim-app"; AG="$PWD/target/debug/passlane-agent"   # cargo build -p passlane-agent
 ```
@@ -198,9 +199,10 @@ SIM="$PWD/target/debug/examples/sim-app"; AG="$PWD/target/debug/passlane-agent" 
   (keep its pid and stop that pid afterwards). `cargo`, `rustup` and `npm` need the real
   `HOME`: build first, export the scratch one after.
 - **Who can redeem a response** (the request's one-time response key, SPEC §2): a request
-  made at a terminal is answered at that command's own prompt, and `$P approve --response`
-  from a second shell refuses it with `this response (request …) cannot be opened: …`. A
-  request made without a terminal (`< /dev/null`) is answered with `$P approve --response`,
+  made at a terminal is answered at that command's own prompt, and `$P approve --response -`
+  (the response on standard input) from a second shell refuses it with `this response (request …) cannot be opened: …`. A
+  request made without a terminal (`< /dev/null`) is answered with `echo "$BLOB" | $P approve` (or `--response @file`, which removes the file;
+  the response as an argument still works and prints a deprecation notice),
   and needs the scratch agent to be running *before* the command asks; a vault that is
   locked needs `$P unlock --session` (pty) first, since a scratch `HOME` has no keychain.
   Stopping the agent, `sessions revoke all` or `lock` between the request and the response

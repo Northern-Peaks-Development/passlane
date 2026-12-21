@@ -34,6 +34,7 @@
 
 pub mod cose;
 pub mod display;
+pub(crate) mod identity;
 pub mod pairing;
 pub mod pending;
 
@@ -46,7 +47,7 @@ use passlane_approval::keys::{IdentityKeys, PeerPin, PublicKey, ResponseKey};
 use passlane_approval::message::{Body, Decision, MessageType, Operation, Scope};
 use passlane_approval::policy::Policy;
 use passlane_approval::replay::FileNonceStore;
-use passlane_approval::store::{load_or_generate_identity, load_peers, save_peers};
+use passlane_approval::store::{load_peers, save_peers};
 use passlane_approval::webauthn::WebauthnAssertion;
 
 use pending::{PendingRequest, PendingStore, RequestKind, RequestState, StoredResponseKey};
@@ -127,7 +128,7 @@ pub(crate) fn nonce_store_path(dir: &std::path::Path) -> PathBuf {
 
 /// This device's protocol identity, generating on first use.
 pub fn load_identity(dir: &std::path::Path) -> Result<IdentityKeys, String> {
-    load_or_generate_identity(dir, &mut OsRng)
+    identity::load_for_this_run(dir)
         .map_err(|e| format!("could not load the approval identity: {e}"))
 }
 

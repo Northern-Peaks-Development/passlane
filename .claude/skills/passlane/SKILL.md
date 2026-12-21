@@ -138,12 +138,26 @@ attribute. **All stdout reading commands honor it** (`show --out`, `show -o --on
 - **`never`:** do not retry and do not try to work around it. Tell the user which entry you need
   and that its `agent` attribute must be changed to `ask` or `allow` (they can edit it in any
   KeePass client, or via `passlane edit` → advanced fields → custom attributes).
-- **`ask`:** tell the user an approval is needed for `<entry>`. Until the approval link ships,
-  there is **no approval handoff**: the owner runs the read themselves (`passlane show
-  '<entry>'`, answers the prompt) and relays the secret to you if they choose. Their approval
-  covers only their own invocation — do **not** retry the read afterwards; it will just record
-  another pending request and fail again. If you should have durable access, ask the owner to
-  set the entry's `agent` attribute to `allow`.
+- **`ask`:** tell the user an approval is needed for `<entry>`. When the owner has paired a
+  phone or enrolled the approval page, the refused read prints an **approval link** on stdout:
+  relay that link to the owner as it is. They approve on their phone and give you back an
+  **approval response** (one long line). Hand it to passlane on standard input, **never as a
+  command-line argument** — an argument stays in the shell history and shows in the process
+  list:
+
+  ```bash
+  passlane approve --response - <<'EOF'
+  <the response, pasted as one line>
+  EOF
+  ```
+
+  (`passlane approve --response @file` reads it from a file and removes the file.) Then re-run
+  the read once: the grant is single-use. A response is tied to one request; if `approve`
+  refuses it, do not retry it — re-run the read for a fresh link. Without a paired approver
+  there is no handoff: the owner runs the read themselves (`passlane show '<entry>'`, answers
+  the prompt) and relays the secret to you if they choose; do **not** retry the read
+  afterwards. If you should have durable access, ask the owner to set the entry's `agent`
+  attribute to `allow`.
 - Checking which entries you may read: `passlane list` (plain, no `-v`/`--json`) shows each
   allowed entry's custom attributes, including `agent`; restricted entries show only the
   policy attribute. This is not fully side-effect free — when such a listing redacts a

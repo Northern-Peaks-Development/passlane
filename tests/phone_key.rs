@@ -442,6 +442,8 @@ impl World {
         command
             .args(args)
             .env("HOME", &self.home)
+            // The identity stays in the scratch directory, never in a keychain.
+            .env("PASSLANE_APPROVAL_IDENTITY_STORE", "file")
             .env("PASSLANE_APPROVALS_DIR", &self.approvals)
             .env(
                 "PASSLANE_APPROVAL_LOG",
@@ -1314,8 +1316,11 @@ fn when_the_agent_is_gone_the_pending_requests_response_cannot_be_opened() {
     assert!(bare_hpke_open(&identity.0, &response).is_err());
 
     let path = world.keeper.path().join("response.b64");
-    std::fs::write(&path, &sent).unwrap();
-    let present = |world: &World| world.run(&["approve", "--response", &format!("@{}", path.display())]);
+    // A response file is removed once read, so each presentation writes it.
+    let present = |world: &World| {
+        std::fs::write(&path, &sent).unwrap();
+        world.run(&["approve", "--response", &format!("@{}", path.display())])
+    };
     let refused = present(&world);
     assert!(!refused.status.success());
     let stderr = String::from_utf8_lossy(&refused.stderr);
@@ -2215,8 +2220,8 @@ fn without_a_terminal_the_link_is_on_stdout_whatever_the_options_say() {
             .unwrap();
         let guidance = format!(
             "Vault '{}' needs its phone-held key to open (request {rid}…). The link is on \
-             stdout: open it on your phone and approve, then run 'passlane approve --response \
-             <response>' and re-run this command.",
+             stdout: open it on your phone and approve, then give the response to 'passlane \
+             approve' (paste it at its prompt, or pipe it in) and re-run this command.",
             world.vault_name
         );
         assert!(
@@ -2224,7 +2229,7 @@ fn without_a_terminal_the_link_is_on_stdout_whatever_the_options_say() {
             "{args:?}: the guidance ends the output: {stderr}"
         );
         assert_eq!(
-            stderr.matches("'passlane approve --response").count(),
+            stderr.matches("give the response to 'passlane approve'").count(),
             1,
             "{args:?}: the guidance is printed once: {stderr}"
         );

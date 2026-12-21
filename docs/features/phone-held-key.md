@@ -145,9 +145,9 @@ command run again opens the vault:
 $ passlane show github < /dev/null
 Approval needed: open vault 'work' (request ecfd8127…): https://…/approve.html#…
 Vault 'work' needs its phone-held key to open (request ecfd8127…). The link is on stdout: open
-it on your phone and approve, then run 'passlane approve --response <response>' and re-run this
-command.
-$ passlane approve --response @response
+it on your phone and approve, then give the response to 'passlane approve' (paste it at its
+prompt, or pipe it in) and re-run this command.
+$ passlane approve --response - < response
 Approved: open vault 'work' (request ecfd8127…). …
 $ passlane show github < /dev/null         ← re-run: the vault opens
 ```
@@ -673,8 +673,10 @@ nothing
 pinned here, the question is asked again after a message that explains
 that the phone answers only the CLI it was paired with: register the vault on the machine where it was
 enrolled, bring that machine's approval state over (`approval_peers.json`
-**and** `approval_identity.json` — the latter is this CLI's private
-keys, so move it securely and never over an existing identity), or
+**and** the approval identity — this CLI's private keys, which on macOS
+are in the keychain: [take them out into `approval_identity.json`
+first](agent-approvals.md#the-ask-flow), move the file securely and
+never over an existing identity), or
 strip the factor there with the recovery sheet and enroll a key here
 afresh. Pairing fresh would be a new identity that holds no key for
 this vault.

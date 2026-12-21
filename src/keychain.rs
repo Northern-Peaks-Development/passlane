@@ -90,7 +90,7 @@ fn read_stored_password(vault: &str) -> PasswordLookup {
 /// Run `work` on its own thread and wait for its answer at most `bound`.
 /// `None` when it has not answered by then (the thread is left to finish
 /// or linger on its own).
-fn answer_within<T: Send + 'static>(
+pub(crate) fn answer_within<T: Send + 'static>(
     bound: Duration,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {

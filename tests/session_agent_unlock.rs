@@ -151,6 +151,8 @@ impl Fixture {
         let mut child = Command::new(env!("CARGO_BIN_EXE_passlane"))
             .args(args)
             .env("HOME", self.home.path())
+            // The identity stays in the scratch directory, never in a keychain.
+            .env("PASSLANE_APPROVAL_IDENTITY_STORE", "file")
             .env("TMPDIR", self.foreign_tmp.path())
             .env_remove("PASSLANE_AGENT_SOCK")
             .env_remove("PASSLANE_VAULT")
@@ -199,6 +201,8 @@ impl Fixture {
         let mut child = Command::new(env!("CARGO_BIN_EXE_passlane"))
             .args(args)
             .env("HOME", self.home.path())
+            // The identity stays in the scratch directory, never in a keychain.
+            .env("PASSLANE_APPROVAL_IDENTITY_STORE", "file")
             .env("TMPDIR", self.foreign_tmp.path())
             .env("PASSLANE_AGENT_SOCK", socket)
             .env_remove("PASSLANE_VAULT")
