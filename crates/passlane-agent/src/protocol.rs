@@ -24,10 +24,11 @@ use crate::error::AgentError;
 /// added the challenge-response material an unlock session may hold
 /// ([`ChallengeResponseMaterial`]); dialect 3 added the single-challenge
 /// answer sessions a phone-held key's approvals become
-/// ([`GrantSpec::ChallengeResponse`]). A client refuses an agent that
-/// speaks another dialect rather than work with silently incomplete
-/// factors.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// ([`GrantSpec::ChallengeResponse`]); dialect 4 added the response keys
+/// of pending approval requests ([`Request::HoldResponseKey`]). A client
+/// refuses an agent that speaks another dialect rather than work with
+/// silently incomplete factors.
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Hard limit on one frame; every message here is far smaller.
 pub const MAX_FRAME_LEN: usize = 64 * 1024;
@@ -44,6 +45,17 @@ pub const MAX_ID_LEN: usize = 128;
 pub const CHALLENGE_HEX_LEN: usize = 64;
 /// A challenge response (20-byte HMAC-SHA1) as lower-case hex.
 pub const RESPONSE_HEX_LEN: usize = 40;
+/// An approval request id (16 bytes) as lower-case hex.
+pub const REQUEST_ID_HEX_LEN: usize = 32;
+/// A request's response key (a 32-byte P-256 scalar) as lower-case hex.
+pub const RESPONSE_KEY_HEX_LEN: usize = 64;
+/// The longest a response key is held: an hour, comfortably past the
+/// longest redemption window of the approval protocol (twice the 900 s
+/// ceremony TTL). A hold that asks for longer is refused.
+pub const MAX_RESPONSE_KEY_SECS: u64 = 3600;
+/// How many response keys the agent holds at once. Each belongs to one
+/// pending request; a command emits one or two.
+pub const MAX_RESPONSE_KEYS: usize = 64;
 
 /// `value` is exactly `len` lower-case hex characters.
 pub fn is_hex_of_len(value: &str, len: usize) -> bool {
@@ -234,6 +246,53 @@ pub enum Request {
     Lock,
     /// From now on, push [`Event`] frames on this connection.
     Subscribe,
+    /// Hold the one-time response key of a pending approval request (the
+    /// private half; passlane-approval SPEC §2), in memory only, so that
+    /// the process that redeems the response — `passlane approve` — can
+    /// open it after the command that asked has exited. The key is
+    /// erased by [`Request::DropResponseKey`], at `expires_at`, by a lock
+    /// or a revocation of its vault, and at shutdown — whichever comes
+    /// first. A request id that is already held is refused: a held key
+    /// is never replaced.
+    HoldResponseKey {
+        /// The request id, 32 hex characters.
+        rid: String,
+        /// The vault the request is for (by name).
+        vault: String,
+        /// The private scalar, 64 hex characters.
+        key: SecretString,
+        /// The request's redemption deadline, unix seconds: the key is
+        /// gone at this instant. At most [`MAX_RESPONSE_KEY_SECS`] ahead.
+        expires_at: u64,
+    },
+    /// Fetch a held response key. It stays held: a response that fails
+    /// verification must not cost the request its key.
+    GetResponseKey {
+        /// The request id, 32 hex characters.
+        rid: String,
+    },
+    /// Erase a held response key: its response was redeemed.
+    DropResponseKey {
+        /// The request id, 32 hex characters.
+        rid: String,
+    },
+    /// Redeem a request whose response key is held: create the session
+    /// its response grants and erase the key, as one step. The session is
+    /// created only while the key is still held for that request and
+    /// vault — a lock, a revocation or the deadline in between leaves no
+    /// key, and then no session — and the key is erased only when the
+    /// session was created. Answered like [`Request::CreateSession`], or
+    /// with [`ErrorCode::NotFound`] when no key is held.
+    RedeemResponseKey {
+        /// The request id, 32 hex characters.
+        rid: String,
+        /// Vault the session is for; the one the key was held for.
+        vault: String,
+        /// What the session grants.
+        grant: GrantSpec,
+        /// Once / timed, from the approval protocol.
+        scope: Scope,
+    },
 }
 
 /// Machine-readable error codes on [`Response::Error`].
@@ -357,6 +416,18 @@ pub enum Response {
     Locked,
     /// Answer to [`Request::Subscribe`].
     Subscribed,
+    /// Answer to [`Request::HoldResponseKey`].
+    ResponseKeyHeld,
+    /// Answer to [`Request::GetResponseKey`].
+    ResponseKey {
+        /// The private scalar, 64 hex characters.
+        key: SecretString,
+    },
+    /// Answer to [`Request::DropResponseKey`].
+    ResponseKeyDropped {
+        /// Whether a key was held for the request.
+        existed: bool,
+    },
     /// An application-level error.
     Error {
         /// Error class.
@@ -638,6 +709,45 @@ mod tests {
                 expires_at: Some(42)
             } if response.expose() == "cd".repeat(20)
         ));
+    }
+
+    #[test]
+    fn response_key_frames_roundtrip_and_never_print_the_key() {
+        let hold = Request::HoldResponseKey {
+            rid: "ab".repeat(16),
+            vault: "work".into(),
+            key: SecretString::new("cd".repeat(32)),
+            expires_at: 1_760_000_600,
+        };
+        let shown = format!("{hold:?}");
+        assert!(!shown.contains(&"cd".repeat(32)), "{shown}");
+        match roundtrip(hold) {
+            Request::HoldResponseKey {
+                rid,
+                vault,
+                key,
+                expires_at,
+            } => {
+                assert_eq!(rid, "ab".repeat(16));
+                assert_eq!(vault, "work");
+                assert_eq!(key.expose(), "cd".repeat(32));
+                assert_eq!(expires_at, 1_760_000_600);
+            }
+            other => panic!("{other:?}"),
+        }
+        let answer = Response::ResponseKey {
+            key: SecretString::new("cd".repeat(32)),
+        };
+        assert!(!format!("{answer:?}").contains(&"cd".repeat(32)));
+        assert_eq!(roundtrip(answer.clone()), answer);
+        assert_eq!(
+            roundtrip(Response::ResponseKeyDropped { existed: true }),
+            Response::ResponseKeyDropped { existed: true }
+        );
+        assert_eq!(
+            roundtrip(Response::ResponseKeyHeld),
+            Response::ResponseKeyHeld
+        );
     }
 
     #[test]

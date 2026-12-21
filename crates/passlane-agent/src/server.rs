@@ -20,8 +20,9 @@ use passlane_approval::policy::Policy;
 use crate::error::AgentError;
 use crate::protocol::{
     self, CHALLENGE_HEX_LEN, ChallengeResponseMaterial, ErrorCode, Event, GrantInfo, GrantSpec,
-    MAX_ENTRY_NAME_LEN, MAX_FIELD_NAME_LEN, MAX_ID_LEN, MAX_SECRET_LEN, MAX_VAULT_NAME_LEN,
-    PROTOCOL_VERSION, RESPONSE_HEX_LEN, Request, Response, SessionInfo, is_hex_of_len,
+    MAX_ENTRY_NAME_LEN, MAX_FIELD_NAME_LEN, MAX_ID_LEN, MAX_RESPONSE_KEY_SECS, MAX_RESPONSE_KEYS,
+    MAX_SECRET_LEN, MAX_VAULT_NAME_LEN, PROTOCOL_VERSION, REQUEST_ID_HEX_LEN, RESPONSE_HEX_LEN,
+    RESPONSE_KEY_HEX_LEN, Request, Response, SessionInfo, is_hex_of_len,
 };
 use crate::session::{ChallengeMaterial, Grant, KeyMaterial, Session};
 
@@ -76,12 +77,22 @@ impl AgentConfig {
 /// handlers, tests).
 struct Shared {
     inner: Mutex<HashMap<String, Session>>,
+    /// The response keys of pending approval requests, by request id.
+    response_keys: Mutex<HashMap<String, HeldResponseKey>>,
     subscribers: Mutex<Vec<Subscriber>>,
     /// Live connections; shutdown closes their sockets so blocked
     /// readers wake and no request is served after the wipe.
     connections: Mutex<Vec<ConnHandle>>,
     max_session_secs: u64,
     stop: AtomicBool,
+}
+
+/// The one-time response key of a pending approval request. Dropping it
+/// wipes the scalar.
+struct HeldResponseKey {
+    vault: String,
+    key: crate::locked::LockedSecret,
+    expires_at: u64,
 }
 
 struct Subscriber {
@@ -289,6 +300,7 @@ impl AgentServer {
         AgentServer {
             shared: Arc::new(Shared {
                 inner: Mutex::new(HashMap::new()),
+                response_keys: Mutex::new(HashMap::new()),
                 subscribers: Mutex::new(Vec::new()),
                 connections: Mutex::new(Vec::new()),
                 max_session_secs: config.max_session_secs,
@@ -354,6 +366,11 @@ impl AgentServer {
     }
 
     fn shutdown(&self) {
+        // The response keys of requests still pending go first, as they
+        // do on a lock or a revocation: a redemption holds the key map
+        // while it creates its session, so it either finished before this
+        // line — and its session is wiped below — or finds no key.
+        self.shared.response_keys.lock().map(|mut m| m.clear()).ok();
         // Dropping the map drops every Session → key material zeroized.
         self.shared.inner.lock().map(|mut m| m.clear()).ok();
         // Dropping the senders closes the channels; the pump threads
@@ -487,10 +504,29 @@ fn sweep_loop(shared: &Shared, interval: Duration) {
     }
 }
 
+/// Erase every response key whose request can no longer be redeemed.
+fn drop_expired_response_keys(shared: &Shared, now: u64) {
+    if let Ok(mut keys) = shared.response_keys.lock() {
+        keys.retain(|_, held| held.expires_at > now);
+    }
+}
+
+/// Erase the response keys of one vault's pending requests, or of all.
+fn drop_response_keys(shared: &Shared, vault: Option<&str>) {
+    if let Ok(mut keys) = shared.response_keys.lock() {
+        match vault {
+            Some(vault) => keys.retain(|_, held| held.vault != vault),
+            None => keys.clear(),
+        }
+    }
+}
+
 /// Remove and return the ids/vaults of sessions past their expiry.
-/// Dropping them here wipes their key material.
+/// Dropping them here wipes their key material. Response keys past
+/// their deadline are erased in the same pass.
 fn collect_expired(shared: &Shared) -> Vec<(String, String)> {
     let now = now_secs();
+    drop_expired_response_keys(shared, now);
     match shared.inner.lock() {
         Ok(mut sessions) => {
             let expired: Vec<(String, String)> = sessions
@@ -640,6 +676,66 @@ fn dispatch(shared: &Shared, request: Request) -> Response {
     }
 
     match request {
+        Request::RedeemResponseKey {
+            rid,
+            vault,
+            grant,
+            scope,
+        } => {
+            // The key map stays locked from the check to the erasure, and
+            // a lock or a revocation erases keys before it ends sessions:
+            // either this whole step comes first and its session is ended
+            // with the others, or it finds no key and creates nothing.
+            let Ok(mut keys) = shared.response_keys.lock() else {
+                return error_response(ErrorCode::Protocol, "state mutex poisoned");
+            };
+            // The deadline is checked here, under the lock: the sweep at
+            // the top of this dispatch may have run before it passed.
+            if keys
+                .get(&rid)
+                .is_some_and(|held| held.expires_at <= now_secs())
+            {
+                keys.remove(&rid);
+            }
+            match keys.get(&rid) {
+                Some(held) if held.vault == vault => {}
+                Some(_) => {
+                    return error_response(
+                        ErrorCode::Invalid,
+                        "the response key of that request is held for another vault",
+                    );
+                }
+                None => {
+                    return error_response(
+                        ErrorCode::NotFound,
+                        "no response key is held for that request",
+                    );
+                }
+            }
+            let response = handle(
+                shared,
+                Request::CreateSession {
+                    vault,
+                    grant,
+                    scope,
+                },
+            );
+            if matches!(response, Response::SessionCreated { .. }) {
+                keys.remove(&rid);
+            }
+            response
+        }
+        other => handle(shared, other),
+    }
+}
+
+/// [`dispatch`] for every request that is one step on its own. It never
+/// holds the response-key map across a session change.
+fn handle(shared: &Shared, request: Request) -> Response {
+    match request {
+        Request::RedeemResponseKey { .. } => {
+            error_response(ErrorCode::Protocol, "internal: redeem is handled by dispatch")
+        }
         Request::Ping => {
             let sessions = shared.inner.lock().map(|s| s.len()).unwrap_or(0);
             Response::Pong {
@@ -957,6 +1053,7 @@ fn dispatch(shared: &Shared, request: Request) -> Response {
             }
         }
         Request::RevokeVault { vault } => {
+            drop_response_keys(shared, Some(&vault));
             let removed = shared.inner.lock().ok().map(|mut sessions| {
                 let ids: Vec<String> = sessions
                     .values()
@@ -985,6 +1082,7 @@ fn dispatch(shared: &Shared, request: Request) -> Response {
             }
         }
         Request::RevokeAll => {
+            drop_response_keys(shared, None);
             let removed = shared.inner.lock().ok().map(|mut sessions| {
                 let ids: Vec<(String, String)> = sessions
                     .values()
@@ -1005,6 +1103,7 @@ fn dispatch(shared: &Shared, request: Request) -> Response {
             }
         }
         Request::Lock => {
+            drop_response_keys(shared, None);
             let count = shared.inner.lock().ok().map(|mut sessions| {
                 let count = sessions.len();
                 sessions.clear();
@@ -1025,6 +1124,91 @@ fn dispatch(shared: &Shared, request: Request) -> Response {
                 "subscribe must be the first message on a connection",
             )
         }
+        Request::HoldResponseKey {
+            rid,
+            vault,
+            key,
+            expires_at,
+        } => {
+            if !is_hex_of_len(&rid, REQUEST_ID_HEX_LEN)
+                || !is_hex_of_len(key.expose(), RESPONSE_KEY_HEX_LEN)
+            {
+                return error_response(
+                    ErrorCode::Invalid,
+                    format!(
+                        "a response key needs a {REQUEST_ID_HEX_LEN}-hex request id and a \
+                         {RESPONSE_KEY_HEX_LEN}-hex key, lower-case"
+                    ),
+                );
+            }
+            if vault.is_empty() || vault.len() > MAX_VAULT_NAME_LEN {
+                return error_response(
+                    ErrorCode::Invalid,
+                    format!("vault name must be 1..={MAX_VAULT_NAME_LEN} bytes"),
+                );
+            }
+            let now = now_secs();
+            if expires_at <= now {
+                return error_response(
+                    ErrorCode::Expired,
+                    "the request can no longer be redeemed; its response key is not held",
+                );
+            }
+            if expires_at - now > MAX_RESPONSE_KEY_SECS {
+                return error_response(
+                    ErrorCode::TooLong,
+                    format!("a response key is held for at most {MAX_RESPONSE_KEY_SECS} seconds"),
+                );
+            }
+            match shared.response_keys.lock() {
+                Ok(mut keys) => {
+                    if keys.contains_key(&rid) {
+                        return error_response(
+                            ErrorCode::Invalid,
+                            "a response key is already held for that request",
+                        );
+                    }
+                    if keys.len() >= MAX_RESPONSE_KEYS {
+                        return error_response(
+                            ErrorCode::Invalid,
+                            format!(
+                                "{MAX_RESPONSE_KEYS} approval requests are pending already; \
+                                 wait for them to expire, or drop them with 'passlane lock --all'"
+                            ),
+                        );
+                    }
+                    keys.insert(
+                        rid,
+                        HeldResponseKey {
+                            vault,
+                            key: crate::locked::LockedSecret::new(key.expose()),
+                            expires_at,
+                        },
+                    );
+                    Response::ResponseKeyHeld
+                }
+                Err(_) => error_response(ErrorCode::Protocol, "state mutex poisoned"),
+            }
+        }
+        Request::GetResponseKey { rid } => match shared.response_keys.lock() {
+            // Expired keys were erased at the top of this dispatch.
+            Ok(keys) => match keys.get(&rid) {
+                Some(held) => Response::ResponseKey {
+                    key: crate::protocol::SecretString::new(held.key.expose()),
+                },
+                None => error_response(
+                    ErrorCode::NotFound,
+                    "no response key is held for that request",
+                ),
+            },
+            Err(_) => error_response(ErrorCode::Protocol, "state mutex poisoned"),
+        },
+        Request::DropResponseKey { rid } => match shared.response_keys.lock() {
+            Ok(mut keys) => Response::ResponseKeyDropped {
+                existed: keys.remove(&rid).is_some(),
+            },
+            Err(_) => error_response(ErrorCode::Protocol, "state mutex poisoned"),
+        },
     }
 }
 
@@ -1035,6 +1219,7 @@ mod tests {
     fn shared(cap: u64) -> Arc<Shared> {
         Arc::new(Shared {
             inner: Mutex::new(HashMap::new()),
+            response_keys: Mutex::new(HashMap::new()),
             subscribers: Mutex::new(Vec::new()),
             connections: Mutex::new(Vec::new()),
             max_session_secs: cap,
@@ -1056,6 +1241,292 @@ mod tests {
                 secret_hex: crate::protocol::SecretString::new(secret),
             }),
         }
+    }
+
+    fn hold(shared: &Shared, rid: &str, vault: &str, key: &str, expires_at: u64) -> Response {
+        dispatch(
+            shared,
+            Request::HoldResponseKey {
+                rid: rid.into(),
+                vault: vault.into(),
+                key: crate::protocol::SecretString::new(key),
+                expires_at,
+            },
+        )
+    }
+
+    fn held(shared: &Shared, rid: &str) -> Option<String> {
+        match dispatch(shared, Request::GetResponseKey { rid: rid.into() }) {
+            Response::ResponseKey { key } => Some(key.expose().to_string()),
+            Response::Error {
+                code: ErrorCode::NotFound,
+                ..
+            } => None,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A response key is held until it is dropped, and reading it does
+    /// not spend it: a response that fails verification must leave the
+    /// request answerable.
+    #[test]
+    fn a_response_key_is_held_until_it_is_dropped() {
+        let shared = shared(60);
+        let (rid, key) = ("ab".repeat(16), "cd".repeat(32));
+        let deadline = now_secs() + 600;
+        assert_eq!(
+            hold(&shared, &rid, "work", &key, deadline),
+            Response::ResponseKeyHeld
+        );
+        assert_eq!(held(&shared, &rid).as_deref(), Some(key.as_str()));
+        assert_eq!(held(&shared, &rid).as_deref(), Some(key.as_str()));
+        // Another request's id finds nothing.
+        assert_eq!(held(&shared, &"ef".repeat(16)), None);
+        // A held key is never replaced.
+        assert!(matches!(
+            hold(&shared, &rid, "work", &"11".repeat(32), deadline),
+            Response::Error {
+                code: ErrorCode::Invalid,
+                ..
+            }
+        ));
+        assert_eq!(held(&shared, &rid).as_deref(), Some(key.as_str()));
+
+        assert_eq!(
+            dispatch(&shared, Request::DropResponseKey { rid: rid.clone() }),
+            Response::ResponseKeyDropped { existed: true }
+        );
+        assert_eq!(held(&shared, &rid), None);
+        assert_eq!(
+            dispatch(&shared, Request::DropResponseKey { rid }),
+            Response::ResponseKeyDropped { existed: false }
+        );
+    }
+
+    /// The key is gone at the request's redemption deadline, whether or
+    /// not anything asks for it in the meantime.
+    #[test]
+    fn a_response_key_is_erased_at_its_deadline() {
+        let shared = shared(60);
+        let rid = "ab".repeat(16);
+        hold(&shared, &rid, "work", &"cd".repeat(32), now_secs() + 600);
+        // The sweep (and every dispatch) erases what is past its deadline.
+        drop_expired_response_keys(&shared, now_secs() + 599);
+        assert_eq!(shared.response_keys.lock().unwrap().len(), 1);
+        drop_expired_response_keys(&shared, now_secs() + 601);
+        assert!(shared.response_keys.lock().unwrap().is_empty());
+        assert_eq!(held(&shared, &rid), None);
+
+        // A deadline that has passed, or lies too far ahead, is refused.
+        assert!(matches!(
+            hold(&shared, &rid, "work", &"cd".repeat(32), now_secs()),
+            Response::Error {
+                code: ErrorCode::Expired,
+                ..
+            }
+        ));
+        assert!(matches!(
+            hold(
+                &shared,
+                &rid,
+                "work",
+                &"cd".repeat(32),
+                now_secs() + MAX_RESPONSE_KEY_SECS + 60
+            ),
+            Response::Error {
+                code: ErrorCode::TooLong,
+                ..
+            }
+        ));
+        assert!(shared.response_keys.lock().unwrap().is_empty());
+    }
+
+    fn redeem(shared: &Shared, rid: &str, vault: &str, scope: Scope) -> Response {
+        dispatch(
+            shared,
+            Request::RedeemResponseKey {
+                rid: rid.into(),
+                vault: vault.into(),
+                grant: GrantSpec::ChallengeResponse {
+                    challenge: crate::protocol::SecretString::new(&"11".repeat(32)),
+                    response: crate::protocol::SecretString::new(&"22".repeat(20)),
+                },
+                scope,
+            },
+        )
+    }
+
+    fn sessions(shared: &Shared) -> usize {
+        shared.inner.lock().unwrap().len()
+    }
+
+    /// Redeeming creates the session and erases the key as one step, and
+    /// only while the key is held: after a lock or a revocation there is
+    /// no key, and no session is created.
+    #[test]
+    fn redeeming_needs_the_held_key_and_erases_it_with_the_session() {
+        let shared = shared(600);
+        let rid = "aa".repeat(16);
+        let deadline = now_secs() + 600;
+
+        hold(&shared, &rid, "work", &"cd".repeat(32), deadline);
+        assert!(matches!(
+            redeem(&shared, &rid, "work", Scope::Once),
+            Response::SessionCreated { .. }
+        ));
+        assert_eq!(sessions(&shared), 1);
+        assert_eq!(held(&shared, &rid), None, "the key went with the redemption");
+        // The same request cannot be redeemed twice.
+        assert!(matches!(
+            redeem(&shared, &rid, "work", Scope::Once),
+            Response::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ));
+        assert_eq!(sessions(&shared), 1);
+
+        for clear in [
+            Request::Lock,
+            Request::RevokeAll,
+            Request::RevokeVault {
+                vault: "work".into(),
+            },
+        ] {
+            let shared = self::shared(600);
+            hold(&shared, &rid, "work", &"cd".repeat(32), deadline);
+            dispatch(&shared, clear);
+            assert!(matches!(
+                redeem(&shared, &rid, "work", Scope::Once),
+                Response::Error {
+                    code: ErrorCode::NotFound,
+                    ..
+                }
+            ));
+            assert_eq!(sessions(&shared), 0, "no session appears after the clearing");
+        }
+    }
+
+    /// A key past its deadline is not redeemed, whether or not a sweep
+    /// has removed it yet.
+    #[test]
+    fn a_key_past_its_deadline_is_not_redeemed() {
+        let shared = shared(600);
+        let rid = "aa".repeat(16);
+        hold(&shared, &rid, "work", &"cd".repeat(32), now_secs() + 600);
+        // The deadline passes without a sweep having run.
+        shared
+            .response_keys
+            .lock()
+            .unwrap()
+            .get_mut(&rid)
+            .unwrap()
+            .expires_at = now_secs();
+        let keys = shared.response_keys.lock().unwrap().len();
+        assert_eq!(keys, 1);
+        assert!(matches!(
+            redeem(&shared, &rid, "work", Scope::Once),
+            Response::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ));
+        assert_eq!(sessions(&shared), 0);
+        assert!(shared.response_keys.lock().unwrap().is_empty());
+    }
+
+    /// A redemption that creates no session leaves the key where it was,
+    /// and a key is redeemed only for the vault it was held for.
+    #[test]
+    fn a_refused_redemption_keeps_the_key() {
+        let shared = shared(60);
+        let rid = "aa".repeat(16);
+        hold(&shared, &rid, "work", &"cd".repeat(32), now_secs() + 600);
+
+        assert!(matches!(
+            redeem(&shared, &rid, "work", Scope::Timed { seconds: 3600 }),
+            Response::Error {
+                code: ErrorCode::TooLong,
+                ..
+            }
+        ));
+        assert!(matches!(
+            redeem(&shared, &rid, "home", Scope::Once),
+            Response::Error {
+                code: ErrorCode::Invalid,
+                ..
+            }
+        ));
+        assert_eq!(sessions(&shared), 0);
+        assert!(held(&shared, &rid).is_some());
+    }
+
+    /// Locking, revoking everything and revoking a vault erase the keys
+    /// of the requests they cover; so does shutdown.
+    #[test]
+    fn locking_and_revoking_erase_response_keys() {
+        let shared = shared(60);
+        let deadline = now_secs() + 600;
+        let (work, home) = ("aa".repeat(16), "bb".repeat(16));
+        let fill = |shared: &Shared| {
+            hold(shared, &work, "work", &"cd".repeat(32), deadline);
+            hold(shared, &home, "home", &"ef".repeat(32), deadline);
+        };
+
+        fill(&shared);
+        dispatch(
+            &shared,
+            Request::RevokeVault {
+                vault: "work".into(),
+            },
+        );
+        assert_eq!(held(&shared, &work), None);
+        assert!(held(&shared, &home).is_some());
+
+        for clear_all in [Request::Lock, Request::RevokeAll] {
+            drop_response_keys(&shared, None);
+            fill(&shared);
+            dispatch(&shared, clear_all);
+            assert!(shared.response_keys.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn malformed_response_keys_are_refused_and_the_count_is_bounded() {
+        let shared = shared(60);
+        let deadline = now_secs() + 600;
+        let (rid, key) = ("ab".repeat(16), "cd".repeat(32));
+        for (bad_rid, bad_vault, bad_key) in [
+            ("ab".repeat(15), "work".to_string(), key.clone()),
+            ("AB".repeat(16), "work".to_string(), key.clone()),
+            (rid.clone(), "work".to_string(), "cd".repeat(31)),
+            (rid.clone(), "work".to_string(), "CD".repeat(32)),
+            (rid.clone(), String::new(), key.clone()),
+        ] {
+            assert!(
+                matches!(
+                    hold(&shared, &bad_rid, &bad_vault, &bad_key, deadline),
+                    Response::Error {
+                        code: ErrorCode::Invalid,
+                        ..
+                    }
+                ),
+                "{bad_rid} {bad_vault}"
+            );
+        }
+        for n in 0..MAX_RESPONSE_KEYS {
+            assert_eq!(
+                hold(&shared, &format!("{n:032x}"), "work", &key, deadline),
+                Response::ResponseKeyHeld
+            );
+        }
+        assert!(matches!(
+            hold(&shared, &rid, "work", &key, deadline),
+            Response::Error {
+                code: ErrorCode::Invalid,
+                ..
+            }
+        ));
     }
 
     #[test]

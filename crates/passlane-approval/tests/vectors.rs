@@ -1,4 +1,4 @@
-//! Validate the committed cross-implementation vectors (`vectors/v1.json`).
+//! Validate the committed cross-implementation vectors (`vectors/v2.json`).
 //!
 //! These are the vectors the Swift (UniFFI) and JavaScript (approval page)
 //! sides will consume in passlane#51 — this test is the reference for what
@@ -40,7 +40,7 @@ fn to_policy(p: &PolicyJson) -> Policy {
         max_ttl_secs: p.max_ttl_secs,
         max_clock_skew_secs: p.max_clock_skew_secs,
         max_session_secs: p.max_session_secs,
-        // Not carried by the committed v1 vectors: the ceremony TTL plays
+        // Not carried by the committed vectors: the ceremony TTL plays
         // no part in them, and the default keeps them reproducible.
         ..Policy::default()
     }
@@ -54,7 +54,7 @@ fn pin(v: &serde_json::Value) -> PeerPin {
 fn committed_vectors_open() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("vectors")
-        .join("v1.json");
+        .join("v2.json");
     let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(
         doc["version"], VERSION,
@@ -73,7 +73,90 @@ fn committed_vectors_open() {
         let envelope = Envelope::from_base64url(f["envelope_base64url"].as_str().unwrap()).unwrap();
 
         match case.name.as_str() {
-            "approval_request_unlock" | "approval_response_with_secret" => {
+            "approval_response_with_secret" => {
+                let key_hex = f["response_key"]["secret"].as_str().unwrap();
+                let key = ResponseKey::from_bytes(
+                    &passlane_approval::encoding::hex_decode(key_hex).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(
+                    key.public_hex(),
+                    f["response_key"]["public"].as_str().unwrap()
+                );
+                assert_eq!(key.kid(), f["response_key"]["kid"].as_str().unwrap());
+                let sender_pin = pin(&f["sender_pin"]);
+                let (ts, exp) = (
+                    f["request"]["ts"].as_u64().unwrap(),
+                    f["request"]["exp"].as_u64().unwrap(),
+                );
+                assert_eq!(envelope.header().rkid, key.kid(), "{}: rkid", case.name);
+                assert_eq!(
+                    envelope.header().rid,
+                    f["request"]["rid"].as_str().unwrap(),
+                    "{}: rid",
+                    case.name
+                );
+
+                // The requester's identity key does not open a response.
+                let requester: Keys = serde_json::from_value(f["requester"].clone()).unwrap();
+                assert!(matches!(
+                    open(
+                        &keys(&requester),
+                        std::slice::from_ref(&sender_pin),
+                        &envelope,
+                        now + 1,
+                        &policy,
+                        &mut InMemoryNonceStore::default()
+                    ),
+                    Err(Error::ResponseKeyRequired)
+                ));
+
+                let mut store = InMemoryNonceStore::default();
+                let body = open_response(
+                    &key,
+                    std::slice::from_ref(&sender_pin),
+                    &envelope,
+                    ts,
+                    exp,
+                    now + 1,
+                    &policy,
+                    &mut store,
+                )
+                .unwrap_or_else(|e| panic!("{}: open failed: {e}", case.name));
+                assert_eq!(
+                    serde_json::to_value(&*body).unwrap(),
+                    f["body"],
+                    "{}: body mismatch",
+                    case.name
+                );
+                assert_eq!(
+                    envelope.header().skid,
+                    keys(&sender).encryption_kid(),
+                    "{}: skid",
+                    case.name
+                );
+                assert!(matches!(
+                    open_response(
+                        &key,
+                        &[sender_pin],
+                        &envelope,
+                        ts,
+                        exp,
+                        now + 1,
+                        &policy,
+                        &mut store
+                    ),
+                    Err(Error::Replay)
+                ));
+            }
+            "approval_request_unlock" => {
+                // The response key the request carries is the one the
+                // vector publishes.
+                assert_eq!(
+                    f["body"]["response_key"], f["response_key"]["public"],
+                    "{}: response key",
+                    case.name
+                );
                 let recipient: Keys = serde_json::from_value(f["recipient"].clone()).unwrap();
                 let sender_pin = pin(&f["sender_pin"]);
                 let recipient = keys(&recipient);

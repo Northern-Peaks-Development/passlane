@@ -91,15 +91,23 @@ fn keep_in_session_agent(handoff: &ResponseHandoff<'_>) -> Result<(), String> {
                 .map(|_| ())
                 .map_err(|e| e.message)
         },
+        // The agent takes the answer and erases the request's response
+        // key as one step, and only while it still holds that key: a
+        // lock or a revocation in between leaves nothing to redeem.
         &|vault, challenge, answer, scope| {
-            crate::session_agent::create_challenge_response_session(vault, challenge, answer, scope)
-                .map(|_| ())
+            crate::session_agent::redeem_challenge_response(
+                handoff.rid,
+                vault,
+                challenge,
+                answer,
+                scope,
+            )
         },
     )
 }
 
 /// An agent that can take an answer: (vault, challenge, answer-hex, scope).
-type Hold = dyn Fn(&str, &str, &str, Scope) -> Result<(), Error>;
+type Hold<'a> = dyn Fn(&str, &str, &str, Scope) -> Result<(), Error> + 'a;
 
 /// Makes an agent reachable (starting one when allowed); `Err` explains
 /// why none could serve, and nothing has been handed over.
@@ -107,7 +115,7 @@ type Connect = dyn Fn() -> Result<(), String>;
 
 /// [`keep_in_session_agent`] with the agent injected: `connect` ensures
 /// an agent is reachable (or says why not), `hold` hands the answer over.
-fn hand_over(handoff: &ResponseHandoff<'_>, connect: &Connect, hold: &Hold) -> Result<(), String> {
+fn hand_over(handoff: &ResponseHandoff<'_>, connect: &Connect, hold: &Hold<'_>) -> Result<(), String> {
     if let Err(why) = connect() {
         return Err(format!(
             "this response (request {}…) carries the answer that {} but there is nowhere to \
@@ -140,16 +148,43 @@ fn rid_short(rid: &str) -> &str {
     &rid[..rid.len().min(8)]
 }
 
+/// The message of a verification that failed. The agent takes the answer
+/// before the approval is written down, so that a handoff that fails
+/// leaves the response presentable again; when writing it down is what
+/// failed, the answer is with the agent and usable, and the message has
+/// to say so — the response itself cannot be presented a second time.
+fn after_the_handoff(error: &str, handed_over: bool) -> String {
+    if !handed_over {
+        return error.to_string();
+    }
+    format!(
+        "{error}. The approval itself reached the session agent before this failed, and its \
+         answer is held there: re-run the command that asked (one that is waiting continues \
+         by itself). The request stays listed as pending until it runs out of time; this \
+         response cannot be presented again."
+    )
+}
+
 impl Action for ApproveAction {
     fn run(&self) -> Result<String, Error> {
         let blob = self.response_blob()?;
+        // Whether the agent took the answer (and erased the request's
+        // response key) before verification ended.
+        let handed_over = std::cell::Cell::new(false);
         let verified = crate::approvals::verify_response(
             &crate::approvals::state_dir(),
             &blob,
             Disposition::Grant,
-            &keep_in_session_agent,
+            // A reveal's key is in its pending record; every other
+            // request's is in the session agent's memory, if anywhere.
+            &crate::session_agent::AgentResponseKeys,
+            &|handoff| {
+                keep_in_session_agent(handoff)?;
+                handed_over.set(true);
+                Ok(())
+            },
         )
-        .map_err(|e| Error::new(&e))?;
+        .map_err(|e| Error::new(&after_the_handoff(&e, handed_over.get())))?;
         let log = ApprovalLog::default_path();
 
         let is_reveal = verified.kind == RequestKind::Reveal;
@@ -257,6 +292,15 @@ mod tests {
 
     /// The three approvals of a phone-held key are named as the approval
     /// block names them (passlane#120), and only an open is re-run.
+    #[test]
+    fn a_failure_after_the_handoff_says_where_the_answer_is() {
+        assert_eq!(after_the_handoff("no such request", false), "no such request");
+        let message = after_the_handoff("could not persist the replay store: disk full", true);
+        assert!(message.starts_with("could not persist the replay store: disk full. "));
+        assert!(message.contains("its answer is held there"), "{message}");
+        assert!(message.contains("cannot be presented again"), "{message}");
+    }
+
     #[test]
     fn an_approval_is_reported_in_the_words_of_the_approval_block() {
         let rid = "0123456789abcdef";

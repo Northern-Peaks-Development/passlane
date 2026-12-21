@@ -85,6 +85,9 @@ fn phone_held_key_unlock_flow() {
     // keepass-ng derives a per-vault challenge when a challenge-response
     // factor is enrolled; the CLI sends it, the phone answers it.
     let vault_challenge = [0x5fu8; 32];
+    // Every request carries a one-time response key; the CLI holds the
+    // private half until the answer is redeemed (SPEC §2).
+    let response_key = ResponseKey::generate(&mut rng).unwrap();
     let request = seal(
         &mut rng,
         &cli,
@@ -96,6 +99,7 @@ fn phone_held_key_unlock_flow() {
             requester: "anssi@macbook-pro".into(),
             scope: Scope::Once,
             challenge: Some(SecretHex::from_bytes(&vault_challenge)),
+            response_key: response_key.public_hex(),
         },
         now,
         &policy,
@@ -124,24 +128,27 @@ fn phone_held_key_unlock_flow() {
     let Body::ApprovalRequest {
         challenge,
         operation,
+        response_key: seal_to,
         ..
     } = &*opened
     else {
         panic!("expected approval request");
     };
     assert_eq!(*operation, Operation::Unlock);
+    let seal_to = PublicKey::from_hex(seal_to).unwrap();
     let challenge = challenge.as_ref().unwrap().as_bytes().unwrap();
     assert_eq!(challenge.as_slice(), vault_challenge.as_slice());
 
     // The phone computes the HMAC-SHA1 response with the held secret and
-    // answers (encrypted to the CLI's pinned key), echoing the request id.
+    // answers — sealed to the request's response key, never to the CLI's
+    // identity key — echoing the request id.
     let held_secret = [0xa1u8; 20]; // lives only on the phone
     let response = hmac_sha1(&held_secret, &challenge);
     let request_rid = request.header().rid.clone();
-    let answer = seal_reply(
+    let answer = seal_response(
         &mut rng,
         &phone,
-        &cli_pin.clone(),
+        &seal_to,
         Body::ApprovalResponse {
             decision: Decision::Allow,
             scope: Scope::Timed { seconds: 300 },
@@ -156,7 +163,17 @@ fn phone_held_key_unlock_flow() {
 
     // -- the CLI verifies the answer (rid match first, per SPEC §4) --
     assert_eq!(answer.header().rid, request.header().rid);
-    let answer_body = open(&cli, &[phone_pin], &answer, now + 20, &policy, &mut store).unwrap();
+    let answer_body = open_response(
+        &response_key,
+        std::slice::from_ref(&phone_pin),
+        &answer,
+        request.header().ts,
+        request.header().exp,
+        now + 20,
+        &policy,
+        &mut store,
+    )
+    .unwrap();
     let Body::ApprovalResponse {
         decision,
         response: got,
@@ -169,6 +186,89 @@ fn phone_held_key_unlock_flow() {
     assert_eq!(
         got.as_ref().unwrap().as_bytes().unwrap().as_slice(),
         response.as_slice()
+    );
+
+    // -- redeemed: the CLI erases the response key --
+    drop(response_key);
+
+    // The requester's identity is not a recipient of the answer: the API
+    // refuses the message type for an identity key, and HPKE with the
+    // identity key's scalar — the bare library call, no protocol checks
+    // in the way — does not open it.
+    let (identity_scalar, _signing_scalar) = cli.secret_bytes();
+    assert!(matches!(
+        open(
+            &cli,
+            std::slice::from_ref(&phone_pin),
+            &answer,
+            answer.header().ts,
+            &policy,
+            &mut InMemoryNonceStore::default()
+        ),
+        Err(Error::ResponseKeyRequired)
+    ));
+    assert!(bare_hpke_open(&identity_scalar, &answer).is_err());
+    // The same holds for the request's own private material: knowing the
+    // request (it is sealed to the phone) gives the public half only.
+    assert!(bare_hpke_open(&phone.secret_bytes().0, &answer).is_err());
+}
+
+/// HPKE open of an envelope's ciphertext with a raw scalar, straight from
+/// the library: suite, `info` and `aad` as SPEC §3 gives them, and none of
+/// this crate's checks.
+fn bare_hpke_open(
+    scalar: &[u8],
+    envelope: &Envelope,
+) -> std::result::Result<Vec<u8>, hpke_rs::HpkeError> {
+    use hpke_rs::hpke_types::{AeadAlgorithm, KdfAlgorithm, KemAlgorithm};
+    let hpke = hpke_rs::Hpke::<hpke_rs::rustcrypto::HpkeRustCrypto>::new(
+        hpke_rs::Mode::Base,
+        KemAlgorithm::DhKemP256,
+        KdfAlgorithm::HkdfSha256,
+        AeadAlgorithm::Aes256Gcm,
+    );
+    let mut info = b"passlane-approval/v1".to_vec();
+    info.push(envelope.header().t);
+    hpke.open(
+        &envelope.enc,
+        &hpke_rs::HpkePrivateKey::from(scalar.to_vec()),
+        &info,
+        &envelope.aad(),
+        &envelope.ct,
+        None,
+        None,
+        None,
+    )
+}
+
+/// The bare call above is a faithful reader: given the response key's
+/// scalar it does open the answer. (Otherwise its failures with the
+/// identity key would prove nothing.)
+#[test]
+fn the_bare_hpke_reader_opens_with_the_response_key() {
+    let mut rng = OsRng;
+    let policy = Policy::default();
+    let phone = IdentityKeys::generate(&mut rng).unwrap();
+    let key = ResponseKey::generate(&mut rng).unwrap();
+    let answer = seal_response(
+        &mut rng,
+        &phone,
+        &PublicKey(key.public()),
+        Body::ApprovalResponse {
+            decision: Decision::Allow,
+            scope: Scope::Once,
+            response: Some(SecretHex::from_bytes(&[0x33; 20])),
+        },
+        &"ab".repeat(16),
+        1_000,
+        &policy,
+    )
+    .unwrap();
+    let plaintext = bare_hpke_open(&key.secret_bytes(), &answer).unwrap();
+    assert!(
+        String::from_utf8(plaintext)
+            .unwrap()
+            .contains(&"33".repeat(20))
     );
 }
 
@@ -200,6 +300,7 @@ fn phone_held_key_enrollment_flow() {
 
     // One round trip: the CLI asks, the holder answers from `secret`.
     let mut round_trip = |sent: Operation, challenge: &[u8; 32], secret: &[u8]| {
+        let response_key = ResponseKey::generate(&mut rng).unwrap();
         let request = seal(
             &mut rng,
             &cli,
@@ -211,6 +312,7 @@ fn phone_held_key_enrollment_flow() {
                 requester: "anssi@macbook-pro".into(),
                 scope: Scope::Once,
                 challenge: Some(SecretHex::from_bytes(challenge)),
+                response_key: response_key.public_hex(),
             },
             now,
             &policy,
@@ -228,6 +330,7 @@ fn phone_held_key_enrollment_flow() {
         let Body::ApprovalRequest {
             operation,
             challenge: got,
+            response_key: seal_to,
             ..
         } = &*opened
         else {
@@ -239,10 +342,10 @@ fn phone_held_key_enrollment_flow() {
             got.as_ref().unwrap().as_bytes().unwrap().as_slice(),
             challenge
         );
-        let answer = seal_reply(
+        let answer = seal_response(
             &mut rng,
             &phone,
-            &cli_pin,
+            &PublicKey::from_hex(seal_to).unwrap(),
             Body::ApprovalResponse {
                 decision: Decision::Allow,
                 scope: Scope::Once,
@@ -256,10 +359,12 @@ fn phone_held_key_enrollment_flow() {
             &policy,
         )
         .unwrap();
-        let body = open(
-            &cli,
+        let body = open_response(
+            &response_key,
             std::slice::from_ref(&phone_pin),
             &answer,
+            request.header().ts,
+            request.header().exp,
             now + 2,
             &policy,
             &mut store,
@@ -305,12 +410,6 @@ fn late_redemption_of_an_in_time_approval() {
 
     let cli = IdentityKeys::generate(&mut rng).unwrap();
     let phone = IdentityKeys::generate(&mut rng).unwrap();
-    let cli_pin = PeerPin::new(
-        "cli",
-        PublicKey(cli.encryption_public()),
-        PublicKey::from_bytes(&cli.verifying_key().to_sec1_bytes()).unwrap(),
-        0,
-    );
     let phone_pin = PeerPin::new(
         "phone",
         PublicKey(phone.encryption_public()),
@@ -320,6 +419,7 @@ fn late_redemption_of_an_in_time_approval() {
 
     // 09:30:00 — the CLI emits an unlock request, TTL 300 s.
     let t0 = 1_760_000_000u64;
+    let key = ResponseKey::generate(&mut rng).unwrap();
     let request = seal(
         &mut rng,
         &cli,
@@ -331,6 +431,7 @@ fn late_redemption_of_an_in_time_approval() {
             requester: "anssi@macbook-pro".into(),
             scope: Scope::Once,
             challenge: Some(SecretHex::from_bytes(&[0x5fu8; 32])),
+            response_key: key.public_hex(),
         },
         t0,
         &policy,
@@ -342,10 +443,10 @@ fn late_redemption_of_an_in_time_approval() {
     // The phone answers with its own clock. Both observed skew
     // directions: ahead (ts stamped later than the truth) and behind.
     let answer = |decision_at: u64| {
-        seal_reply(
+        seal_response(
             &mut OsRng,
             &phone,
-            &cli_pin.clone(),
+            &PublicKey(key.public()),
             Body::ApprovalResponse {
                 decision: Decision::Allow,
                 scope: Scope::Once,
@@ -368,8 +469,8 @@ fn late_redemption_of_an_in_time_approval() {
     let in_time = answer(req_exp - 8); // decided just inside the window
     let mut store = InMemoryNonceStore::default();
     let redeemed_at = req_exp + 34; // the relay round trip outlasted exp
-    let body = open_reply(
-        &cli,
+    let body = open_response(
+        &key,
         std::slice::from_ref(&phone_pin),
         &in_time,
         req_ts,
@@ -389,8 +490,8 @@ fn late_redemption_of_an_in_time_approval() {
 
     // ...exactly once: the same blob again is a replay.
     assert!(matches!(
-        open_reply(
-            &cli,
+        open_response(
+            &key,
             std::slice::from_ref(&phone_pin),
             &in_time,
             req_ts,
@@ -409,8 +510,8 @@ fn late_redemption_of_an_in_time_approval() {
     for decision_at in [req_ts - 40, req_exp + 40] {
         let mut store = InMemoryNonceStore::default();
         assert!(
-            open_reply(
-                &cli,
+            open_response(
+                &key,
                 std::slice::from_ref(&phone_pin),
                 &answer(decision_at),
                 req_ts,
@@ -428,8 +529,8 @@ fn late_redemption_of_an_in_time_approval() {
     // refused however promptly it is redeemed.
     let late = answer(req_exp + skew + 1);
     assert!(matches!(
-        open_reply(
-            &cli,
+        open_response(
+            &key,
             std::slice::from_ref(&phone_pin),
             &late,
             req_ts,
@@ -447,8 +548,8 @@ fn late_redemption_of_an_in_time_approval() {
     assert_eq!(bound, req_ts + 2 * policy.ttl_secs);
     let mut fresh_store = InMemoryNonceStore::default();
     assert!(matches!(
-        open_reply(
-            &cli,
+        open_response(
+            &key,
             std::slice::from_ref(&phone_pin),
             &answer(req_ts + 60),
             req_ts,
@@ -496,6 +597,7 @@ fn file_backed_replay_across_instances() {
             requester: "test".into(),
             scope: Scope::Once,
             challenge: None,
+            response_key: ResponseKey::generate(&mut OsRng).unwrap().public_hex(),
         },
         now,
         &policy,
@@ -552,6 +654,7 @@ fn agent_ask_flow_shapes() {
         0,
     );
 
+    let key = ResponseKey::generate(&mut rng).unwrap();
     let request = seal(
         &mut rng,
         &cli,
@@ -566,6 +669,7 @@ fn agent_ask_flow_shapes() {
             requester: "claude-agent (deploy task)".into(),
             scope: Scope::Once,
             challenge: None,
+            response_key: key.public_hex(),
         },
         now,
         &policy,
@@ -592,10 +696,10 @@ fn agent_ask_flow_shapes() {
     assert!(requester.contains("agent"));
     assert!(matches!(operation, Operation::Reveal { .. }));
 
-    let deny = seal(
+    let deny = seal_response(
         &mut rng,
         &phone,
-        &cli_pin,
+        &PublicKey(key.public()),
         Body::ApprovalResponse {
             decision: Decision::Deny {
                 reason: Some("not while I'm afk".into()),
@@ -603,11 +707,22 @@ fn agent_ask_flow_shapes() {
             scope: Scope::Once,
             response: None,
         },
+        &request.header().rid,
         now + 1,
         &policy,
     )
     .unwrap();
-    let body = open(&cli, &[phone_pin], &deny, now + 2, &policy, &mut store).unwrap();
+    let body = open_response(
+        &key,
+        &[phone_pin],
+        &deny,
+        request.header().ts,
+        request.header().exp,
+        now + 2,
+        &policy,
+        &mut store,
+    )
+    .unwrap();
     let Body::ApprovalResponse { decision, .. } = &*body else {
         panic!()
     };

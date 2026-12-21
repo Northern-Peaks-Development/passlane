@@ -122,6 +122,11 @@ pub enum ApprovalError {
     Webauthn { message: String },
     /// An I/O error (the nonce store's file).
     Io { message: String },
+    /// The message speaks protocol version `got`; this build speaks
+    /// `supported`. Nothing of it was verified, opened or answered: the
+    /// older side has to be updated (the computer's passlane when `got`
+    /// is lower, this app when it is higher).
+    UnsupportedVersion { got: u8, supported: u8 },
 }
 
 impl From<error::Error> for ApprovalError {
@@ -140,8 +145,12 @@ impl From<error::Error> for ApprovalError {
             | error::Error::SessionTooLong(_) => Self::Freshness {
                 message: e.to_string(),
             },
-            error::Error::Version(v) => Self::Malformed {
-                message: format!("unsupported envelope version {v}"),
+            error::Error::Version(got) => Self::UnsupportedVersion {
+                got,
+                supported: message::VERSION,
+            },
+            error::Error::ResponseKeyRequired => Self::Malformed {
+                message: e.to_string(),
             },
             error::Error::Malformed(m) => Self::Malformed { message: m },
             error::Error::Encoding(m) => Self::Malformed { message: m },
@@ -189,6 +198,18 @@ impl std::fmt::Display for ApprovalError {
             | Self::Pairing { message }
             | Self::Webauthn { message }
             | Self::Io { message } => write!(f, "{message}"),
+            Self::UnsupportedVersion { got, supported } if got < supported => write!(
+                f,
+                "This request comes from an older version of passlane (protocol {got}; this \
+                 app speaks protocol {supported}). Update passlane on the computer and ask \
+                 again. Nothing was answered."
+            ),
+            Self::UnsupportedVersion { got, supported } => write!(
+                f,
+                "This request comes from a newer version of passlane (protocol {got}; this \
+                 app speaks protocol {supported}). Update this app and ask again. Nothing was \
+                 answered."
+            ),
         }
     }
 }
@@ -464,6 +485,13 @@ pub struct ApprovalRequestView {
     pub sent_at: u64,
     /// When the request expires (unix seconds).
     pub expires_at: u64,
+    /// The request's one-time response key: a 65-byte SEC1 public key.
+    /// The decision is sealed to this key and to nothing else — hand it
+    /// to [`approval_seal_decision`] together with `request_id`. Public
+    /// material: only the requester holds the private half, and only
+    /// until the answer is redeemed or the request can no longer be
+    /// answered.
+    pub response_key: Vec<u8>,
 }
 
 /// The result of opening a pairing envelope: who introduced itself, and
@@ -997,6 +1025,7 @@ pub fn approval_open_request(
             requester,
             scope,
             challenge,
+            response_key,
         } = &*body
         else {
             return Err(ApprovalError::Malformed {
@@ -1016,6 +1045,8 @@ pub fn approval_open_request(
             sender_kid: header.skid.clone(),
             sent_at: header.ts,
             expires_at: header.exp,
+            // Validated as a point on the curve when the body was opened.
+            response_key: PublicKey::from_hex(response_key)?.0.to_vec(),
         };
         let challenge = challenge
             .as_ref()
@@ -1065,8 +1096,11 @@ pub fn approval_generate_phone_key_secret() -> Arc<SecretBytes> {
 
 /// Sign and seal the approver's decision (the app side), answering the
 /// request whose id is `in_reply_to` (the opened request's
-/// `request_id`): HPKE-sealed to `peer`, signed by `identity`, echoing
-/// the request id. `response` is the 20-byte answer of
+/// `request_id`): HPKE-sealed to `response_key` — the opened request's
+/// one-time `response_key`, and never the requester's identity key —
+/// signed by `identity`, echoing the request id. Both values must come
+/// from the same opened request: an answer sealed to another request's
+/// key cannot be opened by anyone. `response` is the 20-byte answer of
 /// [`approval_answer_challenge`] when the decision allows an
 /// `Unlock`/`Save`/`EnrollKey` request; a denial must carry none — an
 /// answer would still unlock the vault for the requester being refused,
@@ -1077,7 +1111,7 @@ pub fn approval_generate_phone_key_secret() -> Arc<SecretBytes> {
 #[uniffi::export]
 pub fn approval_seal_decision(
     identity: Arc<ApprovalIdentity>,
-    peer: ApprovalPeerPin,
+    response_key: Vec<u8>,
     decision: ApprovalDecision,
     scope: ApprovalScope,
     response: Option<Arc<SecretBytes>>,
@@ -1092,7 +1126,7 @@ pub fn approval_seal_decision(
                 .to_string(),
         });
     }
-    let peer = peer.to_protocol()?;
+    let response_key = PublicKey::from_bytes(&response_key)?;
     let body = Body::ApprovalResponse {
         decision: decision.into(),
         scope: scope.into(),
@@ -1100,10 +1134,10 @@ pub fn approval_seal_decision(
             .as_ref()
             .map(|answer| SecretHex::from_bytes(answer.as_slice())),
     };
-    let envelope = envelope::seal_reply(
+    let envelope = envelope::seal_response(
         &mut OsRng,
         &identity.keys,
-        &peer,
+        &response_key,
         body,
         &in_reply_to,
         now,
@@ -1178,6 +1212,44 @@ mod tests {
     use super::*;
 
     /// A pin crosses both ways without losing a field.
+    /// A request's response key, as the opened request's view carries it.
+    fn a_response_key() -> Vec<u8> {
+        passlane_approval::keys::ResponseKey::generate(&mut OsRng)
+            .unwrap()
+            .public()
+            .to_vec()
+    }
+
+    /// A decision is sealed to a point on the curve or not at all, and
+    /// the version mismatch says which side to update.
+    #[test]
+    fn a_decision_needs_a_valid_response_key_and_versions_are_named() {
+        let identity = Arc::new(ApprovalIdentity::generate().unwrap());
+        for bad in [Vec::new(), vec![0x04; 65], vec![0u8; 64]] {
+            let sealed = approval_seal_decision(
+                identity.clone(),
+                bad,
+                ApprovalDecision::Allow,
+                ApprovalScope::Once,
+                None,
+                "a".repeat(32),
+                1_000,
+                approval_default_policy(),
+            );
+            assert!(matches!(sealed, Err(ApprovalError::Key { .. })), "{sealed:?}");
+        }
+        let older = ApprovalError::from(error::Error::Version(1));
+        assert!(matches!(
+            older,
+            ApprovalError::UnsupportedVersion { got: 1, supported } if supported == message::VERSION
+        ));
+        let text = older.to_string();
+        assert!(text.contains("Update passlane on the computer"), "{text}");
+        assert!(text.contains("Nothing was answered"), "{text}");
+        let newer = ApprovalError::from(error::Error::Version(message::VERSION + 1)).to_string();
+        assert!(newer.contains("Update this app"), "{newer}");
+    }
+
     #[test]
     fn pin_conversions_round_trip() {
         use passlane_approval::keys::WebauthnPin;
@@ -1218,19 +1290,13 @@ mod tests {
     #[test]
     fn a_wrong_length_answer_is_refused_at_seal() {
         let identity = ApprovalIdentity::generate().unwrap();
-        let peer = approval_new_pin(
-            "self".into(),
-            identity.encryption_public(),
-            identity.verifying_public(),
-            0,
-        )
-        .unwrap();
+        let response_key = a_response_key();
         let short = Arc::new(SecretBytes {
             bytes: Zeroizing::new(vec![0u8; 19]),
         });
         let sealed = approval_seal_decision(
             Arc::new(identity),
-            peer,
+            response_key,
             ApprovalDecision::Allow,
             ApprovalScope::Once,
             Some(short),
@@ -1248,17 +1314,11 @@ mod tests {
     #[test]
     fn a_denial_with_an_answer_is_refused_at_seal() {
         let identity = Arc::new(ApprovalIdentity::generate().unwrap());
-        let peer = approval_new_pin(
-            "self".into(),
-            identity.encryption_public(),
-            identity.verifying_public(),
-            0,
-        )
-        .unwrap();
+        let response_key = a_response_key();
         let answer = secret_bytes(&[0x42u8; 20]);
         let sealed = approval_seal_decision(
             identity.clone(),
-            peer.clone(),
+            response_key.clone(),
             ApprovalDecision::Deny { reason: None },
             ApprovalScope::Once,
             Some(answer),
@@ -1273,7 +1333,7 @@ mod tests {
         // A denial without an answer still seals.
         let sealed = approval_seal_decision(
             identity,
-            peer,
+            response_key,
             ApprovalDecision::Deny {
                 reason: Some("not now".into()),
             },

@@ -1,4 +1,4 @@
-//! Generate the cross-implementation test vectors (`vectors/v1.json`).
+//! Generate the cross-implementation test vectors (`vectors/v2.json`).
 //!
 //! Run from the crate directory:
 //!
@@ -58,6 +58,19 @@ fn main() {
     let mut rng = StdRng::seed_from_u64(42);
     let mut cases = Vec::new();
 
+    // The request's one-time response key, from a fixed scalar so the
+    // vector can publish both halves: the request carries the public one,
+    // the response opens with the private one and with nothing else.
+    let response_key_secret = {
+        let mut scalar = [0u8; 32];
+        use rand::RngCore;
+        StdRng::seed_from_u64(3).fill_bytes(&mut scalar);
+        scalar[0] %= 0x7f;
+        scalar
+    };
+    let response_key = ResponseKey::from_bytes(&response_key_secret).expect("fixed scalar");
+    let hex = |b: &[u8]| passlane_approval::encoding::hex_encode(b);
+
     // 1. Approval request with an HMAC challenge (the unlock scenario).
     let challenge = [0x2au8; 32];
     let request_body = Body::ApprovalRequest {
@@ -67,6 +80,7 @@ fn main() {
         requester: "anssi@macbook-pro".into(),
         scope: Scope::Once,
         challenge: Some(SecretHex::from_bytes(&challenge)),
+        response_key: response_key.public_hex(),
     };
     let request_body_json = serde_json::to_value(&request_body).unwrap();
     let request = seal(&mut rng, &cli, &phone_pin, request_body, now, &policy).unwrap();
@@ -94,40 +108,75 @@ fn main() {
             "exp": request.header().exp, "skid": request.header().skid, "rkid": request.header().rkid,
         },
         "body": request_body_json,
+        "response_key": {
+            "secret": hex(&response_key_secret),
+            "public": response_key.public_hex(),
+            "kid": response_key.kid(),
+        },
         "envelope_base64url": request.to_base64url(),
     }));
 
-    // 2. Approval response carrying the HMAC-SHA1 result (secret material).
+    // 2. The approval response answering case 1: sealed to that request's
+    //    response key (never to the CLI's identity key), carrying the
+    //    HMAC-SHA1 result (secret material).
     let response_bytes = [0x77u8; 20];
     let response_body = Body::ApprovalResponse {
         decision: Decision::Allow,
         scope: Scope::Timed { seconds: 300 },
         response: Some(SecretHex::from_bytes(&response_bytes)),
     };
-    let response = seal(
+    let response = seal_response(
         &mut rng,
         &phone,
-        &cli_pin,
+        &PublicKey(response_key.public()),
         response_body.clone(),
+        &request.header().rid,
         now,
         &policy,
     )
     .unwrap();
     let mut store = InMemoryNonceStore::default();
-    let opened = open(
-        &cli,
+    let opened = open_response(
+        &response_key,
         std::slice::from_ref(&phone_pin),
         &response,
+        request.header().ts,
+        request.header().exp,
         now + 1,
         &policy,
         &mut store,
     )
     .expect("vector response must open");
     assert_eq!(*opened, response_body);
+    // The identity key the response is NOT sealed to must refuse it.
+    assert!(matches!(
+        open(
+            &cli,
+            std::slice::from_ref(&phone_pin),
+            &response,
+            now + 1,
+            &policy,
+            &mut InMemoryNonceStore::default(),
+        ),
+        Err(Error::ResponseKeyRequired)
+    ));
     cases.push(json!({
         "name": "approval_response_with_secret",
         "sender": { "enc_secret": phone_enc, "sig_secret": phone_sig },
-        "recipient": { "enc_secret": cli_enc, "sig_secret": cli_sig },
+        // The requester's identity keys: given so that an implementation
+        // can prove they do NOT open the response.
+        "requester": { "enc_secret": cli_enc, "sig_secret": cli_sig },
+        "response_key": {
+            "secret": hex(&response_key_secret),
+            "public": response_key.public_hex(),
+            "kid": response_key.kid(),
+        },
+        "request": { "rid": request.header().rid, "ts": request.header().ts, "exp": request.header().exp },
+        "expected_header": {
+            "v": response.header().v, "t": response.header().t, "ts": response.header().ts,
+            "exp": response.header().exp, "skid": response.header().skid,
+            "rkid": response.header().rkid, "rid": response.header().rid,
+        },
         "sender_pin": phone_pin,
         "now": now,
         "policy": { "ttl_secs": policy.ttl_secs, "max_ttl_secs": policy.max_ttl_secs,
@@ -182,13 +231,15 @@ fn main() {
         },
         "note": "Open each envelope_base64url with the recipient's enc_secret and verify with \
                  sender_pin.sig_pub (hex SEC1). The ephemeral HPKE secret is inside the envelope; \
-                 no RNG is needed to open.",
+                 no RNG is needed to open. An approval response has no identity-key recipient: \
+                 it opens with response_key.secret (the one-time key its request carried, \
+                 kid purpose 'rsp') and must NOT open with requester.enc_secret.",
         "cases": cases,
     });
 
     let out_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("vectors");
     std::fs::create_dir_all(&out_dir).unwrap();
-    let path = out_dir.join("v1.json");
+    let path = out_dir.join("v2.json");
     std::fs::write(&path, serde_json::to_vec_pretty(&vectors).unwrap()).unwrap();
     println!(
         "wrote {} ({} cases)",

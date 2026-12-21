@@ -573,6 +573,7 @@ mod pending_tests {
             challenge: None,
             link: None,
             holder_kid: None,
+            response_key: None,
             state: RequestState::Pending,
         }
     }

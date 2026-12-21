@@ -25,6 +25,12 @@
 //! - `approval_identity.json` / `approval_peers.json` (protocol crate)
 //! - `.approval_nonces` — the replay store
 //! - `approval_pending.json` — pending requests and grants
+//!
+//! Every request carries a one-time **response key** (passlane-approval
+//! SPEC §2); its answer is sealed to that key and opens with nothing
+//! else. Where the private half is while the request is pending is the
+//! request's [`KeyCustody`]; it is erased when the answer is redeemed, or
+//! when the request's redemption deadline passes.
 
 pub mod cose;
 pub mod display;
@@ -36,14 +42,14 @@ use std::path::PathBuf;
 use rand::rngs::OsRng;
 
 use passlane_approval::envelope::Envelope;
-use passlane_approval::keys::{IdentityKeys, PeerPin, PublicKey};
+use passlane_approval::keys::{IdentityKeys, PeerPin, PublicKey, ResponseKey};
 use passlane_approval::message::{Body, Decision, MessageType, Operation, Scope};
 use passlane_approval::policy::Policy;
 use passlane_approval::replay::FileNonceStore;
 use passlane_approval::store::{load_or_generate_identity, load_peers, save_peers};
 use passlane_approval::webauthn::WebauthnAssertion;
 
-use pending::{PendingRequest, PendingStore, RequestKind, RequestState};
+use pending::{PendingRequest, PendingStore, RequestKind, RequestState, StoredResponseKey};
 
 /// Default home of the approval domain (passlane#84): the canonical
 /// `approve.northernpeaks.dev`, which serves the Phase 0 page *and* the
@@ -266,6 +272,85 @@ pub struct EmittedRequest {
     /// be redeemed (SPEC §4's total-lifetime bound — the approver's
     /// decision must be in time; the relay round trip may take longer).
     pub redeem_until: u64,
+    /// The request's response key, when its custody is
+    /// [`KeyCustody::Caller`]: this is then the only copy, and dropping
+    /// it erases it. `None` for every other custody.
+    pub response_key: Option<std::sync::Arc<ResponseKey>>,
+}
+
+/// Takes a response key into memory that outlives this process: the
+/// arguments are the request id, the vault, the key and the request's
+/// redemption deadline (unix seconds). `Err` says why it could not.
+pub type HoldKey<'a> = &'a dyn Fn(&str, &str, &ResponseKey, u64) -> Result<(), String>;
+
+/// Gives up a key a [`HoldKey`] took, by request id: the request it was
+/// held for could not be recorded and does not exist.
+pub type ReleaseKey<'a> = &'a dyn Fn(&str);
+
+/// Where the private half of a request's response key is while the
+/// request is pending (passlane-approval SPEC §2). The answer to the
+/// request opens with that key only, so this decides who can redeem it.
+#[derive(Clone, Copy)]
+pub enum KeyCustody<'a> {
+    /// The command that asks keeps it, in its own memory, and waits for
+    /// the answer itself (a paste at its prompt). Nothing else can redeem
+    /// the answer, and the key dies with the command.
+    Caller,
+    /// A holder outside this process — the session agent — keeps it in
+    /// memory, so that `passlane approve` can redeem the answer after
+    /// this command has exited or while it waits. If the holder cannot
+    /// take the key, the request is not emitted at all; if the request
+    /// then cannot be recorded, the holder gives the key up again.
+    Held(HoldKey<'a>, ReleaseKey<'a>),
+    /// The pending record keeps it, in `approval_pending.json`. For
+    /// reveal requests only: their answer is a decision, never a
+    /// challenge response. [`emit_to`] refuses it for any other request.
+    Record,
+}
+
+/// Why a request was not emitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EmitError {
+    /// Nothing could hold the request's response key ([`KeyCustody::Held`]):
+    /// the reason, as the holder gave it. No request exists.
+    KeyNotHeld(String),
+    /// Anything else, as a message.
+    Failed(String),
+}
+
+impl std::fmt::Display for EmitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::KeyNotHeld(why) => write!(
+                f,
+                "nothing could hold the request's response key in memory: {why}"
+            ),
+            Self::Failed(message) => f.write_str(message),
+        }
+    }
+}
+
+impl From<String> for EmitError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+/// The response keys' public halves of the requests the tests emitted, by
+/// request id: what the mocked approver seals its answers to. The real
+/// approvers read the key from the request they decrypted.
+#[cfg(test)]
+pub(crate) static TEST_RESPONSE_KEYS: std::sync::Mutex<
+    Option<std::collections::HashMap<String, PublicKey>>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn note_test_response_key(rid: &str, key: &ResponseKey) {
+    TEST_RESPONSE_KEYS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(Default::default)
+        .insert(rid.to_string(), PublicKey(key.public()));
 }
 
 /// What a request is about, as the pending store records it.
@@ -307,14 +392,36 @@ impl<'a> RequestTarget<'a> {
 ///
 /// `entry_id` is the entry's stable UUID — grants match on it, never on
 /// the display title. `requested_timed` is the widest reuse a response may
-/// offer (`None`: single use only).
+/// offer (`None`: single use only). `response_key` is the request's
+/// one-time key — `body` must carry its public half — and `custody` says
+/// where its private half is kept until the answer is redeemed.
 pub fn emit_to(
     dir: &std::path::Path,
     peer: &PeerPin,
     target: RequestTarget<'_>,
     body: Body,
     requested_timed: Option<u32>,
-) -> Result<EmittedRequest, String> {
+    response_key: ResponseKey,
+    custody: KeyCustody<'_>,
+) -> Result<EmittedRequest, EmitError> {
+    match &body {
+        Body::ApprovalRequest {
+            response_key: carried,
+            ..
+        } if *carried == response_key.public_hex() => {}
+        _ => {
+            return Err(EmitError::Failed(
+                "internal: the request does not carry the response key it was given".to_string(),
+            ));
+        }
+    }
+    // The answer to a challenge request is the bytes that open a vault:
+    // its key is never written to a file.
+    if matches!(custody, KeyCustody::Record) && target.kind.carries_challenge() {
+        return Err(EmitError::Failed(
+            "internal: the response key of a challenge request is held in memory only".to_string(),
+        ));
+    }
     let identity = load_identity(dir)?;
     let now = now_secs();
     // Ceremony requests (enroll_key, save) are single-shot human
@@ -337,6 +444,19 @@ pub fn emit_to(
     // answer it (checked at verification, against the response's sender).
     let holder_kid = peer.enc_kid().ok();
 
+    // The key finds its keeper before the request can be seen by anyone:
+    // a request nobody could redeem is not emitted.
+    #[cfg(test)]
+    note_test_response_key(&rid, &response_key);
+    let (stored_key, kept_key) = match custody {
+        KeyCustody::Caller => (None, Some(std::sync::Arc::new(response_key))),
+        KeyCustody::Held(hold, _) => {
+            hold(&rid, target.vault, &response_key, redeem_until).map_err(EmitError::KeyNotHeld)?;
+            (None, None)
+        }
+        KeyCustody::Record => (Some(StoredResponseKey::of(&response_key)), None),
+    };
+
     // Recording runs under the store's exclusive lock (and persists the
     // pruning of dead records) — a concurrent consume/approve can never
     // be overwritten by this stale view.
@@ -354,16 +474,24 @@ pub fn emit_to(
             challenge: target.challenge.map(str::to_string),
             link: Some(link.clone()),
             holder_kid,
+            response_key: stored_key,
             state: RequestState::Pending,
         });
     })
-    .map_err(|e| format!("could not record the pending request: {e}"))?;
+    .map_err(|e| {
+        // No request exists, so nothing is left holding a key for one.
+        if let KeyCustody::Held(_, release) = custody {
+            release(&rid);
+        }
+        format!("could not record the pending request: {e}")
+    })?;
     Ok(EmittedRequest {
         rid,
         link,
         envelope: encoded,
         exp,
         redeem_until,
+        response_key: kept_key,
     })
 }
 
@@ -383,6 +511,7 @@ pub fn emit_approval_request(
          page ('passlane approvals enroll') first"
             .to_string()
     })?;
+    let response_key = new_response_key()?;
     let body = Body::ApprovalRequest {
         vault_id: vault.to_string(),
         vault_name: vault.to_string(),
@@ -393,7 +522,11 @@ pub fn emit_approval_request(
         requester: requester.to_string(),
         scope: Scope::Once,
         challenge: None,
+        response_key: response_key.public_hex(),
     };
+    // A reveal is asked for by a command that exits and is run again; its
+    // answer is a decision and carries no secret, so its key waits in the
+    // pending record (erased at redemption or at the deadline).
     emit_to(
         dir,
         peer,
@@ -407,7 +540,16 @@ pub fn emit_approval_request(
         },
         body,
         None,
+        response_key,
+        KeyCustody::Record,
     )
+    .map_err(|e| e.to_string())
+}
+
+/// A fresh one-time response key for a request about to be emitted.
+pub fn new_response_key() -> Result<ResponseKey, String> {
+    ResponseKey::generate(&mut OsRng)
+        .map_err(|e| format!("could not generate the request's response key: {e}"))
 }
 
 /// The body of a challenge-bearing request (SPEC §7): the operation, the
@@ -415,7 +557,8 @@ pub fn emit_approval_request(
 /// scope the request suggests — what the approval screen offers and
 /// `emit_to`'s `requested_timed` ceiling must agree on (an `Unlock`
 /// request offers the timed scope, passlane#94; the caller decides and
-/// passes both).
+/// passes both). `response_key` is the request's one-time key: the body
+/// carries its public half, and the same key goes to [`emit_to`].
 pub fn challenge_request_body(
     vault_id: &str,
     vault_name: &str,
@@ -423,6 +566,7 @@ pub fn challenge_request_body(
     challenge: &[u8],
     requester: &str,
     scope: Scope,
+    response_key: &ResponseKey,
 ) -> Result<Body, String> {
     if !RequestKind::from_operation(&operation).carries_challenge() {
         return Err(
@@ -446,6 +590,7 @@ pub fn challenge_request_body(
         requester: requester.to_string(),
         scope,
         challenge: Some(passlane_approval::message::SecretHex::from_bytes(challenge)),
+        response_key: response_key.public_hex(),
     })
 }
 
@@ -547,13 +692,44 @@ pub struct ResponseHandoff<'a> {
     pub scope: Scope,
 }
 
+/// Where the response key of a pending request is found when its answer
+/// is redeemed — for the requests whose key is not in the pending record
+/// (see [`KeyCustody`]).
+pub trait ResponseKeys {
+    /// The key held for request `rid`, or why there is none.
+    fn key(&self, rid: &str) -> Result<std::sync::Arc<ResponseKey>, String>;
+    /// The answer to `rid` was redeemed: erase the key.
+    fn erase(&self, rid: &str);
+}
+
+/// The key of the one request the running command emitted and waits for
+/// ([`KeyCustody::Caller`]).
+pub struct CallersKey<'a>(pub &'a EmittedRequest);
+
+impl ResponseKeys for CallersKey<'_> {
+    fn key(&self, rid: &str) -> Result<std::sync::Arc<ResponseKey>, String> {
+        match &self.0.response_key {
+            Some(key) if rid == self.0.rid => Ok(key.clone()),
+            _ => Err(format!(
+                "this command holds no response key for request {rid}"
+            )),
+        }
+    }
+
+    /// Nothing to do: the one copy is the caller's, and goes with it.
+    fn erase(&self, _rid: &str) {}
+}
+
 /// Verify a pasted response blob and release (or refuse) the pending
 /// request it answers.
 ///
 /// Order (SPEC §10): parse → rid must match a still-pending request →
-/// open() (freshness, sender pinning, WebAuthn assertion, AEAD, replay
-/// recording) → hand a challenge response to `handoff` → grant, consume
-/// or deny. The replay store is persisted only after full verification
+/// find the request's response key (the pending record for a reveal,
+/// `keys` otherwise) → open_response() (freshness, sender pinning,
+/// WebAuthn assertion, AEAD under that key, replay recording) → hand a
+/// challenge response to `handoff` → grant, consume or deny, and erase
+/// the response key. A response that fails anywhere before that leaves
+/// the key where it is, so the genuine answer can still be redeemed. The replay store is persisted only after full verification
 /// and — for a challenge response — only once `handoff` has accepted it,
 /// so a handoff that fails leaves the response presentable again. The
 /// pending record only changes state for a verified decision. Everything
@@ -564,18 +740,17 @@ pub fn verify_response(
     dir: &std::path::Path,
     blob: &str,
     disposition: Disposition,
+    keys: &dyn ResponseKeys,
     handoff: &dyn Fn(&ResponseHandoff<'_>) -> Result<(), String>,
 ) -> Result<VerifiedResponse, String> {
     let cleaned: String = blob.chars().filter(|c| !c.is_whitespace()).collect();
-    let envelope = Envelope::from_base64url(&cleaned)
-        .map_err(|e| format!("the response is not a valid envelope: {e}"))?;
+    let envelope = Envelope::from_base64url(&cleaned).map_err(not_an_envelope)?;
     let header = envelope.header();
     if header.t != MessageType::ApprovalResponse as u8 {
         return Err("the envelope is not an approval response (wrong message type)".to_string());
     }
     let rid = header.rid.clone();
 
-    let identity = load_identity(dir)?;
     let peers = load_peers_pinned(dir)?;
     let mut nonces =
         FileNonceStore::load(&nonce_store_path(dir)).map_err(|e| format!("replay store: {e}"))?;
@@ -645,8 +820,28 @@ pub fn verify_response(
         use passlane_approval::replay::NonceStore;
         nonces.prune(now);
 
-        let body = passlane_approval::envelope::open_reply(
-            &identity,
+        // The response opens with the request's own key and with nothing
+        // else. A reveal's key is in its record; the key of a request
+        // answered with a challenge response is never in a file, whatever
+        // a record claims.
+        let key_is_recorded = record.response_key.is_some();
+        let response_key = match (&record.response_key, record.kind.carries_challenge()) {
+            (Some(stored), false) => std::sync::Arc::new(stored.to_key().map_err(|e| {
+                format!("the response key recorded for request {rid} is not usable: {e}")
+            })?),
+            (Some(_), true) => {
+                return Err(format!(
+                    "request {rid} has a response key in the pending store, where the key of \
+                     a {} request is never kept; it is refused. Re-run the command to ask \
+                     again.",
+                    record.kind.label()
+                ));
+            }
+            (None, _) => keys.key(&rid)?,
+        };
+
+        let body = passlane_approval::envelope::open_response(
+            &response_key,
             &peers,
             &envelope,
             record.created,
@@ -656,6 +851,7 @@ pub fn verify_response(
             &mut nonces,
         )
         .map_err(|e| format!("the approval response failed verification: {e}"))?;
+        drop(response_key);
 
         let Body::ApprovalResponse {
             decision,
@@ -753,6 +949,11 @@ pub fn verify_response(
                         }
                     }
                 }
+                // Redeemed: the record's copy went with the state change
+                // above; a key that was held elsewhere is erased there.
+                if !key_is_recorded {
+                    keys.erase(&rid);
+                }
                 Ok(VerifiedResponse {
                     outcome: ApproveOutcome::Allowed {
                         rid,
@@ -771,6 +972,9 @@ pub fn verify_response(
                     .save()
                     .map_err(|e| format!("could not persist the replay store: {e}"))?;
                 pending.deny(&rid);
+                if !key_is_recorded {
+                    keys.erase(&rid);
+                }
                 Ok(VerifiedResponse {
                     outcome: ApproveOutcome::Denied {
                         rid,
@@ -787,13 +991,41 @@ pub fn verify_response(
     .map_err(|e| format!("could not update the pending-request store: {e}"))?
 }
 
+/// What to say about a blob that does not parse as an envelope. A
+/// response in another protocol version gets the one sentence that
+/// helps: which side to update. It was not opened, and it never will be —
+/// an older responder seals to a key this version does not accept
+/// answers under.
+fn not_an_envelope(e: passlane_approval::Error) -> String {
+    match e {
+        passlane_approval::Error::Version(got) if got < passlane_approval::message::VERSION => {
+            format!(
+                "this approval response was made by an older version of the Passlane app or \
+                 approval page (protocol {got}; this passlane speaks protocol {}). It was not \
+                 opened and cannot be used. Update the app — or reload the approval page — and \
+                 approve the request again.",
+                passlane_approval::message::VERSION
+            )
+        }
+        passlane_approval::Error::Version(got) => format!(
+            "this approval response was made by a newer version of the Passlane app or \
+             approval page (protocol {got}; this passlane speaks protocol {}). It was not \
+             opened. Update passlane on this computer and ask again.",
+            passlane_approval::message::VERSION
+        ),
+        other => format!("the response is not a valid envelope: {other}"),
+    }
+}
+
 /// [`verify_response`] leaving the request granted and ignoring any
-/// answer. The binary's one caller — `passlane approve --response` —
-/// hands the answer to the session agent instead; this is the shape the
-/// tests use for a plain approval.
+/// answer. The binary's
+/// one caller — `passlane approve --response` — hands the answer to the
+/// session agent instead; this is the shape the tests use for a plain
+/// approval.
 #[cfg(test)]
 pub fn approve_response(dir: &std::path::Path, blob: &str) -> Result<ApproveOutcome, String> {
-    verify_response(dir, blob, Disposition::Grant, &|_| Ok(())).map(|verified| verified.outcome)
+    verify_response(dir, blob, Disposition::Grant, &TestKeys, &|_| Ok(()))
+        .map(|verified| verified.outcome)
 }
 
 // ---------------------------------------------------------------------------
@@ -1263,6 +1495,84 @@ pub(crate) fn mock_page() -> (PeerPin, IdentityKeys, p256::ecdsa::SigningKey) {
     (pin, page, passkey)
 }
 
+/// The public half of the response key of a request the tests emitted
+/// (or fabricated): what its approver seals to.
+#[cfg(test)]
+pub(crate) fn test_response_key(rid: &str) -> PublicKey {
+    TEST_RESPONSE_KEYS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|keys| keys.get(rid).copied())
+        .unwrap_or_else(|| panic!("no test request {rid} was emitted"))
+}
+
+/// The tests' stand-in for the session agent's keeping of response keys:
+/// process memory, by request id.
+#[cfg(test)]
+pub(crate) struct TestKeys;
+
+#[cfg(test)]
+static TEST_HELD_KEYS: std::sync::Mutex<
+    Option<std::collections::HashMap<String, std::sync::Arc<ResponseKey>>>,
+> = std::sync::Mutex::new(None);
+
+/// [`KeyCustody::Held`] for the tests: keeps the key where [`TestKeys`]
+/// finds it.
+#[cfg(test)]
+pub(crate) fn test_hold(
+    rid: &str,
+    _vault: &str,
+    key: &ResponseKey,
+    _until: u64,
+) -> Result<(), String> {
+    let copy = ResponseKey::from_bytes(&key.secret_bytes()).map_err(|e| e.to_string())?;
+    TEST_HELD_KEYS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(Default::default)
+        .insert(rid.to_string(), std::sync::Arc::new(copy));
+    Ok(())
+}
+
+/// The release half of [`test_hold`].
+#[cfg(test)]
+pub(crate) fn test_release(rid: &str) {
+    if let Some(keys) = TEST_HELD_KEYS.lock().unwrap().as_mut() {
+        keys.remove(rid);
+    }
+}
+
+#[cfg(test)]
+impl TestKeys {
+    /// Whether a key is still held for the request.
+    pub(crate) fn holds(rid: &str) -> bool {
+        TEST_HELD_KEYS
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|keys| keys.contains_key(rid))
+    }
+}
+
+#[cfg(test)]
+impl ResponseKeys for TestKeys {
+    fn key(&self, rid: &str) -> Result<std::sync::Arc<ResponseKey>, String> {
+        TEST_HELD_KEYS
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|keys| keys.get(rid).cloned())
+            .ok_or_else(|| format!("no response key is held for request {rid}"))
+    }
+
+    fn erase(&self, rid: &str) {
+        if let Some(keys) = TEST_HELD_KEYS.lock().unwrap().as_mut() {
+            keys.remove(rid);
+        }
+    }
+}
+
 /// The mock page's WebAuthn coordinates (kept in sync with
 /// [`mock_page_response`]).
 #[cfg(test)]
@@ -1322,16 +1632,15 @@ pub(crate) fn mock_page_answer_at(
     scope: Scope,
     decision_at: u64,
 ) -> Envelope {
-    let cli_pin = PeerPin::new(
-        "cli",
-        PublicKey(cli.encryption_public()),
-        PublicKey::from_bytes(&cli.verifying_key().to_sec1_bytes()).unwrap(),
-        0,
-    );
+    // The page reads the response key from the request it decrypted;
+    // the mock looks it up by request id. The CLI's identity is no part
+    // of an answer any more.
+    let _ = cli;
+    let response_key = test_response_key(request_rid);
     let (pending, challenge) = passlane_approval::envelope::seal_webauthn(
         &mut OsRng,
         page,
-        &cli_pin,
+        &response_key,
         Body::ApprovalResponse {
             decision,
             scope,
@@ -1605,10 +1914,17 @@ mod tests {
                     passlane_approval::replay::FileNonceStore::load(&nonce_store_path(dir))
                         .unwrap();
                 let peers = load_peers_pinned(dir).unwrap();
-                passlane_approval::envelope::open(
-                    &load_identity(dir).unwrap(),
+                let record = PendingStore::load(dir)
+                    .unwrap()
+                    .find(&emitted.rid)
+                    .cloned()
+                    .unwrap();
+                passlane_approval::envelope::open_response(
+                    &record.response_key.as_ref().unwrap().to_key().unwrap(),
                     &peers,
                     &answer,
+                    record.created,
+                    record.exp,
                     now_secs(),
                     &Policy::default(),
                     &mut nonces,
@@ -1702,18 +2018,11 @@ mod tests {
         {
             let (pin, page, _passkey) = mock_page();
             pin_approver(dir, pin, None).unwrap();
-            let cli = load_identity(dir).unwrap();
-            let cli_pin = PeerPin::new(
-                "cli",
-                PublicKey(cli.encryption_public()),
-                PublicKey::from_bytes(&cli.verifying_key().to_sec1_bytes()).unwrap(),
-                0,
-            );
             // A response echoing a rid nothing requested.
-            let foreign = passlane_approval::envelope::seal_reply(
+            let foreign = passlane_approval::envelope::seal_response(
                 &mut OsRng,
                 &page,
-                &cli_pin,
+                &PublicKey(new_response_key().unwrap().public()),
                 Body::ApprovalResponse {
                     decision: Decision::Allow,
                     scope: Scope::Once,
@@ -1751,7 +2060,6 @@ mod tests {
         {
             let (pin, page, passkey) = mock_page();
             pin_approver(dir, pin, None).unwrap();
-            let cli = load_identity(dir).unwrap();
             let emitted = emit_approval_request(
                 dir,
                 "default",
@@ -1764,16 +2072,10 @@ mod tests {
 
             // Build the Allow{Timed} response the way a hostile or buggy
             // responder would.
-            let cli_pin = PeerPin::new(
-                "cli",
-                PublicKey(cli.encryption_public()),
-                PublicKey::from_bytes(&cli.verifying_key().to_sec1_bytes()).unwrap(),
-                0,
-            );
             let (pending, challenge) = passlane_approval::envelope::seal_webauthn(
                 &mut OsRng,
                 &page,
-                &cli_pin,
+                &test_response_key(&emitted.rid),
                 Body::ApprovalResponse {
                     decision: Decision::Allow,
                     scope: Scope::Timed { seconds: 900 },
@@ -1880,6 +2182,7 @@ mod tests {
             RequestKind::EnrollKey => Operation::EnrollKey,
             RequestKind::Reveal => panic!("a reveal carries no challenge"),
         };
+        let key = new_response_key().unwrap();
         let body = challenge_request_body(
             "default",
             "default",
@@ -1887,6 +2190,7 @@ mod tests {
             challenge,
             "test-user",
             Scope::Once,
+            &key,
         )
         .unwrap();
         emit_to(
@@ -1895,8 +2199,59 @@ mod tests {
             RequestTarget::challenge("default", kind, &hex),
             body,
             None,
+            key,
+            KeyCustody::Held(&test_hold, &test_release),
         )
         .unwrap()
+    }
+
+    /// A request that cannot be recorded does not exist, and the holder
+    /// of its response key gives the key up again.
+    #[test]
+    fn a_request_that_cannot_be_recorded_leaves_no_key_held() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path();
+        let (pin, _page, _passkey) = mock_page();
+        pin_approver(dir, pin, None).unwrap();
+        let peer = load_peers_pinned(dir).unwrap().remove(0);
+        // The pending store cannot be written: a directory is in its place.
+        std::fs::create_dir(dir.join("approval_pending.json")).unwrap();
+
+        let held = std::cell::RefCell::new(Vec::<String>::new());
+        let hold = |rid: &str, _: &str, _: &ResponseKey, _: u64| {
+            held.borrow_mut().push(rid.to_string());
+            Ok(())
+        };
+        let release = |rid: &str| held.borrow_mut().retain(|r| r != rid);
+
+        let challenge = [0x5fu8; 32];
+        let hex = passlane_approval::encoding::hex_encode(&challenge);
+        let key = new_response_key().unwrap();
+        let body = challenge_request_body(
+            "vault-1",
+            "default",
+            Operation::Unlock,
+            &challenge,
+            "test-user",
+            Scope::Once,
+            &key,
+        )
+        .unwrap();
+        let err = emit_to(
+            dir,
+            &peer,
+            RequestTarget::challenge("default", RequestKind::Unlock, &hex),
+            body,
+            None,
+            key,
+            KeyCustody::Held(&hold, &release),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, EmitError::Failed(m) if m.contains("could not record")),
+            "{err}"
+        );
+        assert!(held.borrow().is_empty(), "the key is given up again");
     }
 
     #[test]
@@ -1969,18 +2324,35 @@ mod tests {
                 },
                 &[0u8; 32],
                 "r",
-                Scope::Once
+                Scope::Once,
+                &new_response_key().unwrap()
             )
             .is_err()
         );
         assert!(
-            challenge_request_body("v", "v", Operation::Unlock, &[0u8; 20], "r", Scope::Once)
-                .is_err(),
+            challenge_request_body(
+                "v",
+                "v",
+                Operation::Unlock,
+                &[0u8; 20],
+                "r",
+                Scope::Once,
+                &new_response_key().unwrap()
+            )
+            .is_err(),
             "the challenge is the 32-byte KDF seed"
         );
         assert!(
-            challenge_request_body("v", "v", Operation::EnrollKey, &[7u8; 32], "r", Scope::Once)
-                .is_ok()
+            challenge_request_body(
+                "v",
+                "v",
+                Operation::EnrollKey,
+                &[7u8; 32],
+                "r",
+                Scope::Once,
+                &new_response_key().unwrap()
+            )
+            .is_ok()
         );
     }
 
@@ -2006,6 +2378,7 @@ mod tests {
             // Emit to the FIRST pin, explicitly — with two pinned, the
             // helper's "remove(0)" pick is whichever loads first.
             let challenge = [0xa1u8; 32];
+            let key = new_response_key().unwrap();
             let body = challenge_request_body(
                 "default",
                 "default",
@@ -2013,6 +2386,7 @@ mod tests {
                 &challenge,
                 "test-user",
                 Scope::Once,
+                &key,
             )
             .unwrap();
             let peers = load_peers_pinned(dir).unwrap();
@@ -2031,6 +2405,8 @@ mod tests {
                 ),
                 body,
                 None,
+                key,
+                KeyCustody::Held(&test_hold, &test_release),
             )
             .unwrap();
 
@@ -2044,7 +2420,7 @@ mod tests {
                 Scope::Once,
             )
             .to_base64url();
-            let err = verify_response(dir, &blob, Disposition::ConsumeNow, &|_| Ok(()))
+            let err = verify_response(dir, &blob, Disposition::ConsumeNow, &TestKeys, &|_| Ok(()))
                 .expect_err("a response from the wrong approver is refused");
             assert!(err.contains("was addressed to approver"), "{err}");
             assert!(
@@ -2095,16 +2471,17 @@ mod tests {
             .to_base64url();
 
             let handed = std::cell::RefCell::new(Vec::new());
-            let verified = verify_response(dir, &blob, Disposition::ConsumeNow, &|handoff| {
-                assert_eq!(handoff.rid, emitted.rid);
-                assert_eq!(handoff.vault, "default");
-                assert_eq!(handoff.kind, RequestKind::Unlock);
-                assert_eq!(handoff.challenge, Some("a1".repeat(32).as_str()));
-                assert_eq!(handoff.scope, Scope::Once);
-                *handed.borrow_mut() = handoff.response.to_vec();
-                Ok(())
-            })
-            .unwrap();
+            let verified =
+                verify_response(dir, &blob, Disposition::ConsumeNow, &TestKeys, &|handoff| {
+                    assert_eq!(handoff.rid, emitted.rid);
+                    assert_eq!(handoff.vault, "default");
+                    assert_eq!(handoff.kind, RequestKind::Unlock);
+                    assert_eq!(handoff.challenge, Some("a1".repeat(32).as_str()));
+                    assert_eq!(handoff.scope, Scope::Once);
+                    *handed.borrow_mut() = handoff.response.to_vec();
+                    Ok(())
+                })
+                .unwrap();
             assert_eq!(
                 handed.into_inner(),
                 answer,
@@ -2152,7 +2529,7 @@ mod tests {
             )
             .to_base64url();
 
-            let err = verify_response(dir, &blob, Disposition::Grant, &|_| {
+            let err = verify_response(dir, &blob, Disposition::Grant, &TestKeys, &|_| {
                 Err("nowhere to keep it".to_string())
             })
             .unwrap_err();
@@ -2163,7 +2540,7 @@ mod tests {
             let pending = PendingStore::load(dir).unwrap();
             assert_eq!(pending.records()[0].state, RequestState::Pending);
             let got = std::cell::RefCell::new(Vec::new());
-            verify_response(dir, &blob, Disposition::Grant, &|handoff| {
+            verify_response(dir, &blob, Disposition::Grant, &TestKeys, &|handoff| {
                 got.borrow_mut().clear();
                 got.borrow_mut().extend_from_slice(handoff.response);
                 Ok(())
@@ -2222,7 +2599,7 @@ mod tests {
                 },
             )
             .to_base64url();
-            let verified = verify_response(dir, &deny, Disposition::ConsumeNow, &|_| {
+            let verified = verify_response(dir, &deny, Disposition::ConsumeNow, &TestKeys, &|_| {
                 panic!("a denial hands nothing over")
             })
             .unwrap();
@@ -2255,6 +2632,7 @@ mod tests {
         use rand::RngCore;
         let mut rid_bytes = [0u8; 16];
         OsRng.fill_bytes(&mut rid_bytes);
+        let key = new_response_key().unwrap();
         let record = PendingRequest {
             rid: passlane_approval::encoding::hex_encode(&rid_bytes),
             vault: "default".into(),
@@ -2268,9 +2646,11 @@ mod tests {
             challenge: None,
             link: None,
             holder_kid: holder.enc_kid().ok(),
+            response_key: Some(StoredResponseKey::of(&key)),
             state: RequestState::Pending,
         };
         let rid = record.rid.clone();
+        note_test_response_key(&rid, &key);
         let path = dir.join("approval_pending.json");
         let mut records: Vec<PendingRequest> = std::fs::read(&path)
             .ok()

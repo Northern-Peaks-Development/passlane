@@ -158,8 +158,14 @@ pending requests (`approval_pending.json`). See
    inherits the approval. Without a running agent the choice downgrades
    to `Approve once` with a warning.
 3. The owner approves or denies on the approval page. The reply is
-   end-to-end encrypted to the CLI's key and signed by the passkey
-   (assertion over the exact envelope bytes).
+   end-to-end encrypted to the **one-time response key** the request
+   carried (SPEC §2) and signed by the passkey (assertion over the exact
+   envelope bytes). For an `ask` request that key waits in the pending
+   request's record, and is erased when the reply is redeemed or the
+   request can no longer be: the reply is an Allow or a Deny and carries
+   no secret. (The key of a request that opens or saves a vault is never
+   written to a file; see [the phone-held
+   key](phone-held-key.md#the-response-key).)
 4. `passlane approve --response '<blob>'` (or `--response @file`; or,
    at a terminal, plain `passlane approve`, which asks for the response
    at a prompt that does not echo it on Unix builds — the blob then

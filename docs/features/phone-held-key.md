@@ -159,6 +159,63 @@ without a terminal prints the same stdout line and waits instead of
 exiting: its stderr line ends with `This command waits for it until
 HH:MM.`
 
+A request made without a terminal needs the [session
+agent](session-agent.md): the response comes back through `passlane
+approve`, another process, and until then the agent keeps the request's
+one-time response key in memory (see [The response
+key](#the-response-key)). The command starts an agent when none is
+running and that is allowed. When none can be had, it makes no request
+— no link, nothing pending — and says what is missing:
+
+```
+$ PASSLANE_AGENT_AUTOSTART=0 passlane show github < /dev/null
+Vault 'work' needs its phone-held key to open. There is no terminal here to paste the approval
+response at, so the response would come back through 'passlane approve' — and until then the
+session agent has to keep the request's one-time response key, in memory. The passlane session
+agent is not running, and starting it automatically is turned off (PASSLANE_AGENT_AUTOSTART is
+set to off). Start it with 'passlane-agent' (see docs/features/session-agent.md for autostart
+setup), or unset PASSLANE_AGENT_AUTOSTART, then try again. No request was made: run this command
+again once the agent runs, or run it in an interactive terminal.
+```
+
+## The response key
+
+Every approval request carries a **one-time response key**, and the
+phone (or the approval page) seals its answer to that key and to nothing
+else (`crates/passlane-approval/SPEC.md` §2). The computer's long-lived
+approval identity does not open an approval response. The private half
+of the key exists only while the request is pending, and where it is
+decides who can redeem the answer:
+
+| The command that asks… | keeps the key… | so the response is redeemed… |
+| --- | --- | --- |
+| runs at a terminal | in its own memory | by pasting it at that command's prompt, and nowhere else |
+| runs without a terminal | in the session agent's memory | by `passlane approve`, from any shell |
+
+The key of a request that opens or saves a vault, or enrolls a key, is
+**never written to a file**. It is erased when the response is redeemed
+— approved or denied — and otherwise when the request can no longer be
+redeemed (twice its lifetime, SPEC §4). After that the response opens
+with nothing: not with the identity key, not with anything on disk.
+
+What follows from it:
+
+- A response to a request that a command is waiting for **at its own
+  prompt** is pasted there. `passlane approve` from another shell
+  refuses it and says so: the key is with the waiting command.
+- `passlane lock --all`, `passlane sessions revoke all`, and stopping
+  or restarting `passlane-agent` erase the keys of the requests that are
+  pending in the agent (locking or revoking one vault erases that
+  vault's). A response that arrives afterwards cannot be opened; nothing
+  is spent, and running the command again asks again.
+- The phone app and the approval page have to speak the same protocol
+  version as this passlane (version 2). A response made by an older
+  one is refused without being opened: `this approval response was made
+  by an older version of the Passlane app or approval page … Update the
+  app — or reload the approval page — and approve the request again.`
+  An older app or page, shown a link from this passlane, refuses the
+  link the same way.
+
 ## Where the answer lives
 
 The 20-byte answer is a vault unlock factor. It is verified, used, and
@@ -219,7 +276,8 @@ needs it:
   expires it visually once that request lapses, so the current response
   is always identifiable on both ends.
 - **Anywhere else** (`passlane approve --response` from another shell,
-  an agent relaying over chat): the answer is held **in memory by the
+  an agent relaying over chat) — for a request made without a terminal,
+  whose response key the session agent keeps: the answer is held **in memory by the
   session agent**, keyed by the exact challenge it answers — the seed
   changes on every save, so a stale answer can never open a re-saved
   vault. A single-use answer serves one command; `passlane unlock
@@ -323,9 +381,12 @@ with no public API that accepts a caller-chosen one (the #89 finding),
 so it is an upstream keepass-ng change, not a passlane one. The timed
 session is the bridge.
 
-Without a session agent there is nowhere to keep an answer: the
-approval is refused *before* anything is recorded, so the same response
-still works once an agent is running.
+Without a session agent there is nowhere to keep an answer, or the
+response key of a request made without a terminal: such a command makes
+no request at all. If the agent stops after the request was made, the
+response cannot be opened — its key went with the agent — and it is
+refused *before* anything is recorded: run the command again for a
+fresh request.
 
 ## Enrollment, in order
 
@@ -626,7 +687,8 @@ this vault.
 - Saving — or enrolling a phone-held key — without a terminal blocks
   waiting for the approval (the seed each needs only exists during its
   write) — with the session agent it completes as soon as the owner
-  approves; without it, the command refuses up front with guidance.
+  approves; without it, the command refuses up front with guidance and
+  makes no request.
   An enrollment, unlike an open, cannot exit and be re-run to consume
   an approval: its request is minted inside the write (passlane#89).
 - A command that writes always pays two approvals (the unlock, then the
@@ -636,6 +698,9 @@ this vault.
 - Enrollment while a hardware key is enrolled (or the reverse) is
   refused: one challenge-response factor per vault, like the kdbx
   format.
+- A pending request does not survive the process that keeps its
+  response key: the command at whose prompt it waits, or the session
+  agent. Ending either one means asking again.
 - The link transport carries no proximity signal; the page says so on
   every approval screen.
 

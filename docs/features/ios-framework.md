@@ -94,12 +94,22 @@ What the app drives:
 - **Approving** — `approvalOpenRequest` verifies a request envelope
   (pin check, freshness, signature, replay) and returns an
   `OpenedApprovalRequest` whose `view()` feeds the approval screen
-  (vault, operation, requester, scope, expiry) and whose `challenge()`
-  fetches the request's challenge when the decision needs to answer it;
-  Face ID gates the next step; `approvalAnswerChallenge` turns the held
-  phone-key secret plus the challenge into the 20-byte answer;
-  `approvalSealDecision` signs and seals the decision (echoing the
-  request id) as the blob the CLI redeems.
+  (vault, operation, requester, scope, expiry) and carries the request's
+  one-time **response key** (`responseKey`, 65 bytes), and whose
+  `challenge()` fetches the request's challenge when the decision needs
+  to answer it; Face ID gates the next step; `approvalAnswerChallenge`
+  turns the held phone-key secret plus the challenge into the 20-byte
+  answer; `approvalSealDecision` signs the decision (echoing the request
+  id) and seals it **to that response key** — it takes the key, not the
+  CLI's pin, so there is no way to seal a decision to an identity key —
+  as the blob the CLI redeems.
+- **Versions** — the surface speaks envelope version 2 only (SPEC §3,
+  "Versions"). An envelope of another version fails with
+  `ApprovalError.UnsupportedVersion { got, supported }`, whose message
+  says which side to update (`Update passlane on the computer…` when
+  the envelope is older, `Update this app…` when it is newer) and that
+  nothing was answered. The app shows it as is; it must not retry under
+  another version's rules, and the surface offers none.
 - **Enrollment (the sheet scan-back check)** —
   `approvalGeneratePhoneKeySecret` for the key the recovery sheet
   carries, plus the `approvalEnrollmentChallenge` /
