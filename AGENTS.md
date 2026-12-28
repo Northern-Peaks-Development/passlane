@@ -40,6 +40,12 @@ RUST_LOG=debug cargo run
 cargo test <test_name>
 ```
 
+### Formatting
+```bash
+cargo fmt --all
+```
+CI fails on unformatted code (`cargo fmt --all -- --check`). The style is rustfmt's defaults — there is no `rustfmt.toml`; the edition (2024) comes from each crate's `Cargo.toml`, so format through `cargo fmt`, not bare `rustfmt`.
+
 ### Mobile (no-USB) build check
 `passlane-core` without its `usb` feature is what the iOS app consumes: libusb does not exist there, so virtual challenge-response keys are in and the USB backend is out. Check that configuration with (needs Xcode; install the targets once with `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`):
 ```bash
