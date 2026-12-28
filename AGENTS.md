@@ -117,6 +117,7 @@ src/                     # The passlane CLI package
 │   ├── transport.rs    #   The link transport: QR/link out, pasted or agent-held answer in
 │   └── enroll.rs       #   The enrollment sequence (sheet scan-back gates the re-key)
 ├── approvals/          # CLI side of the approval link transport: pairing, pending requests
+│   ├── computer.rs     #   The name this computer declares to a phone (--name) and its short key id
 │   └── display.rs      #   When the QR code and the link are shown (--link, --no-qr)
 └── ui/                 # User interface components
     ├── input.rs        # Interactive prompts and input handling

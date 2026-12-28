@@ -65,6 +65,32 @@ fn pinned_line(peer: &PeerPin) -> String {
     format!("  {} (paired {paired}{passkey})", peer.label)
 }
 
+/// The text of `approvals list`: the pinned approvers, then this
+/// computer as a paired phone lists it — the name it declares and its
+/// short key id. A computer that has no identity yet (nothing was ever
+/// paired or requested) has no key id, and no such line.
+fn list_text(peers: &[PeerPin], computer_name: &str, own_key_id: Option<&str>) -> String {
+    let mut out = if peers.is_empty() {
+        "No approvers pinned. Pair the iOS app ('passlane approvals pair') or pin the approval \
+         page ('passlane approvals enroll').\n"
+            .to_string()
+    } else {
+        let mut out = String::from("Pinned approvers:\n");
+        for peer in peers {
+            out.push_str(&pinned_line(peer));
+            out.push('\n');
+        }
+        out
+    };
+    if let Some(key_id) = own_key_id {
+        out.push_str(&approvals::computer::this_computer_line(
+            computer_name,
+            key_id,
+        ));
+    }
+    out.trim_end().to_string()
+}
+
 impl ApprovalsAction {
     pub fn new(matches: &ArgMatches) -> Self {
         let subcommand = match matches.subcommand() {
@@ -109,7 +135,7 @@ impl ApprovalsAction {
             "Pinned approver '{}' ({}). Approval requests will now be sealed to it; run \
              'passlane approvals list' to see the pin.",
             pin.label,
-            &enc_kid[..enc_kid.len().min(8)],
+            approvals::computer::short_key_id(&enc_kid),
         ))
     }
 
@@ -122,21 +148,14 @@ impl ApprovalsAction {
         ))
     }
     fn run_list() -> Result<String, Error> {
-        let peers =
-            approvals::load_peers_pinned(&approvals::state_dir()).map_err(|e| Error::new(&e))?;
-        if peers.is_empty() {
-            return Ok(
-                "No approvers pinned. Pair the iOS app ('passlane approvals pair') or pin the \
-                 approval page ('passlane approvals enroll')."
-                    .to_string(),
-            );
-        }
-        let mut out = String::from("Pinned approvers:\n");
-        for peer in &peers {
-            out.push_str(&pinned_line(peer));
-            out.push('\n');
-        }
-        Ok(out.trim_end().to_string())
+        let dir = approvals::state_dir();
+        let peers = approvals::load_peers_pinned(&dir).map_err(|e| Error::new(&e))?;
+        let own_key_id = approvals::own_key_id(&dir).map_err(|e| Error::new(&e))?;
+        Ok(list_text(
+            &peers,
+            &approvals::computer::name(),
+            own_key_id.as_deref(),
+        ))
     }
 
     fn run_pending() -> Result<String, Error> {
@@ -520,6 +539,30 @@ mod list_tests {
 
     /// The paired app has no passkey: its line ends at the date, with
     /// no separator left dangling ("…UTC,)", found on a real list).
+    #[test]
+    fn the_list_ends_with_this_computer_s_name_and_key_id() {
+        let text = list_text(&[pin("iPhone", None)], "ada on mbp", Some("0a1b2c3d"));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        assert_eq!(lines[0], "Pinned approvers:");
+        assert!(lines[1].starts_with("  iPhone (paired "), "{text}");
+        assert_eq!(lines[2], "This computer: ada on mbp (key id 0a1b2c3d)");
+    }
+
+    #[test]
+    fn a_computer_without_an_identity_has_no_line_of_its_own() {
+        let text = list_text(&[], "ada on mbp", None);
+        assert!(text.starts_with("No approvers pinned."), "{text}");
+        assert!(!text.contains("This computer"), "{text}");
+        // With an identity and nothing paired, the key id is still shown.
+        let text = list_text(&[], "ada on mbp", Some("0a1b2c3d"));
+        assert!(text.starts_with("No approvers pinned."), "{text}");
+        assert!(
+            text.ends_with("\nThis computer: ada on mbp (key id 0a1b2c3d)"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn an_app_approver_s_line_ends_at_the_date() {
         assert_eq!(

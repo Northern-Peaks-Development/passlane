@@ -46,6 +46,7 @@ One term per thing, used in every message of these flows.
 | **approval response** | the text pasted back into the terminal | blob, response blob |
 | **open**, **save**, **create the key for** | the three things an approval is for | opening / unlock, saving, creating / enrolling / enroll the phone-held key for |
 | **the approval page**, which **approves reveals** and **holds no vault key** | the web page of `approvals enroll` | a phone, a holder, "phone or approval page" |
+| **this computer**, with its name and **key id** (`This computer: ada on mbp (key id 2383a4c0)`) | the computer as the phone lists it | requester, CLI identity |
 | **recovery sheet** | the printed or saved copy of the key | backed-up HMAC-SHA1 secret, slot secret |
 | **recovery secret** | the 40 characters on the recovery sheet | HMAC-SHA1 secret (hex) |
 | **the vault now needs your phone** | the result of adding the key | re-keys the vault, enrolled |
@@ -1160,8 +1161,23 @@ and once it is answered:
 
 ```
 > Name for this phone: iPhone 2
+This computer: ada on Ada’s MacBook Pro (key id 2383a4c0)
+The app lists this computer under that name, with the same key id.
 Pinned approver 'iPhone 2' (7c886a02). Approval requests will now be sealed to it; run 'passlane
 approvals list' to see the pin.
+```
+
+The two `This computer` lines end every pairing, also the one inside `vault add`, `init` and
+`hwkey add --phone` (#162). The name is `<user> on <host>`, or the one given with `--name <NAME>` or
+`PASSLANE_COMPUTER_NAME`; the key id is the 8 characters the app shows beside the computer in its
+list. `approvals list` ends with the first of the two lines:
+
+```
+$ passlane approvals list
+Pinned approvers:
+  iPhone (paired 2026-12-09 08:02 UTC)
+  iPhone 2 (paired 2026-12-28 17:52 UTC)
+This computer: ada on Ada’s MacBook Pro (key id 2383a4c0)
 ```
 
 A paired phone is renamed with `approvals rename`:

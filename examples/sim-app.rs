@@ -302,6 +302,19 @@ fn pair(link: &str, state: &mut State, state_path: &Path) -> Result<(), String> 
         secret.mutual_confirmation_code(&cli_pin.enc_pub, &cli_pin.sig_pub, &app_enc, &app_sig)
     );
 
+    // What the app lists the paired computer with: the name the
+    // computer declared, and the first 8 characters of the key id of the
+    // encryption key it pinned. 'passlane approvals list' prints the same
+    // two for "This computer".
+    let cli_kid = cli_pin
+        .enc_kid()
+        .map_err(|e| format!("the CLI enc key is unusable: {e}"))?;
+    println!(
+        "App lists — computer:    {} ({})",
+        cli_pin.label,
+        &cli_kid[..cli_kid.len().min(8)]
+    );
+
     let response = seal_pairing_response(
         &mut OsRng,
         &secret,
@@ -373,11 +386,13 @@ fn answer(
         operation,
         challenge,
         response_key,
+        requester,
         ..
     } = &*body
     else {
         return Err("not an approval request".into());
     };
+    println!("App shows — asked by:    {requester}");
     // The answer is sealed to the one-time key the request carried, and
     // to nothing else.
     let response_key = passlane_approval::encoding::hex_decode(response_key)

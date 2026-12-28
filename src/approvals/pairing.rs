@@ -95,6 +95,8 @@ pub trait PairingUi {
     fn confirm(&self, question: &str) -> bool;
     /// The name to pair this phone under, when the first choice is taken.
     fn ask_name(&self, question: &NameQuestion) -> NameAnswer;
+    /// A notice once the phone is paired.
+    fn note(&self, text: &str);
 }
 
 /// The lines around a pairing's QR code and link.
@@ -192,6 +194,10 @@ impl PairingUi for TerminalPairingUi {
                 .or_cancel(),
         )
     }
+
+    fn note(&self, text: &str) {
+        eprintln!("{text}");
+    }
 }
 
 /// Clears the copied pairing link from the clipboard when the ceremony
@@ -237,13 +243,17 @@ pub fn pair_app(
     // codes across devices, paste — so it carries the ceremony TTL
     // (passlane#73), like enrollments and saves.
     let policy = Policy::default().for_ceremony();
+    // The name the phone lists this computer under, and the key id it
+    // shows beside it: both are printed once the phone is paired.
+    let computer_name = super::computer::name();
+    let own_key_id = super::computer::key_id_of(&identity);
     let request = seal_pairing_request(
         &mut OsRng,
         &secret,
         &identity,
         DeviceInfo {
             kind: "cli".into(),
-            name: crate::agent::requester(),
+            name: computer_name.clone(),
             version: env!("CARGO_PKG_VERSION").into(),
         },
         now_secs(),
@@ -359,7 +369,18 @@ pub fn pair_app(
         );
     }
 
-    pin_under_a_free_name(dir, &pin, label, &page, ui)
+    let pinned = pin_under_a_free_name(dir, &pin, label, &page, ui)?;
+    ui.note(&paired_note(&computer_name, &own_key_id));
+    Ok(pinned)
+}
+
+/// What a finished pairing says about this computer: the name it gave
+/// the phone and its key id, to hold against the phone's list.
+fn paired_note(computer_name: &str, own_key_id: &str) -> String {
+    format!(
+        "{}\nThe app lists this computer under that name, with the same key id.",
+        super::computer::this_computer_line(computer_name, own_key_id)
+    )
 }
 
 /// Store the pin of a phone whose codes were confirmed, asking for
@@ -430,6 +451,9 @@ pub(crate) mod tests {
     struct MockApp {
         keys: IdentityKeys,
         label: &'static str,
+        /// The computer as the app pinned it from the pairing request:
+        /// the name it declared, and its keys.
+        computer: RefCell<Option<PeerPin>>,
     }
 
     impl MockApp {
@@ -437,6 +461,7 @@ pub(crate) mod tests {
             Self {
                 keys: IdentityKeys::generate(&mut OsRng).unwrap(),
                 label,
+                computer: RefCell::default(),
             }
         }
 
@@ -459,6 +484,7 @@ pub(crate) mod tests {
                 &mut InMemoryNonceStore::default(),
             )
             .unwrap();
+            *self.computer.borrow_mut() = Some(cli_pin.clone());
             let cli_code = secret.confirmation_code(&cli_pin.enc_pub, &cli_pin.sig_pub);
             let mutual = secret.mutual_confirmation_code(
                 &cli_pin.enc_pub,
@@ -550,6 +576,7 @@ pub(crate) mod tests {
         /// there is no terminal to ask at.
         names: RefCell<std::collections::VecDeque<&'static str>>,
         name_questions: RefCell<Vec<NameQuestion>>,
+        notes: RefCell<Vec<String>>,
     }
 
     /// What the person does when the pair link appears: given the link,
@@ -566,6 +593,7 @@ pub(crate) mod tests {
                 on_show,
                 names: RefCell::default(),
                 name_questions: RefCell::default(),
+                notes: RefCell::default(),
             }
         }
 
@@ -607,6 +635,10 @@ pub(crate) mod tests {
                 Some(name) => NameAnswer::Given(name.to_string()),
                 None => NameAnswer::NoTerminal,
             }
+        }
+
+        fn note(&self, text: &str) {
+            self.notes.borrow_mut().push(text.to_string());
         }
     }
 
@@ -680,6 +712,53 @@ pub(crate) mod tests {
         let width = lines[0].chars().count();
         assert!(lines.iter().all(|l| l.chars().count() == width));
         assert!(qr.contains('█') || qr.contains('▀') || qr.contains('▄'));
+    }
+
+    /// The phone is told `<user> on <host>` (or the name that was set),
+    /// and the finished pairing prints that name with the key id the
+    /// phone derives from the keys it pinned — its first eight
+    /// characters, the form the app lists a paired computer with.
+    #[test]
+    fn a_pairing_declares_this_computer_s_name_and_ends_with_its_key_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = Rc::new(MockApp::new("iPhone"));
+        let codes = Rc::new(RefCell::new(None));
+        let ui = pairing_terminal(&app, true, &codes);
+
+        pair_app(dir.path(), None, None, &ui).expect("the pairing completes");
+
+        let computer = app
+            .computer
+            .borrow()
+            .clone()
+            .expect("the app saw the request");
+        let name = crate::approvals::computer::name();
+        assert_eq!(computer.label, name);
+        let key_id_on_the_phone = computer.enc_kid().unwrap()[..8].to_string();
+        assert_eq!(
+            *ui.notes.borrow(),
+            [format!(
+                "This computer: {name} (key id {key_id_on_the_phone})\n\
+                 The app lists this computer under that name, with the same key id."
+            )]
+        );
+        // `approvals list` reads the same key id from the identity file.
+        assert_eq!(
+            crate::approvals::own_key_id(dir.path()).unwrap(),
+            Some(key_id_on_the_phone)
+        );
+    }
+
+    #[test]
+    fn a_pairing_that_is_not_confirmed_says_nothing_about_this_computer() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = Rc::new(MockApp::new("iPhone"));
+        let codes = Rc::new(RefCell::new(None));
+        let ui = pairing_terminal(&app, false, &codes);
+
+        pair_app(dir.path(), None, None, &ui).unwrap_err();
+
+        assert!(ui.notes.borrow().is_empty());
     }
 
     #[test]
