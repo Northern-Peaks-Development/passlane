@@ -5,8 +5,6 @@ mod completion_cache;
 mod hwkey;
 mod keychain;
 mod phone_key;
-#[cfg(test)]
-mod probe166;
 mod repl;
 mod session_agent;
 mod store;

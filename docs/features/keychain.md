@@ -104,10 +104,8 @@ CI runs `run.sh` on every push (the `linux-keychain` job).
 
 Credential Manager cannot run in a container on a Mac or Linux host,
 so Windows is covered by CI: the `windows` job builds the workspace on
-`windows-latest`, runs the keychain and approval-identity unit tests,
-and runs the two real-store tests against the runner's Credential
-Manager. (The rest of the test suite does not pass on Windows yet and
-is not part of the job.)
+`windows-latest`, runs the whole test suite, and runs the real-store
+tests against the runner's Credential Manager.
 
 ```bash
 cargo test --bin passlane the_real_ -- --ignored
@@ -115,7 +113,55 @@ cargo test --bin passlane the_real_ -- --ignored
 
 That command works on any system with a keychain. It writes items
 under names of its own (`passlane-test-<uuid>`,
-`passlane_test_identity_<pid>`) and removes them at the end.
+`passlane_test_identity_<pid>`, and on Windows
+`passlane_test_in_turn_<pid>`) and removes them at the end.
+
+### One call at a time
+
+Credential Manager answers wrongly when calls from several threads of
+one process overlap (passlane#166). Measured on `windows-latest`, each
+thread using an item of its own:
+
+| Calls | Rounds of write, read, delete, read that went wrong |
+| --- | --- |
+| one thread, nothing else in the store | 0 of 6404 |
+| one thread, other processes in the store | 0 of 22371 |
+| one thread, other threads in the store | 27 of 6000 |
+| the same, every call made in turn | 0 of 2991 |
+
+A round that went wrong read the item after its delete had succeeded,
+or did not find it after its write had succeeded; some of those items
+appeared a moment later. The two real-store tests failed that way when
+they ran in parallel (2 runs in 200, and two CI runs) and not in turn
+or alone (0 in 600).
+
+So every call passlane makes to the store goes through
+`keychain::store_call`, which on Windows lets one call in at a time
+(1500 parallel runs of the two tests passed with it). On macOS and
+Linux the calls are not serialized: a Keychain read may be waiting on a
+permission dialog, and must not hold up the calls after it. The third
+real-store test, Windows only, repeats the measurement: one thread's
+300 rounds among three other threads.
+
+`passlane lock` followed at once by another command is two processes,
+and was measured as such: an item deleted by one new process was never
+there for the next one (0 of 1291, with a third process using the
+store without a pause, and 0 of 300 on a quiet store).
+The `windows` job checks it with the real CLI on every push
+(`tests/windows-keychain/check.sh`): 40 times over, a password is put
+into Credential Manager, `passlane lock` removes it, and the
+`passlane vault list` that follows at once must show the vault as
+locked.
+
+One thing the measurement found and passlane does not change: a write
+to Credential Manager waits for as long as another process keeps
+writing to it at short intervals. A process that wrote, read and
+deleted items with a pause of 5 ms or less kept another process's
+first write waiting for all of its 12 seconds; with pauses of 50 ms no
+call took longer than 0.2 seconds. `passlane unlock` would wait the
+same way beside a program that writes credentials without a pause. A
+test or script that keeps several processes writing in a loop each
+until the other is done can therefore wait forever.
 
 Credential Manager holds at most 2560 bytes per item, which is 1280
 UTF-16 code units: a longer master password is not stored, and

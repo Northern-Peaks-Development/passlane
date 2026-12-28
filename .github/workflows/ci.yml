@@ -42,8 +42,8 @@ jobs:
     # The Windows build keeps master passwords and the approval identity
     # in Credential Manager (passlane#156). Nothing else builds the
     # workspace on Windows, and the store cannot run in a container: the
-    # two real-store tests round-trip an item through the runner's
-    # Credential Manager (docs/features/keychain.md).
+    # real-store tests use the runner's Credential Manager, and so does
+    # the CLI check of `lock` (docs/features/keychain.md).
     #
     # The whole suite runs here too (passlane#161). --no-fail-fast: a
     # Windows failure is read from the job log, so one run should show
@@ -55,11 +55,10 @@ jobs:
       - run: cargo build --locked --workspace --all-targets
       - run: cargo test --locked --workspace --no-fail-fast
       - run: cargo test --locked --bin passlane the_real_ -- --ignored
-      # TEMPORARY (passlane#166), removed before review.
-      - name: probe166 processes
-        if: always()
-        timeout-minutes: 5
-        run: cargo test --locked --bin passlane probe166_processes -- --ignored --nocapture
+      # The real CLI: `lock`, and the command right after it must not
+      # find the password (passlane#166).
+      - run: tests/windows-keychain/check.sh target/debug/passlane.exe
+        shell: bash
 
   linux-keychain:
     # The real CLI on Linux with and without a Secret Service

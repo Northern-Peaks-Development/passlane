@@ -94,20 +94,29 @@ fn bus_error_means_no_service(name: Option<&str>) -> bool {
 
 /// Whether the store of this build must be used by one thread at a time.
 ///
-/// Credential Manager answers calls that overlap in one process
-/// inconsistently (passlane#166): with two threads in the store at once,
-/// an item was read back after its delete had succeeded, and a write that
-/// had succeeded was not there for the next read. One call at a time, it
-/// kept every item it was given and gave none back after a delete.
+/// Credential Manager gives wrong answers to calls that overlap in one
+/// process (passlane#166, measured on GitHub's `windows-latest`): with
+/// several threads in the store at once, a thread that used an item of
+/// its own read it back after its delete had succeeded, or did not find
+/// it after its write had succeeded — about one round of write, read,
+/// delete, read in 200. The two real-store tests failed that way when
+/// they ran in parallel (2 runs in 200) and never in turn or alone (600
+/// runs). With one call at a time no round went wrong in 3000 and the
+/// tests passed 1500 parallel runs. Calls of other processes did not
+/// have this effect: an item deleted by one process was never there for
+/// the next (1291 rounds, with a third process using the store all the
+/// while).
 const STORE_TAKES_ONE_CALL_AT_A_TIME: bool = cfg!(target_os = "windows");
 
-/// Make one call to the store: every use of `keyring` in this program
+/// Make one call to the store. Every use of `keyring` in this program
 /// goes through here, so that calls never overlap where the store cannot
-/// take that ([`STORE_TAKES_ONE_CALL_AT_A_TIME`]).
+/// take that ([`STORE_TAKES_ONE_CALL_AT_A_TIME`]); a new call to
+/// `keyring` belongs inside one too.
 ///
-/// Not on the other systems: a Keychain read can wait on a permission
-/// dialog for as long as nobody answers it (see [`answer_within`]), and
-/// must not hold up every later call of the process while it does.
+/// On the other systems the calls are not held up by each other: a
+/// Keychain read can wait on a permission dialog for as long as nobody
+/// answers it (see [`answer_within`]), and a read that was given up on
+/// must not keep every later call of the process waiting.
 pub(crate) fn store_call<T>(call: impl FnOnce() -> T) -> T {
     static IN_THE_STORE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     one_at_a_time(STORE_TAKES_ONE_CALL_AT_A_TIME, &IN_THE_STORE, call)
@@ -472,6 +481,67 @@ mod tests {
             lookup_master_password(&vault, Some(Duration::from_secs(5))),
             PasswordLookup::Absent
         ));
+    }
+
+    /// One thread writes, reads, deletes and reads an item of its own
+    /// while three others do the same with theirs, all through
+    /// [`store_call`]: the thread must see its item after every write and
+    /// never after a delete. Credential Manager did not keep to that when
+    /// the calls overlapped — about one round in 200 went wrong on the CI
+    /// runner — and did in every round made one call at a time
+    /// (passlane#166, `docs/features/keychain.md`). Windows only: that is
+    /// where calls are made in turn, and the Secret Service is not to be
+    /// used at this pace.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "writes to (and cleans up in) the keychain of whoever runs it"]
+    fn the_real_store_answers_a_thread_rightly_while_other_threads_use_it() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let service = format!("passlane_test_in_turn_{}", std::process::id());
+        let stop = Arc::new(AtomicBool::new(false));
+        let others: Vec<_> = (0..3)
+            .map(|other| {
+                let (stop, service) = (stop.clone(), service.clone());
+                std::thread::spawn(move || {
+                    let entry = Entry::new(&service, &format!("other-{other}")).unwrap();
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = store_call(|| entry.set_password("another thread's item"));
+                        let _ = store_call(|| entry.get_password());
+                        let _ = store_call(|| entry.delete_credential());
+                    }
+                })
+            })
+            .collect();
+
+        let entry = Entry::new(&service, "mine").unwrap();
+        let wrong: Vec<String> = (0..300)
+            .filter_map(|round| {
+                let written = store_call(|| entry.set_password("this thread's item"));
+                let kept = store_call(|| entry.get_password());
+                let deleted = store_call(|| entry.delete_credential());
+                let after = store_call(|| entry.get_password());
+                let right = written.is_ok()
+                    && matches!(kept.as_deref(), Ok("this thread's item"))
+                    && deleted.is_ok()
+                    && matches!(after, Err(keyring::Error::NoEntry));
+                (!right).then(|| {
+                    format!(
+                        "round {round}: write {written:?}, read {:?}, delete {deleted:?}, \
+                         read {:?}",
+                        kept.map(|_| "the item"),
+                        after.map(|_| "the item")
+                    )
+                })
+            })
+            .collect();
+
+        stop.store(true, Ordering::Relaxed);
+        for other in others {
+            other.join().unwrap();
+        }
+        let _ = store_call(|| entry.delete_credential());
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// How many of `threads` threads were inside their call at once, at
