@@ -545,8 +545,8 @@ paired, and the first 8 characters of the computer's key id.
   `<user> on <host>`, for example `ada on Ada’s MacBook Pro`. The host is
   the computer's name where the system has one (macOS: Settings › General
   › About › Name), else the host name without its domain (`ada on
-  build-7`). Two computers of one person so get two names. An approval
-  request names the computer that asks in the same way.
+  build-7`). Two computers of one person therefore have different
+  names. An approval request names the asking computer in the same way.
 - **`--name <NAME>`** sets the whole name for the phone a command pairs:
   `approvals pair`, and the pairing inside `hwkey add --phone`,
   `vault add` and `init`. **`PASSLANE_COMPUTER_NAME`** sets it for every
