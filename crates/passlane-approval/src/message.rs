@@ -296,7 +296,8 @@ pub enum Body {
         vault_name: String,
         /// What is being asked.
         operation: Operation,
-        /// Who is asking (user@host for the CLI, entry point for agents).
+        /// Who is asking: free text. The CLI sends the name the computer
+        /// declares, `<user> on <host>` unless another was set.
         requester: String,
         /// How long an approval may be reused.
         scope: Scope,

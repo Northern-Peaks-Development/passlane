@@ -217,6 +217,14 @@ SIM="$PWD/target/debug/examples/sim-app"; AG="$PWD/target/debug/passlane-agent" 
   `$SIM pair '<link>' --state $S/sim.json` prints the pairing response on its last line;
   paste it at `Paste the pairing response`, then answer the `Mutual confirmation code …
   same code?` confirm with `y` and Enter. The phone is then named `simulator`.
+  The pairing ends with `This computer: <name> (key id <8 characters>)` and `The app lists
+  this computer under that name, with the same key id.` on stderr; the simulator prints
+  what the app would list as `App lists — computer:    <name> (<8 characters>)`, and the
+  two must agree. `$P approvals list` ends with the same `This computer:` line. The name
+  is `<user> on <host>`; `--name <NAME>` on the pairing command or
+  `PASSLANE_COMPUTER_NAME=<NAME>` sets it (unset the variable in the scratch environment
+  unless it is what is being verified). `$SIM answer` prints the requester of a request
+  as `App shows — asked by:    <name>`.
 - **Pair a second phone**: the same with another `--state` file (the simulator pairs once per
   file). It reports `simulator` too, so `Name for this phone:` follows the confirm, with
   `simulator 2` filled in: Enter accepts it, and clearing the line (backspaces) and Enter

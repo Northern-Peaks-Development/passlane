@@ -45,6 +45,30 @@ fn phone_label_arg() -> Arg {
     .value_parser(approvals::valid_label)
 }
 
+/// `--name` of the commands that can pair a phone: what this computer
+/// calls itself there. The variable is read in `approvals::computer`, not
+/// by clap, so that an empty value counts as not set.
+fn computer_name_arg() -> Arg {
+    Arg::new(COMPUTER_NAME_ARG)
+        .long("name")
+        .value_name("NAME")
+        .help("Name this computer gives the phone this command pairs, as the Passlane app lists it. Defaults to $PASSLANE_COMPUTER_NAME, then '<user> on <host>'.")
+        .value_parser(approvals::computer::valid_name)
+}
+
+const COMPUTER_NAME_ARG: &str = "computer-name";
+
+/// The `--name` of the command that runs, whichever subcommand has it.
+fn computer_name_option(matches: &clap::ArgMatches) -> Option<String> {
+    let mut matches = matches;
+    loop {
+        if let Ok(Some(name)) = matches.try_get_one::<String>(COMPUTER_NAME_ARG) {
+            return Some(name.clone());
+        }
+        matches = matches.subcommand()?.1;
+    }
+}
+
 pub fn cli() -> Command {
     Command::new("passlane")
         .about("A password manager using Keepass as the storage backend.")
@@ -73,6 +97,7 @@ pub fn cli() -> Command {
             Command::new("init")
                 .about("Initialize passlane. Walks you through the configuration process.")
                 .arg(phone_label_arg())
+                .arg(computer_name_arg())
         )
         .subcommand(
             Command::new("vault")
@@ -86,6 +111,7 @@ pub fn cli() -> Command {
                         .about("Create a new vault or register an existing vault file.")
                         .arg(arg!([NAME] "Name for the vault, e.g. personal, work, family."))
                         .arg(phone_label_arg())
+                        .arg(computer_name_arg())
                 )
                 .subcommand(
                     Command::new("use")
@@ -305,6 +331,11 @@ pub fn cli() -> Command {
                                 .conflicts_with_all(["slot", "serial", "approver"])
                                 .requires("phone"),
                         )
+                        .arg(
+                            computer_name_arg()
+                                .conflicts_with_all(["slot", "serial", "approver"])
+                                .requires("phone"),
+                        )
                 )
                 .subcommand(
                     Command::new("remove")
@@ -367,6 +398,7 @@ pub fn cli() -> Command {
                             --page <URL> "Approval page base URL — the domain the pairing link rides on. Defaults to $PASSLANE_APPROVAL_PAGE, then https://approve.northernpeaks.dev."
                         ))
                         .arg(phone_label_arg())
+                        .arg(computer_name_arg())
                 )
                 .subcommand(
                     Command::new("enroll")
@@ -456,6 +488,8 @@ fn run() {
         matches.get_flag("no-qr"),
         |name| env::var_os(name),
     ));
+    // What this computer calls itself to a phone it pairs: --name.
+    approvals::computer::install(computer_name_option(&matches));
 
     // Migrate the pre-multi-vault configuration before anything reads it.
     if let Err(e) = vault_registry::migrate_legacy() {
@@ -618,5 +652,93 @@ fn run() {
                     std::process::exit(1);
                 });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name_of(args: &[&str]) -> Result<Option<String>, clap::Error> {
+        cli()
+            .try_get_matches_from(args)
+            .map(|matches| computer_name_option(&matches))
+    }
+
+    #[test]
+    fn every_command_that_pairs_takes_the_computer_s_name() {
+        for args in [
+            &["passlane", "approvals", "pair", "--name", "Study iMac"][..],
+            &["passlane", "init", "--name", "Study iMac"],
+            &["passlane", "vault", "add", "work", "--name", "Study iMac"],
+            &[
+                "passlane",
+                "hwkey",
+                "add",
+                "--phone",
+                "--name",
+                "Study iMac",
+            ],
+        ] {
+            assert_eq!(
+                name_of(args).unwrap().as_deref(),
+                Some("Study iMac"),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn without_the_option_there_is_no_name_from_the_command_line() {
+        for args in [
+            &["passlane", "approvals", "pair"][..],
+            &["passlane", "approvals", "list"],
+            &["passlane", "vault", "add", "work"],
+            &["passlane"],
+        ] {
+            assert_eq!(name_of(args).unwrap(), None, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn the_computer_s_name_is_trimmed_and_checked() {
+        let args = ["passlane", "approvals", "pair", "--name", "  Study iMac "];
+        assert_eq!(name_of(&args).unwrap().as_deref(), Some("Study iMac"));
+        for bad in ["", "  ", "a\nb", &"n".repeat(65)] {
+            assert!(
+                name_of(&["passlane", "approvals", "pair", "--name", bad]).is_err(),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_name_and_the_phone_s_label_are_separate_options() {
+        let matches = cli()
+            .try_get_matches_from([
+                "passlane",
+                "approvals",
+                "pair",
+                "--label",
+                "Work phone",
+                "--name",
+                "Study iMac",
+            ])
+            .unwrap();
+        assert_eq!(
+            computer_name_option(&matches).as_deref(),
+            Some("Study iMac")
+        );
+        let (_, approvals) = matches.subcommand().unwrap();
+        let (_, pair) = approvals.subcommand().unwrap();
+        assert_eq!(
+            pair.get_one::<String>("label").map(String::as_str),
+            Some("Work phone")
+        );
+    }
+
+    #[test]
+    fn a_hardware_key_enrollment_takes_no_computer_name() {
+        assert!(name_of(&["passlane", "hwkey", "add", "--name", "Study iMac"]).is_err());
     }
 }
