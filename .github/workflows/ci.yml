@@ -45,19 +45,15 @@ jobs:
     # two real-store tests round-trip an item through the runner's
     # Credential Manager (docs/features/keychain.md).
     #
-    # Only the keychain and approval-identity tests run here. The rest
-    # of the suite has never run on Windows and does not pass there yet
-    # (34 tests when this job was added: fixtures with Unix paths, and
-    # the approval log, which could not be written); that is its own
-    # piece of work, and `cargo test --workspace` belongs here once it
-    # is done.
+    # The whole suite runs here too (passlane#161). --no-fail-fast: a
+    # Windows failure is read from the job log, so one run should show
+    # every failing test of every crate.
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --locked --workspace --all-targets
-      # Quoted: an unquoted ':: ' would read as a YAML mapping.
-      - run: "cargo test --locked --bin passlane -- keychain:: approvals::identity::"
+      - run: cargo test --locked --workspace --no-fail-fast
       - run: cargo test --locked --bin passlane the_real_ -- --ignored
 
   linux-keychain:

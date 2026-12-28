@@ -518,7 +518,11 @@ fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
+    // Read access is for the lock, not for reading: Windows locks a file
+    // only through a handle with read or write access, and append alone
+    // is neither there, so `lock` failed with "Access is denied" and no
+    // line was ever written (passlane#161).
+    options.create(true).append(true).read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;

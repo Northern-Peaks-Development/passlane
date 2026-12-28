@@ -2624,6 +2624,8 @@ mod tests {
         // Another passlane process removed the name and gave it to another
         // vault meanwhile: that entry is not this run's to remove.
         let dir = tempfile::tempdir().unwrap();
+        let other = vault_registry::platform_absolute("/elsewhere/other.kdbx");
+        let own = vault_registry::platform_absolute("/vaults/work.kdbx");
         let entry = |path: &str| VaultConfig {
             name: "work".to_string(),
             path: path.to_string(),
@@ -2631,22 +2633,17 @@ mod tests {
             hwkey: None,
             phone_key: None,
         };
-        vault_registry::add_vault_to(dir.path(), entry("/elsewhere/other.kdbx")).unwrap();
+        vault_registry::add_vault_to(dir.path(), entry(&other)).unwrap();
 
-        let reason = taken_out_again(dir.path(), "work", "/vaults/work.kdbx", Error::new("why"));
+        let reason = taken_out_again(dir.path(), "work", &own, Error::new("why"));
 
         assert_eq!(reason.message, "why");
         let left = vault_registry::load_from(dir.path()).unwrap();
         assert_eq!(left.len(), 1);
-        assert_eq!(left[0].path, "/elsewhere/other.kdbx");
+        assert_eq!(left[0].path, other);
 
         // The run's own entry does go.
-        taken_out_again(
-            dir.path(),
-            "work",
-            "/elsewhere/other.kdbx",
-            Error::new("why"),
-        );
+        taken_out_again(dir.path(), "work", &other, Error::new("why"));
         assert!(vault_registry::load_from(dir.path()).unwrap().is_empty());
     }
 
