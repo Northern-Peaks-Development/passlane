@@ -241,20 +241,11 @@ mod tests {
         // Terminal, key on a phone (the default).
         assert_eq!(row(plain, true, wide), (true, false, false));
         // --link
-        assert_eq!(
-            row(options(true, false), true, wide),
-            (true, true, true)
-        );
+        assert_eq!(row(options(true, false), true, wide), (true, true, true));
         // --no-qr
-        assert_eq!(
-            row(options(false, true), true, wide),
-            (false, true, false)
-        );
+        assert_eq!(row(options(false, true), true, wide), (false, true, false));
         // --link --no-qr
-        assert_eq!(
-            row(options(true, true), true, wide),
-            (false, true, true)
-        );
+        assert_eq!(row(options(true, true), true, wide), (false, true, true));
         // Terminal narrower than the QR code.
         assert_eq!(row(plain, true, Some(20)), (false, true, false));
         // stderr is not a terminal.
@@ -270,10 +261,7 @@ mod tests {
             row(options(true, false), true, Some(20)),
             (false, true, true)
         );
-        assert_eq!(
-            row(options(true, false), false, None),
-            (false, true, true)
-        );
+        assert_eq!(row(options(true, false), false, None), (false, true, true));
     }
 
     #[test]

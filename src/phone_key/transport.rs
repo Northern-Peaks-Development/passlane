@@ -48,11 +48,7 @@ pub(crate) trait AnswerStore: Send + Sync {
     /// hex), if any, with the holding session's expiry when it is a
     /// timed one that keeps holding the answer after this take. A
     /// single-use answer is consumed by this call and has no expiry.
-    fn take(
-        &self,
-        vault: &str,
-        challenge_hex: &str,
-    ) -> Option<(Zeroizing<Vec<u8>>, Option<u64>)>;
+    fn take(&self, vault: &str, challenge_hex: &str) -> Option<(Zeroizing<Vec<u8>>, Option<u64>)>;
 
     /// Whether anything is running that could hold an answer at all.
     fn is_running(&self) -> bool;
@@ -293,7 +289,10 @@ where
     Tz::Offset: std::fmt::Display,
 {
     let minutes = exp.saturating_sub(now).div_ceil(60);
-    Some(format!("Expires {} ({minutes} min).", clock_time(exp, zone)?))
+    Some(format!(
+        "Expires {} ({minutes} min).",
+        clock_time(exp, zone)?
+    ))
 }
 
 /// A unix time as `HH:MM` in `zone`.
@@ -409,10 +408,7 @@ impl Terminal for RealTerminal {
         // paste is the beginning of a secret keeps it whole, so the
         // guidance for a sheet secret is what the person gets. A
         // response is never such a beginning.
-        crate::ui::paste::read_pasted_line_while(
-            prompt,
-            &super::sheet::is_unfinished_sheet_secret,
-        )
+        crate::ui::paste::read_pasted_line_while(prompt, &super::sheet::is_unfinished_sheet_secret)
     }
 
     fn note(&self, message: &str) {
@@ -482,8 +478,7 @@ fn short(rid: &str) -> &str {
 /// never here. Shown as a note while the prompt stays live; the next
 /// paste can be the response the prompt waits for. Never echoes the
 /// pasted secret: it is key material.
-const SHEET_SECRET_GUIDANCE: &str =
-    "That looks like a recovery secret (the 40 characters on the recovery sheet), not an \
+const SHEET_SECRET_GUIDANCE: &str = "That looks like a recovery secret (the 40 characters on the recovery sheet), not an \
      approval response. It belongs on your phone: where the app asks for the sheet back, or \
      when you restore the key from the sheet. Paste the approval response the app copies \
      after you approve.";
@@ -494,8 +489,7 @@ const SHEET_SECRET_GUIDANCE: &str =
 /// printed that link a moment ago, and it goes the other way, into the
 /// phone app. Shown as a note while the prompt stays live; the next
 /// paste can be the response the prompt waits for.
-const REQUEST_LINK_GUIDANCE: &str =
-    "That looks like the approval link, not an approval response. The link goes to your \
+const REQUEST_LINK_GUIDANCE: &str = "That looks like the approval link, not an approval response. The link goes to your \
      phone. Paste the approval response the app copies after you approve (one long run of \
      letters and digits, not a link).";
 
@@ -507,8 +501,7 @@ const REQUEST_LINK_GUIDANCE: &str =
 ///
 /// This is the one place a run gives the advice: there is no separate
 /// tip line after an approval.
-const SECOND_APPROVAL_ADVICE: &str =
-    "This command needs two approvals: one to open, one to save. A save always asks;\n\
+const SECOND_APPROVAL_ADVICE: &str = "This command needs two approvals: one to open, one to save. A save always asks;\n\
      to skip the open in later commands, choose a time limit when you approve it.";
 
 /// The question after an open that was approved once: whether the
@@ -682,9 +675,7 @@ impl ResponseSource for LinkTransport {
         // deposited from another terminal — is used without asking again.
         // A timed session's deadline travels with the answer: it is
         // already held until then, and nothing may extend past it.
-        if let Some((response, held_until)) =
-            self.store.take(&request.vault_name, &challenge_hex)
-        {
+        if let Some((response, held_until)) = self.store.take(&request.vault_name, &challenge_hex) {
             return Ok(Answer {
                 response,
                 origin: AnswerOrigin::SessionAgent,
@@ -729,10 +720,11 @@ impl ResponseSource for LinkTransport {
         )
         .map_err(ResponseError::Unavailable)?;
         let session_secs = u64::from(requested_timed.unwrap_or(0));
-        let hold = |rid: &str, vault: &str, key: &passlane_approval::keys::ResponseKey, until: u64| {
-            self.store
-                .hold_response_key(rid, vault, key, until, session_secs)
-        };
+        let hold =
+            |rid: &str, vault: &str, key: &passlane_approval::keys::ResponseKey, until: u64| {
+                self.store
+                    .hold_response_key(rid, vault, key, until, session_secs)
+            };
         let release = |rid: &str| self.store.release_response_key(rid);
         let custody = if self.interactive {
             KeyCustody::Caller
@@ -817,7 +809,8 @@ impl ResponseSource for LinkTransport {
                     // duration and the approver's grant both applied.
                     match answer.grant {
                         AnswerGrant::Timed { until } => {
-                            self.timed_seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                            self.timed_seen
+                                .store(true, std::sync::atomic::Ordering::SeqCst);
                             if !crate::session_agent::explicit_hold_pending() {
                                 self.hold_answer(request, &answer, until);
                             }
@@ -903,7 +896,11 @@ impl LinkTransport {
         // agent copies it into its own zeroizing buffers, and this copy
         // must not linger in freed heap memory after the deposit.
         let answer_hex = Zeroizing::new(passlane_approval::encoding::hex_encode(&answer.response));
-        self.deposit_answer(request, &answer_hex, crate::session_agent::DEPOSIT_SESSION_SECS);
+        self.deposit_answer(
+            request,
+            &answer_hex,
+            crate::session_agent::DEPOSIT_SESSION_SECS,
+        );
     }
 
     /// A timed-scoped approval's hold (passlane#94): the approver chose
@@ -936,16 +933,13 @@ impl LinkTransport {
     /// when, or a warning naming what is missing. Never a failure — the
     /// command already has its answer. A landed hold is this run's own
     /// session, which the save block's advice respects.
-    fn deposit_answer(
-        &self,
-        request: &PhoneRequest,
-        answer_hex: &Zeroizing<String>,
-        secs: u32,
-    ) {
-        match self
-            .store
-            .deposit(&request.vault_name, &request.challenge_hex(), answer_hex, secs)
-        {
+    fn deposit_answer(&self, request: &PhoneRequest, answer_hex: &Zeroizing<String>, secs: u32) {
+        match self.store.deposit(
+            &request.vault_name,
+            &request.challenge_hex(),
+            answer_hex,
+            secs,
+        ) {
             Ok(until) => {
                 let when = chrono::DateTime::from_timestamp(i64::try_from(until).unwrap_or(0), 0)
                     .map(|t| t.to_rfc3339())
@@ -956,7 +950,8 @@ impl LinkTransport {
                      early.",
                     request.vault_name
                 ));
-                self.session_held.store(true, std::sync::atomic::Ordering::SeqCst);
+                self.session_held
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
             }
             Err(why) => {
                 self.terminal
@@ -1010,7 +1005,10 @@ impl LinkTransport {
             // zeroized: a refused paste is scrubbed on retry, a
             // verified one at scope exit, and neither lingers in freed
             // memory (the recovery prompt's own protection).
-            let Some(blob) = self.terminal.read_response(PASTE_PROMPT).map(Zeroizing::new)
+            let Some(blob) = self
+                .terminal
+                .read_response(PASTE_PROMPT)
+                .map(Zeroizing::new)
             else {
                 return Err(ResponseError::Unavailable(CANCELLED.into()));
             };
@@ -1050,10 +1048,8 @@ impl LinkTransport {
             Disposition::ConsumeNow,
             &approvals::CallersKey(emitted),
             &|handoff| {
-                *handed.borrow_mut() = Some((
-                    Zeroizing::new(handoff.response.to_vec()),
-                    handoff.scope,
-                ));
+                *handed.borrow_mut() =
+                    Some((Zeroizing::new(handoff.response.to_vec()), handoff.scope));
                 Ok(())
             },
         );
@@ -1242,7 +1238,6 @@ impl LinkTransport {
             need(request, emitted)
         )
     }
-
 }
 
 /// Why no request was made: there is no terminal to take the answer at,
@@ -1301,51 +1296,47 @@ pub(crate) fn holder_pin(dir: &Path, vault: &str, holder_kid: &str) -> Result<Pe
             &page.label,
         )));
     }
-    holder
-        .cloned()
-        .ok_or_else(|| {
-            let mut message = format!(
-                "The device that holds the key for this vault (approver {holder_kid}) is no \
+    holder.cloned().ok_or_else(|| {
+        let mut message = format!(
+            "The device that holds the key for this vault (approver {holder_kid}) is no \
                  longer pinned, so it cannot be asked for the challenge response."
-            );
-            if peers.is_empty() {
-                message.push_str(
-                    " Recovering needs the recovery sheet: 'passlane hwkey remove --secret' \
+        );
+        if peers.is_empty() {
+            message.push_str(
+                " Recovering needs the recovery sheet: 'passlane hwkey remove --secret' \
                      opens the vault without the holder and removes its key. Pairing again \
                      creates a new device identity that does not hold this vault's key, so \
                      after recovering, pair ('passlane approvals pair') and enroll the \
                      key again ('passlane hwkey add --phone').",
-                );
-            } else {
-                let pinned: Vec<String> = peers
-                    .iter()
-                    .map(|peer| match peer.enc_kid() {
-                        Ok(kid) => format!("'{}' ({kid})", peer.label),
-                        Err(_) => format!("'{}'", peer.label),
-                    })
-                    .collect();
-                message.push_str(&format!(
-                    " Pinned approvers: {}. Pairing again creates a new device identity \
+            );
+        } else {
+            let pinned: Vec<String> = peers
+                .iter()
+                .map(|peer| match peer.enc_kid() {
+                    Ok(kid) => format!("'{}' ({kid})", peer.label),
+                    Err(_) => format!("'{}'", peer.label),
+                })
+                .collect();
+            message.push_str(&format!(
+                " Pinned approvers: {}. Pairing again creates a new device identity \
                      that does not hold this vault's key, so recovering needs the recovery \
                      sheet: 'passlane hwkey remove --secret', then pair ('passlane approvals \
                      pair') and enroll again ('passlane hwkey add --phone').",
-                    pinned.join(", ")
-                ));
-            }
-            message.push_str(
-                " If that device is lost, recover with the recovery sheet: 'passlane hwkey \
+                pinned.join(", ")
+            ));
+        }
+        message.push_str(
+            " If that device is lost, recover with the recovery sheet: 'passlane hwkey \
                  remove --secret'.",
-            );
-            Error::new(&message)
-        })
+        );
+        Error::new(&message)
+    })
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::approvals::{
-        mock_phone, mock_phone_answer, mock_phone_answer_at, pin_approver,
-    };
+    use crate::approvals::{mock_phone, mock_phone_answer, mock_phone_answer_at, pin_approver};
     use passlane_approval::keys::IdentityKeys;
     use passlane_approval::message::Decision;
     use std::collections::HashMap;
@@ -1431,7 +1422,9 @@ pub(crate) mod tests {
                     None
                 }
                 // A single-use answer: consumed by this very fetch.
-                None => answers.remove(&key).map(|(answer, _)| (Zeroizing::new(answer), None)),
+                None => answers
+                    .remove(&key)
+                    .map(|(answer, _)| (Zeroizing::new(answer), None)),
             }
         }
 
@@ -1942,10 +1935,7 @@ pub(crate) mod tests {
             message.contains("is not a valid envelope"),
             "the verifier's reason is carried through: {message}"
         );
-        assert!(
-            message.contains("Run the command again."),
-            "{message}"
-        );
+        assert!(message.contains("Run the command again."), "{message}");
         // One prompt, no second chance: a malformed paste is not a reason
         // to re-prompt — re-prompting invites pasting the same dead thing
         // again.
@@ -2051,7 +2041,10 @@ pub(crate) mod tests {
         let notes = rig.terminal().notes();
         assert_eq!(notes.len(), 2, "{notes:?}");
         for note in &notes {
-            assert!(note.contains("the approval link, not an approval response"), "{note}");
+            assert!(
+                note.contains("the approval link, not an approval response"),
+                "{note}"
+            );
             assert_eq!(*note, REQUEST_LINK_GUIDANCE);
             assert!(note.contains("The link goes to your phone"), "{note}");
             assert!(
@@ -2137,10 +2130,7 @@ pub(crate) mod tests {
         };
         assert!(message.contains("not accepted"), "{message}");
         assert!(message.contains("bad magic"), "{message}");
-        assert!(
-            message.contains("Run the command again."),
-            "{message}"
-        );
+        assert!(message.contains("Run the command again."), "{message}");
         assert_eq!(
             rig.terminal().prompts(),
             1,
@@ -2164,7 +2154,9 @@ pub(crate) mod tests {
         assert!(looks_like_request_link(
             "https://approve.northernpeaks.dev/pair.html#s=ab&e=UExBUA"
         ));
-        assert!(looks_like_request_link("http://insecure.example/approve.html#x"));
+        assert!(looks_like_request_link(
+            "http://insecure.example/approve.html#x"
+        ));
         // ... the domain form a stripped-scheme hand-off leaves ...
         assert!(looks_like_request_link(
             "approve.northernpeaks.dev/approve.html#UExBUA"
@@ -2335,7 +2327,10 @@ pub(crate) mod tests {
         assert_eq!(line(60), "Expires 08:01 (1 min).");
         assert_eq!(line(61), "Expires 08:01 (2 min).");
         assert_eq!(line(900), "Expires 08:15 (15 min).");
-        assert_eq!(expiry_line(now - 5, now, &chrono::Utc).unwrap(), "Expires 07:59 (0 min).");
+        assert_eq!(
+            expiry_line(now - 5, now, &chrono::Utc).unwrap(),
+            "Expires 07:59 (0 min)."
+        );
     }
 
     /// The guidance for a wrong paste names the phone, as the block
@@ -2343,8 +2338,14 @@ pub(crate) mod tests {
     #[test]
     fn the_wrong_paste_guidance_names_the_phone() {
         let secret = SHEET_SECRET_GUIDANCE;
-        assert!(secret.contains("It belongs on your phone: where the app asks"), "{secret}");
-        assert!(secret.contains("the approval response the app copies"), "{secret}");
+        assert!(
+            secret.contains("It belongs on your phone: where the app asks"),
+            "{secret}"
+        );
+        assert!(
+            secret.contains("the approval response the app copies"),
+            "{secret}"
+        );
         let link = REQUEST_LINK_GUIDANCE;
         assert!(link.contains("The link goes to your phone."), "{link}");
         for text in [secret, link] {
@@ -2376,7 +2377,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn nothing_else_is_recognized_as_a_request_link() {        // A response envelope is base64url — no ':', '/' or '.' in the
+    fn nothing_else_is_recognized_as_a_request_link() {
+        // A response envelope is base64url — no ':', '/' or '.' in the
         // alphabet — so neither marker can appear in one.
         for not_a_link in [
             "UExBUA",
@@ -2393,17 +2395,13 @@ pub(crate) mod tests {
         }
     }
 
-
     // -- passlane#116: when the QR code and the link are shown --
 
     /// What a person at the terminal is shown for an open, with the
     /// given options and terminal: the request is emitted, the
     /// paste is cancelled, and what the terminal was handed is returned
     /// with the links the clipboard got.
-    fn shown_at_a_terminal(
-        options: DisplayOptions,
-        qr: Option<Qr>,
-    ) -> (ShownRecord, Vec<String>) {
+    fn shown_at_a_terminal(options: DisplayOptions, qr: Option<Qr>) -> (ShownRecord, Vec<String>) {
         let mut rig = Rig::new(true, false, pasting(|_, _| None));
         rig.transport.options = options;
         if let Some(qr) = qr {
@@ -2546,8 +2544,7 @@ pub(crate) mod tests {
     /// nobody was going to see.
     #[test]
     fn a_redirected_stderr_gets_the_link_and_no_qr_code() {
-        let (shown, copied) =
-            shown_at_a_terminal(DisplayOptions::default(), Some(Qr::Unseen));
+        let (shown, copied) = shown_at_a_terminal(DisplayOptions::default(), Some(Qr::Unseen));
         assert!(!shown.qr_drawn);
         assert!(
             !shown.link_on_stdout,
@@ -2690,9 +2687,11 @@ pub(crate) mod tests {
             "the offered window is the protocol's session cap"
         );
 
-        let rig = Rig::new(true, false, pasting(|keys, shown| {
-            Some(phone_answer(keys, shown, Some(ANSWER)))
-        }));
+        let rig = Rig::new(
+            true,
+            false,
+            pasting(|keys, shown| Some(phone_answer(keys, shown, Some(ANSWER)))),
+        );
         rig.ask(Operation::Unlock).unwrap();
         let unlock = &rig.pending()[0];
         assert_eq!(
@@ -2739,10 +2738,7 @@ pub(crate) mod tests {
         assert!(notes[0].contains("Held until"), "{notes:?}");
         assert!(notes[0].contains("do not ask the phone again"), "{notes:?}");
         // ... and nothing else is said.
-        assert!(
-            !notes.iter().any(|n| n.contains("Tip")),
-            "{notes:?}"
-        );
+        assert!(!notes.iter().any(|n| n.contains("Tip")), "{notes:?}");
 
         // The held answer serves the next command: no new request.
         let second = rig.ask(Operation::Unlock).unwrap();
@@ -2891,8 +2887,7 @@ pub(crate) mod tests {
             Err(passlane_agent::error::AgentError::AlreadyRunning(_)) => {}
             Err(e) => return Err(Error::new(&e.to_string())),
         }
-        passlane_agent::client::AgentClient::connect(socket)
-            .map_err(|e| Error::new(&e.to_string()))
+        passlane_agent::client::AgentClient::connect(socket).map_err(|e| Error::new(&e.to_string()))
     }
 
     /// The acceptance case (passlane#96): an interactive approval granted
@@ -2962,7 +2957,9 @@ pub(crate) mod tests {
             "the hold's note: {notes:?}"
         );
         assert!(
-            !notes.iter().any(|n| n.contains("Warning: the approval was not held")),
+            !notes
+                .iter()
+                .any(|n| n.contains("Warning: the approval was not held")),
             "the approver's window is not dropped: {notes:?}"
         );
         // The granted window shaped the deposit: 900 s granted, the hold
@@ -3142,7 +3139,11 @@ pub(crate) mod tests {
         let rig = Rig::new(true, true, holding(true));
         rig.ask(Operation::Unlock).unwrap();
         let notes = rig.terminal().notes();
-        assert_eq!(notes.len(), 1, "the held-until notice, nothing else: {notes:?}");
+        assert_eq!(
+            notes.len(),
+            1,
+            "the held-until notice, nothing else: {notes:?}"
+        );
         assert!(notes[0].contains("Held until"), "{notes:?}");
     }
 
@@ -3188,7 +3189,10 @@ pub(crate) mod tests {
         rig.ask(Operation::Unlock).unwrap();
         rig.ask(Operation::Save).unwrap();
         let shown = rig.terminal().shown();
-        assert_eq!(shown[0].block.advice, None, "the open is the first approval");
+        assert_eq!(
+            shown[0].block.advice, None,
+            "the open is the first approval"
+        );
         assert_eq!(
             shown[1].block.heading,
             "Approve on your phone: save vault 'work'"
@@ -3326,7 +3330,10 @@ pub(crate) mod tests {
             err,
             ResponseError::Unavailable(expired_message(&request, emitted.exp))
         );
-        assert!(err.to_string().starts_with("The approval for save vault 'work' expired at "));
+        assert!(
+            err.to_string()
+                .starts_with("The approval for save vault 'work' expired at ")
+        );
         assert_eq!(rig.terminal().prompts(), 0, "nothing was asked");
     }
 
@@ -3402,10 +3409,7 @@ pub(crate) mod tests {
             message.contains(&format!("save vault '{}'", pending[1].vault)),
             "says what the prompt waits for: {message}"
         );
-        assert!(
-            message.contains("Run the command again."),
-            "{message}"
-        );
+        assert!(message.contains("Run the command again."), "{message}");
         assert_eq!(
             rig.terminal().prompts(),
             2,
@@ -3470,10 +3474,7 @@ pub(crate) mod tests {
             message.contains(&pending[1].rid[..8]),
             "names the request the prompt waits for: {message}"
         );
-        assert!(
-            message.contains("Run the command again."),
-            "{message}"
-        );
+        assert!(message.contains("Run the command again."), "{message}");
         assert_eq!(
             rig.terminal().prompts(),
             2,
@@ -3515,10 +3516,7 @@ pub(crate) mod tests {
             message.contains("does answer this command's request"),
             "right request, dead blob: {message}"
         );
-        assert!(
-            message.contains("Run the command again."),
-            "{message}"
-        );
+        assert!(message.contains("Run the command again."), "{message}");
         assert_eq!(rig.terminal().prompts(), 1);
     }
 
@@ -3640,14 +3638,19 @@ pub(crate) mod tests {
             true,
             reacting(|keys, dir, agent, shown| {
                 let blob = phone_answer(keys, shown, Some(ANSWER));
-                let verified =
-                    approvals::verify_response(dir, &blob, Disposition::Grant, &crate::approvals::TestKeys, &|handoff| {
+                let verified = approvals::verify_response(
+                    dir,
+                    &blob,
+                    Disposition::Grant,
+                    &crate::approvals::TestKeys,
+                    &|handoff| {
                         assert_eq!(handoff.kind, RequestKind::Save);
                         assert_eq!(handoff.response, ANSWER);
                         agent.deposit("work", handoff.challenge.unwrap(), ANSWER);
                         Ok(())
-                    })
-                    .unwrap();
+                    },
+                )
+                .unwrap();
                 assert_eq!(verified.kind, RequestKind::Save);
             }),
         );
@@ -3697,11 +3700,17 @@ pub(crate) mod tests {
             true,
             reacting(|keys, dir, agent, shown| {
                 let blob = phone_answer(keys, shown, Some(ANSWER));
-                approvals::verify_response(dir, &blob, Disposition::Grant, &crate::approvals::TestKeys, &|handoff| {
-                    assert_eq!(handoff.kind, RequestKind::EnrollKey);
-                    agent.deposit("work", handoff.challenge.unwrap(), ANSWER);
-                    Ok(())
-                })
+                approvals::verify_response(
+                    dir,
+                    &blob,
+                    Disposition::Grant,
+                    &crate::approvals::TestKeys,
+                    &|handoff| {
+                        assert_eq!(handoff.kind, RequestKind::EnrollKey);
+                        agent.deposit("work", handoff.challenge.unwrap(), ANSWER);
+                        Ok(())
+                    },
+                )
                 .unwrap();
             }),
         );
@@ -3728,7 +3737,8 @@ pub(crate) mod tests {
             "{notes:?}"
         );
         assert_eq!(
-            rig.pending()[0].kind, RequestKind::EnrollKey,
+            rig.pending()[0].kind,
+            RequestKind::EnrollKey,
             "the wait was for the create-key approval"
         );
     }
@@ -3759,7 +3769,10 @@ pub(crate) mod tests {
             1,
             "{message}"
         );
-        assert!(rig.terminal().notes().is_empty(), "the error is the only copy");
+        assert!(
+            rig.terminal().notes().is_empty(),
+            "the error is the only copy"
+        );
         assert!(rig.terminal().shown().is_empty(), "nothing is shown");
         assert!(rig.pending().is_empty(), "nothing is pending");
     }
@@ -3818,7 +3831,10 @@ pub(crate) mod tests {
                      the agent runs, or run it in an interactive terminal."
                 )
             );
-            assert!(rig.terminal().notes().is_empty(), "the error is the only copy");
+            assert!(
+                rig.terminal().notes().is_empty(),
+                "the error is the only copy"
+            );
             assert!(rig.terminal().shown().is_empty(), "no link, no QR code");
             assert!(rig.pending().is_empty(), "nothing is pending");
             let log = std::fs::read_to_string(&rig.log_path).unwrap_or_default();
@@ -4207,12 +4223,14 @@ pub(crate) mod tests {
             crate::actions::hwkey::page_holds_no_key("work", "approval-page")
         );
         assert!(
-            err.message.contains("'passlane --vault work hwkey remove --secret'"),
+            err.message
+                .contains("'passlane --vault work hwkey remove --secret'"),
             "{}",
             err.message
         );
         assert!(
-            err.message.contains("'passlane --vault work hwkey add --phone'"),
+            err.message
+                .contains("'passlane --vault work hwkey add --phone'"),
             "{}",
             err.message
         );

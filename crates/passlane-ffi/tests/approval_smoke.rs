@@ -13,9 +13,7 @@ use std::sync::Arc;
 
 use passlane_approval::keys::{IdentityKeys, PeerPin};
 use passlane_approval::message::{Body, Decision, Operation, Scope, SecretHex};
-use passlane_approval::pairing::{
-    PairingSecret, open_pairing_response, seal_pairing_request,
-};
+use passlane_approval::pairing::{PairingSecret, open_pairing_response, seal_pairing_request};
 use passlane_approval::policy::Policy;
 use passlane_approval::replay::InMemoryNonceStore;
 use passlane_approval::{encoding, envelope};
@@ -131,7 +129,10 @@ fn paired(now: u64) -> Paired {
         &mut InMemoryNonceStore::default(),
     )
     .unwrap();
-    assert_eq!(phone_pin.enc_pub, encoding::hex_encode(&phone.encryption_public()));
+    assert_eq!(
+        phone_pin.enc_pub,
+        encoding::hex_encode(&phone.encryption_public())
+    );
 
     Paired {
         cli,
@@ -188,18 +189,16 @@ fn identity_round_trips_through_secret_bytes() {
     let sig = identity.secret_signing_key();
     assert_eq!(enc.as_bytes().len(), 32);
     assert_eq!(sig.as_bytes().len(), 32);
-    let restored = Arc::new(
-        ApprovalIdentity::from_secret_bytes(enc.as_bytes(), sig.as_bytes()).unwrap(),
-    );
+    let restored =
+        Arc::new(ApprovalIdentity::from_secret_bytes(enc.as_bytes(), sig.as_bytes()).unwrap());
     assert_eq!(restored.encryption_kid(), identity.encryption_kid());
     assert_eq!(restored.signing_kid(), identity.signing_kid());
     assert_eq!(restored.encryption_public(), identity.encryption_public());
     assert_eq!(restored.verifying_public(), identity.verifying_public());
 
     // Bad key material is refused, not coerced.
-    let short = err_message(
-        ApprovalIdentity::from_secret_bytes(vec![0u8; 31], vec![0u8; 32]).map(|_| ()),
-    );
+    let short =
+        err_message(ApprovalIdentity::from_secret_bytes(vec![0u8; 31], vec![0u8; 32]).map(|_| ()));
     assert!(matches!(short, ApprovalError::Key { .. }), "{short:?}");
 }
 
@@ -208,7 +207,10 @@ fn a_pairing_round_trips_through_the_ffi() {
     let paired = paired(NOW);
 
     // The pins each side ends up holding are the other side's real keys.
-    assert_eq!(paired.cli_pin.enc_pub, encoding::hex_encode(&paired.cli.encryption_public()));
+    assert_eq!(
+        paired.cli_pin.enc_pub,
+        encoding::hex_encode(&paired.cli.encryption_public())
+    );
     assert_eq!(
         paired.cli_pin.sig_pub,
         encoding::hex_encode(&paired.cli.verifying_key().to_sec1_bytes())
@@ -270,15 +272,17 @@ fn a_pairing_round_trips_through_the_ffi() {
         .unwrap(),
     )
     .unwrap();
-    assert_ne!(mutual, mutual_impostor, "a substituted responder shows a different code");
+    assert_ne!(
+        mutual, mutual_impostor,
+        "a substituted responder shows a different code"
+    );
 
     // The FFI's CLI-role halves are the same protocol: sealing a request
     // through the FFI opens through the crate.
     let policy = approval_default_policy();
     let (cli_enc, cli_sig) = paired.cli.secret_bytes();
-    let cli_identity = Arc::new(
-        ApprovalIdentity::from_secret_bytes(cli_enc.to_vec(), cli_sig.to_vec()).unwrap(),
-    );
+    let cli_identity =
+        Arc::new(ApprovalIdentity::from_secret_bytes(cli_enc.to_vec(), cli_sig.to_vec()).unwrap());
     let request = approval_seal_pairing_request(
         cli_identity,
         paired.secret.as_bytes().to_vec(),
@@ -466,7 +470,9 @@ fn a_denial_round_trips_with_its_reason() {
     )
     .unwrap();
     match &*body {
-        Body::ApprovalResponse { decision, response, .. } => {
+        Body::ApprovalResponse {
+            decision, response, ..
+        } => {
             assert_eq!(
                 *decision,
                 Decision::Deny {
@@ -600,7 +606,10 @@ fn a_tampered_envelope_is_rejected() {
         .map(|_| ()),
     );
     assert!(
-        matches!(signature_flip, ApprovalError::Signature | ApprovalError::Malformed { .. }),
+        matches!(
+            signature_flip,
+            ApprovalError::Signature | ApprovalError::Malformed { .. }
+        ),
         "{signature_flip:?}"
     );
 
@@ -623,7 +632,10 @@ fn a_tampered_envelope_is_rejected() {
         .map(|_| ()),
     );
     assert!(
-        matches!(ciphertext_flip, ApprovalError::Signature | ApprovalError::Malformed { .. }),
+        matches!(
+            ciphertext_flip,
+            ApprovalError::Signature | ApprovalError::Malformed { .. }
+        ),
         "{ciphertext_flip:?}"
     );
 }
@@ -644,7 +656,10 @@ fn an_expired_request_is_rejected() {
         )
         .map(|_| ()),
     );
-    assert!(matches!(expired, ApprovalError::Expired { .. }), "{expired:?}");
+    assert!(
+        matches!(expired, ApprovalError::Expired { .. }),
+        "{expired:?}"
+    );
 }
 
 #[test]
@@ -673,10 +688,18 @@ fn a_wrong_pairing_secret_is_rejected() {
             request.to_base64url(),
             NOW + 1,
             policy,
-            Arc::new(ApprovalNonceStore::load(
-                tempfile::tempdir().unwrap().path().join("n.json").to_str().unwrap().to_string(),
-            )
-            .unwrap()),
+            Arc::new(
+                ApprovalNonceStore::load(
+                    tempfile::tempdir()
+                        .unwrap()
+                        .path()
+                        .join("n.json")
+                        .to_str()
+                        .unwrap()
+                        .to_string(),
+                )
+                .unwrap(),
+            ),
         )
         .map(|_| ()),
     );
@@ -698,13 +721,14 @@ fn answer_challenge_rejects_wrong_lengths_and_matches_the_protocol() {
     );
 
     // Shape violations are caller bugs, refused with the lengths named.
-    let short_secret = err_message(
-        approval_answer_challenge(vec![0u8; 19], CHALLENGE.to_vec()).map(|_| ()),
+    let short_secret =
+        err_message(approval_answer_challenge(vec![0u8; 19], CHALLENGE.to_vec()).map(|_| ()));
+    assert!(
+        matches!(short_secret, ApprovalError::Malformed { .. }),
+        "{short_secret:?}"
     );
-    assert!(matches!(short_secret, ApprovalError::Malformed { .. }), "{short_secret:?}");
-    let short_challenge = err_message(
-        approval_answer_challenge(secret.as_bytes(), vec![0u8; 31]).map(|_| ()),
-    );
+    let short_challenge =
+        err_message(approval_answer_challenge(secret.as_bytes(), vec![0u8; 31]).map(|_| ()));
     assert!(
         matches!(short_challenge, ApprovalError::Malformed { .. }),
         "{short_challenge:?}"
@@ -732,7 +756,10 @@ fn an_oversized_wire_input_is_rejected_before_normalization() {
         )
         .map(|_| ()),
     );
-    assert!(matches!(rejected, ApprovalError::Malformed { .. }), "{rejected:?}");
+    assert!(
+        matches!(rejected, ApprovalError::Malformed { .. }),
+        "{rejected:?}"
+    );
 
     // Reasonably wrapped input still opens: the tolerance the paste path
     // exists for.
@@ -767,20 +794,38 @@ fn webauthn_helpers_and_assertion_verification() {
     );
     assert_eq!(
         challenge,
-        approval_enrollment_challenge(vec![0x0a; 16], vec![0x04; 65], vec![0x11; 65], vec![0x22; 65])
+        approval_enrollment_challenge(
+            vec![0x0a; 16],
+            vec![0x04; 65],
+            vec![0x11; 65],
+            vec![0x22; 65]
+        )
     );
     assert_ne!(
         challenge,
-        approval_enrollment_challenge(vec![0x0b; 16], vec![0x04; 65], vec![0x11; 65], vec![0x22; 65])
+        approval_enrollment_challenge(
+            vec![0x0b; 16],
+            vec![0x04; 65],
+            vec![0x11; 65],
+            vec![0x22; 65]
+        )
     );
 
     // The confirmation code: twelve digits in two groups, bound to all
     // four keys.
-    let (a, b, c, d) = (vec![0x01u8; 65], vec![0x02u8; 65], vec![0x03u8; 65], vec![0x04u8; 65]);
+    let (a, b, c, d) = (
+        vec![0x01u8; 65],
+        vec![0x02u8; 65],
+        vec![0x03u8; 65],
+        vec![0x04u8; 65],
+    );
     let code = approval_enrollment_confirmation_code(a.clone(), b.clone(), c.clone(), d.clone());
     assert_eq!(code.len(), 13);
     assert_eq!(code.as_bytes()[6], b'-');
-    assert_ne!(code, approval_enrollment_confirmation_code(vec![0x09u8; 65], b, c, d));
+    assert_ne!(
+        code,
+        approval_enrollment_confirmation_code(vec![0x09u8; 65], b, c, d)
+    );
 
     // A real assertion verifies; a wrong challenge or key does not.
     const RP_ID: &str = "approve.passlane.test";
@@ -847,9 +892,8 @@ fn make_passkey_assertion(rp_id: &str, origin: &str) -> (p256::ecdsa::SigningKey
     auth_data.extend_from_slice(&rp_hash);
     auth_data.push(0x01); // user-present flag
     auth_data.extend_from_slice(&0u32.to_be_bytes());
-    let client_data_json = format!(
-        r#"{{"type":"webauthn.get","challenge":"{challenge}","origin":"{origin}"}}"#
-    );
+    let client_data_json =
+        format!(r#"{{"type":"webauthn.get","challenge":"{challenge}","origin":"{origin}"}}"#);
     let mut digest = Sha256::new();
     digest.update(&auth_data);
     digest.update(Sha256::digest(client_data_json.as_bytes()));

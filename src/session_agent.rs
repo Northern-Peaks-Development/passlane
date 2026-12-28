@@ -1074,11 +1074,7 @@ pub(crate) fn deposit_answer_session_with(
 pub(crate) struct AgentAnswerStore;
 
 impl crate::phone_key::transport::AnswerStore for AgentAnswerStore {
-    fn take(
-        &self,
-        vault: &str,
-        challenge_hex: &str,
-    ) -> Option<(Zeroizing<Vec<u8>>, Option<u64>)> {
+    fn take(&self, vault: &str, challenge_hex: &str) -> Option<(Zeroizing<Vec<u8>>, Option<u64>)> {
         try_challenge_response(vault, challenge_hex)
     }
 
@@ -2275,18 +2271,12 @@ mod tests {
         let plans = Mutex::new(Vec::new());
         let challenge = "ab".repeat(32);
         let answer = "07".repeat(20);
-        let until = deposit_answer_session_with(
-            "work",
-            &challenge,
-            &answer,
-            900,
-            &|needed| {
-                connect_or_start_with(needed, &|plan| {
-                    plans.lock().unwrap().push(plan.clone());
-                    serve_like_the_daemon(plan).map(|_| ())
-                })
-            },
-        )
+        let until = deposit_answer_session_with("work", &challenge, &answer, 900, &|needed| {
+            connect_or_start_with(needed, &|plan| {
+                plans.lock().unwrap().push(plan.clone());
+                serve_like_the_daemon(plan).map(|_| ())
+            })
+        })
         .unwrap();
         // The session really landed in the agent the double started,
         // with the expiry the deposit reported.
@@ -2328,13 +2318,9 @@ mod tests {
         // configured-socket error, never a silent fallback (passlane#65).
         let dir = tempfile::tempdir().unwrap();
         let named = EnvVar::set(SOCKET_ENV, dir.path().join("named.sock"));
-        let err = deposit_answer_session_with(
-            "work",
-            &challenge,
-            &answer,
-            900,
-            &|needed| connect_or_start_with(needed, never_spawn),
-        )
+        let err = deposit_answer_session_with("work", &challenge, &answer, 900, &|needed| {
+            connect_or_start_with(needed, never_spawn)
+        })
         .unwrap_err();
         assert!(
             err.message.contains("unset PASSLANE_AGENT_SOCK"),
@@ -2351,13 +2337,9 @@ mod tests {
         // The opt-out and the missing binary: each its own message.
         let _defaults = DefaultSocketDir::new();
         let opt_out = EnvVar::set(AUTOSTART_ENV, "0");
-        let err = deposit_answer_session_with(
-            "work",
-            &challenge,
-            &answer,
-            900,
-            &|needed| connect_or_start_with(needed, never_spawn),
-        )
+        let err = deposit_answer_session_with("work", &challenge, &answer, 900, &|needed| {
+            connect_or_start_with(needed, never_spawn)
+        })
         .unwrap_err();
         assert_eq!(
             err.message,
@@ -2367,13 +2349,9 @@ mod tests {
         drop(opt_out);
 
         let _bin = EnvVar::set(AGENT_BIN_ENV, "/nonexistent/passlane-agent-stub");
-        let err = deposit_answer_session_with(
-            "work",
-            &challenge,
-            &answer,
-            900,
-            &|needed| connect_or_start_with(needed, never_spawn),
-        )
+        let err = deposit_answer_session_with("work", &challenge, &answer, 900, &|needed| {
+            connect_or_start_with(needed, never_spawn)
+        })
         .unwrap_err();
         assert_eq!(
             err.message,
@@ -2612,7 +2590,8 @@ mod tests {
         .unwrap_err();
         assert!(!spawned.load(Ordering::SeqCst), "nothing was spawned");
         assert!(
-            err.message.contains("PASSLANE_AGENT_BIN names '/nonexistent/passlane-agent-stub'")
+            err.message
+                .contains("PASSLANE_AGENT_BIN names '/nonexistent/passlane-agent-stub'")
                 && err.message.contains("not an executable file"),
             "the override that names nothing is what the refusal reports: {}",
             err.message
@@ -2628,8 +2607,9 @@ mod tests {
         let _bare = EnvVar::set(AGENT_BIN_ENV, "passlane-agent-no-such-stub");
         let err = connect_or_start_with(900, &|_| panic!("nothing to spawn")).unwrap_err();
         assert!(
-            err.message
-                .contains("names 'passlane-agent-no-such-stub', which is not an executable file on PATH"),
+            err.message.contains(
+                "names 'passlane-agent-no-such-stub', which is not an executable file on PATH"
+            ),
             "{}",
             err.message
         );
@@ -2787,8 +2767,8 @@ mod tests {
         let _defaults = DefaultSocketDir::new();
         let install = SymlinkedInstall::new();
         std::fs::remove_file(install.real_agent()).unwrap();
-        let err = connect_or_start_with(900, &|plan| panic!("nothing to spawn: {plan}"))
-            .unwrap_err();
+        let err =
+            connect_or_start_with(900, &|plan| panic!("nothing to spawn: {plan}")).unwrap_err();
         for expected in [
             "is not running".to_string(),
             "no 'passlane-agent' executable was found".to_string(),
@@ -2803,11 +2783,7 @@ mod tests {
                 err.message
             );
         }
-        assert!(
-            !err.message.contains("Start it with"),
-            "{}",
-            err.message
-        );
+        assert!(!err.message.contains("Start it with"), "{}", err.message);
     }
 
     /// No private runtime directory (passlane#99): its own refusal — an
@@ -2821,8 +2797,8 @@ mod tests {
         let _defaults = DefaultSocketDir::new();
         let _xdg = EnvVar::remove("XDG_RUNTIME_DIR");
         let _tmp = EnvVar::remove("TMPDIR");
-        let err = connect_or_start_with(900, &|plan| panic!("nothing to spawn: {plan}"))
-            .unwrap_err();
+        let err =
+            connect_or_start_with(900, &|plan| panic!("nothing to spawn: {plan}")).unwrap_err();
         assert_eq!(err.message, no_runtime_dir_error().message);
         assert!(
             err.message.contains("no private per-user directory")

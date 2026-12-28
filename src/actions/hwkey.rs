@@ -475,11 +475,7 @@ fn enrolled_statement(vault: &str, holder: &Holder, active: bool, styled: bool) 
             &recovery_sheet_warning(&command("hwkey remove --secret")),
             styled,
         ),
-        style::paint(
-            Role::Dim,
-            time_limit_tip(),
-            styled,
-        ),
+        style::paint(Role::Dim, time_limit_tip(), styled),
     ]
     .join("\n")
 }
@@ -1209,8 +1205,12 @@ mod tests {
         // One phone and the page: the phone is the holder, with no
         // question, at a terminal or not.
         for terminal in [true, false] {
-            match holder_choice(None, vec![page_pin("approval-page"), pin("iPhone")], terminal)
-                .unwrap()
+            match holder_choice(
+                None,
+                vec![page_pin("approval-page"), pin("iPhone")],
+                terminal,
+            )
+            .unwrap()
             {
                 HolderChoice::Known(one) => assert_eq!(one.label, "iPhone"),
                 other => panic!("the only phone is the holder: {other:?}"),
@@ -1292,7 +1292,10 @@ mod tests {
         let err = choose_registered_holder(vec![page_pin("approval-page")])
             .unwrap_err()
             .message;
-        assert!(err.starts_with("No phone is paired on this machine"), "{err}");
+        assert!(
+            err.starts_with("No phone is paired on this machine"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -1467,8 +1470,7 @@ mod tests {
         // state files a migration needs, private keys included.
         let err = choose_registered_holder(vec![]).unwrap_err();
         assert!(
-            err.message
-                .contains("No phone is paired on this machine"),
+            err.message.contains("No phone is paired on this machine"),
             "{}",
             err.message
         );

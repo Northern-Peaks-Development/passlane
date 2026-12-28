@@ -346,7 +346,10 @@ pub(crate) fn load(
             let keys = IdentityKeys::generate(&mut OsRng).map_err(|e| e.to_string())?;
             let public = public_file(&keys);
             keep_in_keychain(keychain, &keys, &public).map_err(|e| no_keychain(&e))?;
-            replace_file(dir, &serde_json::to_vec(&public).map_err(|e| e.to_string())?)?;
+            replace_file(
+                dir,
+                &serde_json::to_vec(&public).map_err(|e| e.to_string())?,
+            )?;
             Ok((keys, Moved::No))
         }
         (OnDisk::Private(keys), Home::File) => Ok((keys, Moved::No)),
@@ -355,7 +358,10 @@ pub(crate) fn load(
             // The file gives up its keys only after the keychain has
             // been shown to hold them.
             keep_in_keychain(keychain, &keys, &public).map_err(|e| no_keychain(&e))?;
-            replace_file(dir, &serde_json::to_vec(&public).map_err(|e| e.to_string())?)?;
+            replace_file(
+                dir,
+                &serde_json::to_vec(&public).map_err(|e| e.to_string())?,
+            )?;
             Ok((keys, Moved::IntoKeychain))
         }
         (OnDisk::Public(public), Home::Keychain) => {
@@ -512,11 +518,7 @@ mod tests {
         let (enc, sig) = before.secret_bytes();
         assert!(!on_disk.contains(&hex_encode(&enc)));
         assert!(!on_disk.contains(&hex_encode(&sig)));
-        assert!(
-            !dir.path()
-                .join(format!("{IDENTITY_FILENAME}.new"))
-                .exists()
-        );
+        assert!(!dir.path().join(format!("{IDENTITY_FILENAME}.new")).exists());
 
         // A second run changes nothing: no move, no keychain write, the
         // same bytes in the file.
@@ -553,7 +555,10 @@ mod tests {
         };
         let err = load(dir.path(), Home::Keychain, &keychain).unwrap_err();
         assert!(err.contains("could not be put into the keychain"), "{err}");
-        assert!(err.contains("PASSLANE_APPROVAL_IDENTITY_STORE=file"), "{err}");
+        assert!(
+            err.contains("PASSLANE_APPROVAL_IDENTITY_STORE=file"),
+            "{err}"
+        );
         assert_eq!(file(dir.path()), before);
 
         // And no identity is created when there is none to keep.
@@ -687,7 +692,10 @@ mod tests {
         let (back, moved) = load(dir.path(), Home::File, &keychain).unwrap();
         assert_eq!(moved, Moved::IntoFile);
         assert!(same(&before, &back));
-        assert!(keychain.get(&account).unwrap().is_none(), "the item is gone");
+        assert!(
+            keychain.get(&account).unwrap().is_none(),
+            "the item is gone"
+        );
         keychain.delete(&account).unwrap();
     }
 
@@ -707,6 +715,10 @@ mod tests {
         } else {
             assert!(home_from(Some("keychain")).is_err());
         }
-        assert!(home_from(Some("disk")).unwrap_err().contains("'keychain' or 'file'"));
+        assert!(
+            home_from(Some("disk"))
+                .unwrap_err()
+                .contains("'keychain' or 'file'")
+        );
     }
 }
