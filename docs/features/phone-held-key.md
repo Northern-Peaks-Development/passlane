@@ -69,11 +69,14 @@ show example`).
 | stderr is not a terminal (redirected) | no | yes | no |
 | stdin is not a terminal (scripts, agents) | only if stderr is a terminal | yes, on stdout | no |
 
-- **Narrow terminal.** The QR code of a request is about 105 columns
-  wide. A wrapped code cannot be scanned, so a narrower terminal gets
-  `The terminal is 80 columns wide and the QR code needs 105.` `Widen
-  the window and run the command again, or open this link:` and the
-  link, without being asked.
+- **Narrow terminal.** How wide the QR code is depends on the size of
+  the request, which grows with the vault's name: today a pairing code
+  is 113 columns wide and the code of an open, a save or a new key is
+  117, or 121 for a vault with a long name. A terminal of 125 columns
+  shows them all. A wrapped code cannot be scanned, so a narrower
+  terminal gets `The terminal is 80 columns wide and the QR code needs
+  117.` `Widen the window and run the command again, or open this
+  link:` and the link, without being asked.
 - **No terminal on stdin.** The link is on stdout as before, whatever
   the options say, and the clipboard is never touched. The QR code is
   drawn only on a stderr that is a terminal.
