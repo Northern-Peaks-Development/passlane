@@ -96,8 +96,9 @@ export function removalNotice(names) {
     `The ${one ? "key" : "keys"} it held in this browser for ${quoted} ` +
     `${one ? "was" : "were"} deleted. A vault's key is held by the Passlane app. ` +
     `The recovery sheet of ${one ? "the vault" : "each vault"} is the way back in: on the ` +
-    "computer, run 'passlane hwkey remove --secret' with the sheet, then " +
-    "'passlane hwkey add --phone' to create the key in the app."
+    "computer, run 'passlane --vault <name> hwkey remove --secret' with the sheet, then " +
+    "'passlane --vault <name> hwkey add --phone' to create the key in the app " +
+    "(<name> is the vault's name on that computer)."
   );
 }
 

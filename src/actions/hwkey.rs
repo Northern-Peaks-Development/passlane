@@ -342,7 +342,7 @@ impl HwKeyAction {
             Some(phone_key) => format!(
                 "Phone-held key enrolled for vault '{}': {}",
                 name,
-                crate::actions::approvals::describe_holder(phone_key, peers)
+                crate::actions::approvals::describe_holder(&name, phone_key, peers)
             ),
             None => format!("No phone-held key enrolled for vault '{}'.", name),
         });
@@ -420,11 +420,14 @@ fn page_is_no_holder(label: &str) -> String {
 
 /// What opening says about a vault whose registry entry names the
 /// approval page as the holder of its key. `label` is the page's pin.
-pub(crate) fn page_holds_no_key(label: &str) -> String {
+/// The two commands name the vault, so they act on it whichever vault
+/// is the active one.
+pub(crate) fn page_holds_no_key(vault: &str, label: &str) -> String {
     format!(
         "This vault's key was held by the approval page '{label}', and the approval page no \
-         longer holds keys. Remove the factor with the recovery sheet ('passlane hwkey remove \
-         --secret'), then run 'passlane hwkey add --phone' to keep the key in the Passlane app."
+         longer holds keys. Remove the factor with the recovery sheet ('passlane --vault {vault} \
+         hwkey remove --secret'), then run 'passlane --vault {vault} hwkey add --phone' to keep \
+         the key in the Passlane app."
     )
 }
 
@@ -1295,11 +1298,11 @@ mod tests {
     #[test]
     fn a_vault_whose_holder_is_the_approval_page_is_told_the_way_back() {
         assert_eq!(
-            page_holds_no_key("approval-page"),
+            page_holds_no_key("work", "approval-page"),
             "This vault's key was held by the approval page 'approval-page', and the approval \
              page no longer holds keys. Remove the factor with the recovery sheet ('passlane \
-             hwkey remove --secret'), then run 'passlane hwkey add --phone' to keep the key in \
-             the Passlane app."
+             --vault work hwkey remove --secret'), then run 'passlane --vault work hwkey add \
+             --phone' to keep the key in the Passlane app."
         );
     }
 

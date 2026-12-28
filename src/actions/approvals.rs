@@ -435,8 +435,10 @@ pub(crate) fn pair_approver(
 
 /// One line about a phone-held key's holder: its label if it is still
 /// pinned, and when it was enrolled. A pinned-approvers file that cannot
-/// be read is reported as such, not mistaken for "not pinned".
+/// be read is reported as such, not mistaken for "not pinned". `vault`
+/// is the vault's name, for the commands the line gives.
 pub(crate) fn describe_holder(
+    vault: &str,
     phone_key: &crate::vault_registry::PhoneKeyConfig,
     peers: Result<Vec<PeerPin>, String>,
 ) -> String {
@@ -449,8 +451,8 @@ pub(crate) fn describe_holder(
                     // The approval page holds no vault key (passlane#149).
                     format!(
                         "was held by the approval page '{}', which no longer holds keys \
-                         (recover with 'passlane hwkey remove --secret', then enroll again \
-                         with 'passlane hwkey add --phone')",
+                         (recover with 'passlane --vault {vault} hwkey remove --secret', then \
+                         enroll again with 'passlane --vault {vault} hwkey add --phone')",
                         peer.label
                     )
                 } else {

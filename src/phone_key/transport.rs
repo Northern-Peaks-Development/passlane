@@ -1288,14 +1288,16 @@ fn need(request: &PhoneRequest, emitted: &EmittedRequest) -> String {
 /// The paired phone that holds a vault's key, by the encryption key id
 /// the registry records. A registry entry that names the approval page
 /// is refused with the way back: the page holds no vault key
-/// (passlane#149), so it is never asked for one.
-pub(crate) fn holder_pin(dir: &Path, holder_kid: &str) -> Result<PeerPin, Error> {
+/// (passlane#149), so it is never asked for one. `vault` is the vault's
+/// name, for the commands of that message.
+pub(crate) fn holder_pin(dir: &Path, vault: &str, holder_kid: &str) -> Result<PeerPin, Error> {
     let peers = approvals::load_peers_pinned(dir).map_err(|e| Error::new(&e))?;
     let holder = peers
         .iter()
         .find(|peer| peer.enc_kid().ok().as_deref() == Some(holder_kid));
     if let Some(page) = holder.filter(|peer| crate::actions::hwkey::is_approval_page(peer)) {
         return Err(Error::new(&crate::actions::hwkey::page_holds_no_key(
+            vault,
             &page.label,
         )));
     }
@@ -4199,18 +4201,18 @@ pub(crate) mod tests {
         let (pin, _page, _passkey) = crate::approvals::mock_page();
         let kid = pin.enc_kid().unwrap();
         pin_approver(state.path(), pin, None).unwrap();
-        let err = holder_pin(state.path(), &kid).unwrap_err();
+        let err = holder_pin(state.path(), "work", &kid).unwrap_err();
         assert_eq!(
             err.message,
-            crate::actions::hwkey::page_holds_no_key("approval-page")
+            crate::actions::hwkey::page_holds_no_key("work", "approval-page")
         );
         assert!(
-            err.message.contains("'passlane hwkey remove --secret'"),
+            err.message.contains("'passlane --vault work hwkey remove --secret'"),
             "{}",
             err.message
         );
         assert!(
-            err.message.contains("'passlane hwkey add --phone'"),
+            err.message.contains("'passlane --vault work hwkey add --phone'"),
             "{}",
             err.message
         );
@@ -4222,9 +4224,9 @@ pub(crate) mod tests {
         let (pin, _phone) = mock_phone();
         let kid = pin.enc_kid().unwrap();
         pin_approver(state.path(), pin.clone(), None).unwrap();
-        assert_eq!(holder_pin(state.path(), &kid).unwrap(), pin);
+        assert_eq!(holder_pin(state.path(), "work", &kid).unwrap(), pin);
 
-        let err = holder_pin(state.path(), "0000000000000000").unwrap_err();
+        let err = holder_pin(state.path(), "work", "0000000000000000").unwrap_err();
         assert!(err.message.contains("no longer pinned"), "{}", err.message);
         assert!(err.message.contains("'iPhone' ("), "{}", err.message);
         assert!(
@@ -4234,7 +4236,7 @@ pub(crate) mod tests {
         );
 
         let empty = tempfile::tempdir().unwrap();
-        let err = holder_pin(empty.path(), "0000000000000000").unwrap_err();
+        let err = holder_pin(empty.path(), "work", "0000000000000000").unwrap_err();
         assert!(
             err.message.contains("'passlane approvals pair'"),
             "{}",

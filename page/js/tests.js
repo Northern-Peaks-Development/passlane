@@ -999,8 +999,9 @@ test("stored keys: the notice names the vaults and the way back", () => {
     "The key it held in this browser for 'work' was deleted",
     "held by the Passlane app",
     "recovery sheet of the vault",
-    "'passlane hwkey remove --secret'",
-    "'passlane hwkey add --phone'",
+    "'passlane --vault <name> hwkey remove --secret'",
+    "'passlane --vault <name> hwkey add --phone'",
+    "(<name> is the vault's name on that computer)",
   ]) {
     if (!one.includes(part)) throw new Error(`missing '${part}': ${one}`);
   }

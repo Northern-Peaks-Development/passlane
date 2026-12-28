@@ -562,9 +562,11 @@ are as they were.
   exists only on a development set-up: the phone-held key has not been
   in a release. Every open ends with `This vault's key was held by the
   approval page 'approval-page', and the approval page no longer holds
-  keys. Remove the factor with the recovery sheet ('passlane hwkey
-  remove --secret'), then run 'passlane hwkey add --phone' to keep the
-  key in the Passlane app.` Nothing is sent to the page. `hwkey status`
+  keys. Remove the factor with the recovery sheet ('passlane --vault work
+  hwkey remove --secret'), then run 'passlane --vault work hwkey add
+  --phone' to keep the key in the Passlane app.` The commands name the
+  vault, so they act on it whichever vault is active. Nothing is sent to
+  the page. `hwkey status`
   and `vault info` say the same in their holder line (`was held by the
   approval page 'approval-page', which no longer holds keys (recover
   with …)`).
@@ -573,8 +575,9 @@ are as they were.
   vaults: `This page no longer holds vault keys. The key it held in this
   browser for 'work' was deleted. A vault's key is held by the Passlane
   app. The recovery sheet of the vault is the way back in: on the
-  computer, run 'passlane hwkey remove --secret' with the sheet, then
-  'passlane hwkey add --phone' to create the key in the app.` The notice
+  computer, run 'passlane --vault <name> hwkey remove --secret' with the
+  sheet, then 'passlane --vault <name> hwkey add --phone' to create the
+  key in the app (<name> is the vault's name on that computer).` The notice
   stays until `OK, I have read this` is pressed. The page's enrollment
   itself stays, so it goes on approving reveals.
 

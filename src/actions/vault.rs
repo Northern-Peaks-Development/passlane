@@ -233,6 +233,7 @@ impl VaultAction {
                 Some(phone_key) => format!(
                     "Phone key:    {}",
                     super::approvals::describe_holder(
+                        &config.name,
                         phone_key,
                         crate::approvals::load_peers_pinned(&crate::approvals::state_dir())
                     )

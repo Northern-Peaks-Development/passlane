@@ -238,8 +238,8 @@ Notes:
   key is held by the Passlane app: pair it with 'passlane approvals pair', then run this command
   again.` A vault whose registry entry names the page as its holder ends every open with `This
   vault's key was held by the approval page 'approval-page', and the approval page no longer holds
-  keys. Remove the factor with the recovery sheet ('passlane hwkey remove --secret'), then run
-  'passlane hwkey add --phone' to keep the key in the Passlane app.` An open, save or create-key
+  keys. Remove the factor with the recovery sheet ('passlane --vault work hwkey remove --secret'),
+  then run 'passlane --vault work hwkey add --phone' to keep the key in the Passlane app.` An open, save or create-key
   link opened on the page gets a fixed message there and no answer.
 - **No terminal.** Unchanged in substance: the link is on stdout, as one whitespace-separated word,
   on a line that also carries the request id; the command then exits with guidance or waits for the

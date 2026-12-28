@@ -1454,8 +1454,13 @@ fn a_vault_whose_key_was_on_the_approval_page_is_told_the_way_back() {
             "{command:?}: {stderr}"
         );
         assert!(
-            stderr.contains("'passlane hwkey remove --secret'")
-                && stderr.contains("'passlane hwkey add --phone'"),
+            stderr.contains(&format!(
+                "'passlane --vault {} hwkey remove --secret'",
+                world.vault_name
+            )) && stderr.contains(&format!(
+                "'passlane --vault {} hwkey add --phone'",
+                world.vault_name
+            )),
             "{command:?}: {stderr}"
         );
         assert!(!stderr.contains("approve.html"), "no request is made: {stderr}");
@@ -1467,6 +1472,13 @@ fn a_vault_whose_key_was_on_the_approval_page_is_told_the_way_back() {
     let status = String::from_utf8_lossy(&status.stdout);
     assert!(
         status.contains("was held by the approval page 'approval-page', which no longer holds keys"),
+        "{status}"
+    );
+    assert!(
+        status.contains(&format!(
+            "'passlane --vault {} hwkey remove --secret'",
+            world.vault_name
+        )),
         "{status}"
     );
 }

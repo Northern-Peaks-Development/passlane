@@ -16,8 +16,9 @@ approves reveals; open the request in the Passlane app — and no answer.
 An earlier version of the page did hold such keys. They are deleted from
 a browser's storage the next time the page loads there
 (`js/retired-keys.js`), with a notice that names the vaults and says that
-each vault's recovery sheet is the way back in (`passlane hwkey remove
---secret`, then `passlane hwkey add --phone` with the app). The
+each vault's recovery sheet is the way back in (`passlane --vault <name>
+hwkey remove --secret`, then `passlane --vault <name> hwkey add --phone`
+with the app). The
 enrollment itself stays, so reveals go on working.
 
 Two keys live on this page because a WebAuthn passkey can *sign* but
