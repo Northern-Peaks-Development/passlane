@@ -138,7 +138,12 @@ So every call passlane makes to the store goes through
 `keychain::store_call`, which on Windows lets one call in at a time
 (1500 parallel runs of the two tests passed with it). On macOS and
 Linux the calls are not serialized: a Keychain read may be waiting on a
-permission dialog, and must not hold up the calls after it. The two
+permission dialog, and must not hold up the calls after it. A call
+waits for the one before it for at most 10 seconds and then fails with
+`an earlier call to the keychain has not returned after 10 seconds`,
+without reaching the store: a read without a terminal is given up on
+after five seconds and left behind on its thread, and the calls after
+it must not wait for as long as Credential Manager takes. The two
 real-store tests run in parallel in CI, as they did when they failed.
 There is no test that keeps several threads in the store for longer:
 such a test waits on Credential Manager itself (see the end of this
