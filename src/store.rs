@@ -218,6 +218,47 @@ fn create_export_file(file_path: &str) -> Result<std::fs::File, Error> {
         .map_err(|e| Error::new(&format!("Could not write '{file_path}': {e}")))
 }
 
+/// Check that an export can write its file, before the vault is opened
+/// and before the owner is asked about the restricted entries: an export
+/// that fails at its last step has by then written "approved" lines to
+/// the approval log for secrets that went nowhere.
+///
+/// A file that exists is opened for writing and left as it is: it is
+/// truncated only when the export writes it. A file that does not exist
+/// is created owner-only, as the export will create it, and removed
+/// again, so an export that ends early leaves nothing behind. The error
+/// is the one the export itself would give.
+pub(crate) fn check_export_target(file_path: &str) -> Result<(), Error> {
+    let path = Path::new(file_path);
+    let refused = |e: std::io::Error| Error::new(&format!("Could not write '{file_path}': {e}"));
+    let mut options = OpenOptions::new();
+    options.write(true);
+    if path.exists() {
+        return options.open(path).map(|_| ()).map_err(refused);
+    }
+    options.create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(path) {
+        Ok(file) => {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            Ok(())
+        }
+        // Another process created it since the look above: it exists, so
+        // it is checked as an existing file.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map(|_| ())
+            .map_err(refused),
+        Err(e) => Err(refused(e)),
+    }
+}
+
 pub fn read_from_csv(file_path: &str) -> anyhow::Result<Vec<Credential>> {
     let in_file = open_import_file(file_path)?;
     let mut reader = ReaderBuilder::new().has_headers(true).from_reader(in_file);
@@ -873,5 +914,61 @@ mod tests {
         assert!(error.message.starts_with(&expected), "{}", error.message);
         let error = write_credentials_to_csv(path, &vec![]).unwrap_err();
         assert!(error.message.starts_with(&expected), "{}", error.message);
+    }
+
+    #[test]
+    fn test_export_target_check_refuses_a_missing_folder_and_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("no-such-folder").join("out.csv");
+        let path = path.to_str().unwrap();
+        let error = check_export_target(path).unwrap_err();
+        let expected = format!("Could not write '{path}': ");
+        assert!(error.message.starts_with(&expected), "{}", error.message);
+        // The same message as the export's own, at its last step.
+        assert_eq!(
+            error.message,
+            write_totps_to_csv(path, &[]).unwrap_err().message
+        );
+        // A folder is not a file to write.
+        let folder = dir.path().to_str().unwrap();
+        let error = check_export_target(folder).unwrap_err();
+        assert!(
+            error
+                .message
+                .starts_with(&format!("Could not write '{folder}': ")),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn test_export_target_check_leaves_no_file_and_keeps_an_existing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let new = dir.path().join("new.csv");
+        check_export_target(new.to_str().unwrap()).unwrap();
+        assert!(!new.exists(), "the check left a file behind");
+
+        // An earlier export is not truncated by the check.
+        let old = dir.path().join("old.csv");
+        std::fs::write(&old, "kept").unwrap();
+        check_export_target(old.to_str().unwrap()).unwrap();
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "kept");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_export_target_check_refuses_a_read_only_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("read-only.csv");
+        std::fs::write(&path, "kept").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        // Root writes read-only files: nothing to check then.
+        if OpenOptions::new().write(true).open(&path).is_ok() {
+            return;
+        }
+        let error = check_export_target(path.to_str().unwrap()).unwrap_err();
+        assert!(error.message.starts_with("Could not write '"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept");
     }
 }

@@ -462,7 +462,7 @@ Commands:
   vault        Manage vaults: list them, add one, switch the active vault, remove or rename.
   add          Adds an item to the vault. Without arguments adds a new credential, use -p to add a payment card and -n to add a secure note.
   edit         Edit an entry.
-  csv          Imports credentials from a CSV file.
+  csv          Imports credentials, or with -o one time password (OTP) entries, from a CSV file.
   delete       Deletes one or more entries.
   show         Shows one or more entries.
   list         Lists entries from the vault for scripting and automation. WARNING: outputs passwords to stdout. Secret fields follow each entry's 'agent' attribute (never|ask|allow, default never): restricted entries come back redacted.
@@ -721,6 +721,13 @@ columns `label` and `secret`, and optionally `issuer`, `algorithm` (SHA1, SHA256
 SHA1), `period` (default 30), `digits` (default 6) and `website`. A row that cannot give codes ends
 the import with its row number, and nothing is imported.
 
+A row whose entry is already in the vault is skipped, so the same file can be imported again: a
+credential with the same title and username, a one time password entry with the same label and
+issuer. The import says how many rows it added and how many it skipped
+(`Imported 1 entries, skipped 2 already in the vault`). A skipped row changes nothing: an entry
+that the file gives another password keeps the one it has. To import every row whatever the vault
+holds, add `--duplicates`: `passlane csv --duplicates <path_to_csv_file>`.
+
 To export the credentials to a CSV file and import the file into Passlane:
 
 ```bash
@@ -766,6 +773,9 @@ passlane export -o codes.csv
 
 The file has the columns label, issuer, secret, algorithm, period, digits and website, which is the
 format `passlane csv -o` imports.
+
+An export checks first that it can write the file: when its folder does not exist, the export ends
+with `Could not write '<file>': …` before the vault is opened and before anything is asked.
 
 ### Scripting and Automation
 

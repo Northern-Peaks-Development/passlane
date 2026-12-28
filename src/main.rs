@@ -169,7 +169,10 @@ pub fn cli() -> Command {
                 .arg(arg!(
                     -o --otp "Import one time password (OTP) entries. Columns: label and secret; optionally issuer, algorithm, period, digits and website."
                 ).action(ArgAction::SetTrue))
-                .arg(arg!(<FILE_PATH> "The the CSV file to import."))
+                .arg(arg!(
+                    -d --duplicates "Import also the rows whose entry is already in the vault (same title and username; for OTP entries, same label and issuer). They are skipped by default."
+                ).action(ArgAction::SetTrue))
+                .arg(arg!(<FILE_PATH> "The CSV file to import."))
         )
         .subcommand(
             Command::new("delete")
@@ -354,7 +357,7 @@ pub fn cli() -> Command {
             Command::new("export")
                 .about("Exports the vault contents to a CSV file.")
                 .arg(arg!(
-                    -p --payments "Exporet payment cards."
+                    -p --payments "Export payment cards."
                 ).action(ArgAction::SetTrue))
                 .arg(arg!(
                     -n --notes "Export secure notes."
@@ -362,7 +365,7 @@ pub fn cli() -> Command {
                 .arg(arg!(
                     -o --otp "Export one time password (OTP) entries, with their secrets."
                 ).action(ArgAction::SetTrue))
-                .arg(arg!(<file_path> "The the CSV file to export to."))
+                .arg(arg!(<file_path> "The CSV file to export to."))
         )
         .subcommand(
             Command::new("gen")

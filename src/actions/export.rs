@@ -75,6 +75,8 @@ impl ExportAction {
         prompt_for_inclusion: bool,
     ) -> Result<i64, Error> {
         debug!("exporting to csv");
+        // Before anything is asked or logged: see `check_export_target`.
+        store::check_export_target(&self.file_path)?;
         if self.item_type == ItemType::Credential {
             let creds = vault.grep(None);
             if creds.is_empty() {
@@ -208,6 +210,15 @@ impl ExportAction {
 }
 
 impl UnlockingAction for ExportAction {
+    /// The file is checked before the vault is opened, so an export that
+    /// cannot write it asks for no master password, touch or approval.
+    fn execute(&self) -> Result<Option<String>, Error> {
+        store::check_export_target(&self.file_path)?;
+        let mut vault = crate::actions::unlock()?;
+        crate::completion_cache::ensure_cache_from_vault(&vault);
+        self.run_with_vault(&mut vault)
+    }
+
     fn run_with_vault(&self, vault: &mut Box<dyn Vault>) -> Result<Option<String>, Error> {
         let count = self.export_csv(vault)?;
         // Payment, note and TOTP exports write the file even when empty;
@@ -393,6 +404,36 @@ mod tests {
         assert!(content.contains("github.com"));
         assert!(!content.contains("stripe"));
         assert!(!content.contains(",root,"));
+    }
+
+    #[test]
+    fn export_into_a_missing_folder_fails_before_anything_is_logged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("no-such-folder").join("out.csv");
+        let path = path.to_str().unwrap();
+        for item_type in [ItemType::Credential, ItemType::Totp] {
+            let mut vault: Box<dyn Vault> = Box::new(StubVault {
+                credentials: vec![cred("stripe", Some("ask"))],
+                totps: vec![totp("asked:dave", AgentPolicy::Ask)],
+            });
+            let action = ExportAction {
+                file_path: path.to_string(),
+                item_type,
+            };
+            let (result, log_dir) = export_with_temp_log(&action, &mut vault);
+            let error = result.unwrap_err();
+            assert!(
+                error
+                    .message
+                    .starts_with(&format!("Could not write '{path}': ")),
+                "{}",
+                error.message
+            );
+            assert!(
+                !log_dir.unwrap().path().join("approvals.log").exists(),
+                "the ask entries were logged for an export that wrote nothing"
+            );
+        }
     }
 
     fn totp(label: &str, policy: AgentPolicy) -> Totp {

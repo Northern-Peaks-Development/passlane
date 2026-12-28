@@ -609,7 +609,9 @@ fn import_and_export_without_a_file_say_how_they_are_used() {
 
     let stderr = stderr_of(&output);
     assert_eq!(
-        stderr.matches("Usage: import [otp] <file>").count(),
+        stderr
+            .matches("Usage: import [otp] [--duplicates] <file>")
+            .count(),
         2,
         "stderr: {stderr}"
     );
@@ -618,6 +620,124 @@ fn import_and_export_without_a_file_say_how_they_are_used() {
         "stderr: {stderr}"
     );
     assert!(fixture.totps("main").is_empty());
+}
+
+#[test]
+fn a_file_imported_twice_adds_its_entries_once() {
+    let fixture = Fixture::start();
+    fixture.add_vault("main", &[]);
+    let codes = fixture.write_file(
+        "codes.csv",
+        "label,issuer,secret\nGitHub:alice,GitHub,JBSWY3DPEHPK3PXP\nShop:bob,Shop,GEZDGNBVGY3TQOJQ\n",
+    );
+    let more = fixture.write_file(
+        "more.csv",
+        "label,issuer,secret\nGitHub:alice,GitHub,JBSWY3DPEHPK3PXP\nMail:carol,Mail,MFRGGZDFMZTWQ2LK\n",
+    );
+
+    let output = fixture.repl(&[
+        format!("import otp {codes}"),
+        format!("import otp {codes}"),
+        format!("import otp {more}"),
+    ]);
+
+    let stdout = stdout_of(&output);
+    let stderr = stderr_of(&output);
+    assert!(stdout.contains("Imported 2 entries\n"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("Imported 0 entries, skipped 2 already in the vault"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("Imported 1 entries, skipped 1 already in the vault"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stderr.contains(
+            "2 rows are already in the vault (same label and issuer) and were skipped. \
+             Import them anyway with --duplicates."
+        ),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "1 row is already in the vault (same label and issuer) and was skipped. \
+             Import it anyway with --duplicates."
+        ),
+        "stderr: {stderr}"
+    );
+    let labels: Vec<String> = fixture
+        .totps("main")
+        .iter()
+        .map(|totp| totp.label().to_string())
+        .collect();
+    assert_eq!(labels, ["GitHub:alice", "Mail:carol", "Shop:bob"]);
+
+    // With the option the rows are imported whatever the vault holds.
+    let output = fixture.repl(&[format!("import otp --duplicates {codes}")]);
+    assert!(
+        stdout_of(&output).contains("Imported 2 entries\n"),
+        "stdout: {}",
+        stdout_of(&output)
+    );
+    assert_eq!(fixture.totps("main").len(), 5);
+}
+
+#[test]
+fn an_export_that_cannot_write_its_file_is_refused_before_the_vault_is_opened() {
+    let fixture = Fixture::start();
+    // No session holds this vault's password: opening it would fail with
+    // "locked", so an export that says something else never tried.
+    fixture.add_locked_vault("main");
+    let missing = fixture.file("no-such-folder/out.csv");
+
+    let output = fixture.repl(&[
+        format!("export otp {missing}"),
+        format!("export {missing}"),
+        format!("export notes {missing}"),
+        format!("export cards {missing}"),
+    ]);
+
+    let stderr = stderr_of(&output);
+    assert_eq!(
+        stderr
+            .matches(&format!("Could not write '{missing}': "))
+            .count(),
+        4,
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("locked"), "stderr: {stderr}");
+    assert!(!Path::new(&fixture.file("no-such-folder")).exists());
+}
+
+#[test]
+fn an_export_into_a_missing_folder_logs_no_approval_request() {
+    let fixture = Fixture::start();
+    fixture.add_vault("main", &entries_of_each_policy());
+    let missing = fixture.file("no-such-folder/out.csv");
+    let good = fixture.file("out.csv");
+
+    let output = fixture.repl(&[format!("export otp {missing}")]);
+    assert!(
+        stderr_of(&output).contains(&format!("Could not write '{missing}': ")),
+        "stderr: {}",
+        stderr_of(&output)
+    );
+    assert!(
+        !Path::new(&fixture.file("approvals.log")).exists(),
+        "the ask entry was logged for an export that wrote nothing"
+    );
+
+    // The export that can write its file does log it, and the check left
+    // no file in its way.
+    let output = fixture.repl(&[format!("export otp {good}")]);
+    assert!(
+        stdout_of(&output).contains("Exported 1 entries"),
+        "stdout: {}",
+        stdout_of(&output)
+    );
+    let log = std::fs::read_to_string(fixture.file("approvals.log")).unwrap();
+    assert!(log.contains("Asked:bob"), "log: {log}");
 }
 
 /// Manual verification aid for the `passlane-cli-verify` skill: writes
