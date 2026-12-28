@@ -583,7 +583,8 @@ pub fn challenge_request_body(
 ) -> Result<Body, String> {
     if !RequestKind::from_operation(&operation).carries_challenge() {
         return Err(
-            "internal: only unlock, save and enroll_key requests carry a challenge".to_string(),
+            "internal: only unlock, save, enroll_key and remove_key requests carry a challenge"
+                .to_string(),
         );
     }
     if challenge.len() != passlane_approval::message::CHALLENGE_LEN {
@@ -2250,6 +2251,7 @@ mod tests {
             RequestKind::Unlock => Operation::Unlock,
             RequestKind::Save => Operation::Save,
             RequestKind::EnrollKey => Operation::EnrollKey,
+            RequestKind::RemoveKey => Operation::RemoveKey,
             RequestKind::Reveal => panic!("a reveal carries no challenge"),
         };
         let key = new_response_key().unwrap();

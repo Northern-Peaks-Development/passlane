@@ -187,6 +187,16 @@ fn hand_over(
     connect: &Connect,
     hold: &Hold<'_>,
 ) -> Result<(), String> {
+    // A removal's answer belongs to the command that asked for it, at
+    // whose prompt it is pasted: it is never held for another.
+    if handoff.kind == RequestKind::RemoveKey {
+        return Err(format!(
+            "this response (request {}…) approves removing the key from vault '{}': paste it \
+             at the prompt of the 'passlane hwkey remove' that asked for it. Nothing was kept",
+            rid_short(handoff.rid),
+            handoff.vault
+        ));
+    }
     if let Err(why) = connect() {
         return Err(format!(
             "this response (request {}…) carries the answer that {} but there is nowhere to \
@@ -627,6 +637,21 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    /// A removal's answer is for the command that asked, at its own
+    /// prompt: `passlane approve` keeps it nowhere.
+    #[test]
+    fn a_removal_s_answer_is_never_handed_to_the_agent() {
+        let err = hand_over(
+            &handoff(RequestKind::RemoveKey),
+            &|| panic!("the agent is not even looked for"),
+            &|_, _, _, _| panic!("a removal's answer is never held"),
+        )
+        .unwrap_err();
+        assert!(err.contains("removing the key from vault 'work'"), "{err}");
+        assert!(err.contains("'passlane hwkey remove'"), "{err}");
+        assert!(err.contains("Nothing was kept"), "{err}");
     }
 
     #[test]

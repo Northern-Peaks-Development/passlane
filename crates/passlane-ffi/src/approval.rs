@@ -376,6 +376,10 @@ pub enum ApprovalOperation {
     /// answer the request's challenge with it (the enrollment ceremony;
     /// the answer doubles as the recovery-sheet scan-back confirmation).
     EnrollKey,
+    /// Take the phone-held key off the vault. The approver shows it as a
+    /// removal, apart from an open or a save, and records it as one; the
+    /// request is single-use and always carries a challenge.
+    RemoveKey,
 }
 
 impl From<&Operation> for ApprovalOperation {
@@ -388,6 +392,7 @@ impl From<&Operation> for ApprovalOperation {
             Operation::Unlock => Self::Unlock,
             Operation::Save => Self::Save,
             Operation::EnrollKey => Self::EnrollKey,
+            Operation::RemoveKey => Self::RemoveKey,
         }
     }
 }
@@ -399,6 +404,7 @@ impl From<ApprovalOperation> for Operation {
             ApprovalOperation::Unlock => Self::Unlock,
             ApprovalOperation::Save => Self::Save,
             ApprovalOperation::EnrollKey => Self::EnrollKey,
+            ApprovalOperation::RemoveKey => Self::RemoveKey,
         }
     }
 }
@@ -697,7 +703,8 @@ impl OpenedApprovalRequest {
     }
 
     /// The request's 32-byte challenge when the operation carries one
-    /// (`Unlock`, `Save`, `EnrollKey`), as a zeroized [`SecretBytes`];
+    /// (`Unlock`, `Save`, `EnrollKey`, `RemoveKey`), as a zeroized
+    /// [`SecretBytes`];
     /// `None` for `Reveal` requests. Feed it to
     /// [`approval_answer_challenge`] with the held phone-key secret.
     pub fn challenge(&self) -> Option<Arc<SecretBytes>> {

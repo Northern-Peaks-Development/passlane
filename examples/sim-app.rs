@@ -546,5 +546,6 @@ fn describe(operation: &Operation) -> &'static str {
         Operation::Unlock => "unlock",
         Operation::Save => "save",
         Operation::EnrollKey => "create a phone-held key",
+        Operation::RemoveKey => "remove the phone-held key",
     }
 }

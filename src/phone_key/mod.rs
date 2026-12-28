@@ -22,6 +22,9 @@
 //! goes out as the EnrollKey request — create the key, scan the recovery
 //! sheet back — and the answer that returns is the challenge response
 //! that same write uses. No second request exists.
+//! remove: seed ──────▶ PhoneResponder ─ RemoveKey{seed} ▶ approve the removal
+//!                      ◀──────── 20-byte answer ────────
+//!        ◀── answer    (the save without the key challenges nothing)
 //! ```
 //!
 //! The answer is a vault unlock factor. It lives in zeroized memory and is
@@ -60,8 +63,9 @@ pub(crate) struct PhoneRequest {
     pub vault_name: String,
     /// What the answer is for.
     pub operation: Operation,
-    /// The 32-byte challenge: the file's KDF seed for `Unlock`, the new
-    /// seed for `Save`, a proof value for `EnrollKey`.
+    /// The 32-byte challenge: the file's KDF seed for `Unlock` and
+    /// `RemoveKey`, the new seed for `Save`, a proof value for
+    /// `EnrollKey`.
     pub challenge: [u8; CHALLENGE_LEN],
 }
 
@@ -86,12 +90,13 @@ impl PhoneRequest {
 /// What an approval is for, said the same way wherever it is named: the
 /// approval block, the no-terminal output, `passlane approve` and
 /// `approvals pending` — "open vault 'work'", "save vault 'work'",
-/// "create the key for vault 'work'".
+/// "create the key for vault 'work'", "remove the key from vault 'work'".
 pub(crate) fn action_name(kind: RequestKind, vault: &str) -> String {
     match kind {
         RequestKind::Unlock => format!("open vault '{vault}'"),
         RequestKind::Save => format!("save vault '{vault}'"),
         RequestKind::EnrollKey => format!("create the key for vault '{vault}'"),
+        RequestKind::RemoveKey => format!("remove the key from vault '{vault}'"),
         RequestKind::Reveal => format!("use vault '{vault}'"),
     }
 }
@@ -301,6 +306,35 @@ pub(crate) fn save_only_key(
     responder_key(vault_id, vault_name, source, Opening::AlreadyOpen)
 }
 
+/// The challenge-response key that opens `config`'s vault to take its
+/// phone-held key off: the one challenge it answers — the file's KDF
+/// seed, read here as for any open — goes out as a `RemoveKey` request,
+/// so the holder is shown a removal and approves that.
+///
+/// `source` must ask the holder: the answer of a removal is never one
+/// that is already held (the link transport serves no held answer for
+/// this operation and keeps none of its own). Within the command the
+/// answer is kept for the seed it was given for, so a second attempt at
+/// the same file — the unlock chain trying the next source of the master
+/// password — does not ask the holder again. Any other challenge is
+/// refused: the removal's save is written without the key and challenges
+/// nothing.
+pub(crate) fn removal_key(
+    config: &VaultConfig,
+    source: Arc<dyn ResponseSource>,
+) -> Result<ChallengeFactor, Error> {
+    let seed = kdf_seed::read_kdf_seed(&config.path)?;
+    Ok(responder_key(
+        &vault_identity(config),
+        &config.name,
+        source,
+        Opening::Removing {
+            seed,
+            answered: std::sync::Mutex::new(None),
+        },
+    ))
+}
+
 /// A session-held answer, wrapped for the unlock chain: it answers the
 /// challenge it was approved for (the file's current seed) and hands
 /// every other challenge — the fresh seed a save issues — to the link
@@ -439,6 +473,13 @@ enum Opening {
     /// answer that returns is the challenge response the vault is
     /// written with.
     Enrolling,
+    /// The open of a removal (see [`removal_key`]): every challenge must
+    /// be this seed and is a `RemoveKey`. The answer the holder gave is
+    /// kept here for the life of the key — one command.
+    Removing {
+        seed: [u8; CHALLENGE_LEN],
+        answered: std::sync::Mutex<Option<Zeroizing<Vec<u8>>>>,
+    },
 }
 
 fn responder_key(
@@ -495,6 +536,20 @@ impl PhoneResponder {
             #[cfg(test)]
             Opening::AlreadyOpen => (false, Operation::Save),
             Opening::Enrolling => (false, Operation::EnrollKey),
+            Opening::Removing { seed, answered } => {
+                if *seed != challenge {
+                    return Err(ChallengeResponseKeyError::External(
+                        "the vault file changed while the removal of its key was being \
+                         approved (a sync client may have replaced it); nothing was changed \
+                         — re-run the command"
+                            .into(),
+                    ));
+                }
+                if let Some(answer) = answered.lock().expect("no panic holds it").as_ref() {
+                    return Ok(answer.to_vec());
+                }
+                (false, Operation::RemoveKey)
+            }
             Opening::ExpectSeed(expected) => {
                 if !self.opened.swap(true, Ordering::SeqCst) {
                     if *expected != challenge {
@@ -527,6 +582,9 @@ impl PhoneResponder {
                 "the approver returned a {}-byte answer, not {ANSWER_LEN}",
                 answer.response.len()
             )));
+        }
+        if let Opening::Removing { answered, .. } = &self.opening {
+            *answered.lock().expect("no panic holds it") = Some(answer.response.clone());
         }
         if opening {
             // The latest open wins: one command may open a vault more than
@@ -858,6 +916,85 @@ pub(crate) mod tests {
         );
     }
 
+    /// The open of a removal: the phone is asked for a `RemoveKey` —
+    /// once, however often the same file is tried — and the key answers
+    /// nothing but that file's seed.
+    #[test]
+    fn a_removal_key_asks_for_a_removal_once_and_for_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_path = dir.path().join("vault.kdbx");
+        let vault_path = vault_path.to_str().unwrap();
+        let phone = Arc::new(MockPhone::new(&SECRET));
+        KeepassVault::new_with_challenge_factor(
+            vault_path,
+            "master-pw",
+            None,
+            Some(&save_only_key("work", "work", phone.clone())),
+        )
+        .unwrap();
+        let config = config_for(std::path::Path::new(vault_path));
+        let seed = kdf_seed::read_kdf_seed(vault_path).unwrap();
+        let mark = phone.mark();
+
+        let key = removal_key(&config, phone.clone()).unwrap();
+        // A wrong master password first, as the unlock chain may try
+        // one: the phone is asked, and the vault refuses the password.
+        assert!(
+            KeepassVault::open_with_challenge_factor("not-it", vault_path, None, Some(&key))
+                .is_err()
+        );
+        let mut vault =
+            KeepassVault::open_with_challenge_factor("master-pw", vault_path, None, Some(&key))
+                .unwrap();
+        let asked = phone.asked_since(mark);
+        assert_eq!(asked.len(), 1, "one approval for both attempts");
+        assert_eq!(asked[0].operation, Operation::RemoveKey);
+        assert_eq!(asked[0].challenge, seed);
+        assert!(
+            take_last_open_answer().is_none(),
+            "a removal's answer is not offered to 'unlock --session'"
+        );
+
+        // A save with this key would need the new seed's answer: the key
+        // gives none, and asks nobody for one.
+        let err = add_entry(&mut vault).unwrap_err();
+        assert!(
+            err.message.contains("the vault file changed"),
+            "{}",
+            err.message
+        );
+        assert_eq!(phone.asked_since(mark).len(), 1);
+
+        // The save of the removal carries no key and asks nothing.
+        vault.update_challenge_factor(None).unwrap();
+        assert_eq!(phone.asked_since(mark).len(), 1);
+        assert!(KeepassVault::open("master-pw", vault_path, None, None).is_ok());
+    }
+
+    #[test]
+    fn a_denied_removal_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_path = dir.path().join("vault.kdbx");
+        let vault_path = vault_path.to_str().unwrap();
+        let phone = Arc::new(MockPhone::new(&SECRET));
+        KeepassVault::new_with_challenge_factor(
+            vault_path,
+            "master-pw",
+            None,
+            Some(&save_only_key("work", "work", phone.clone())),
+        )
+        .unwrap();
+        let before = std::fs::read(vault_path).unwrap();
+        let config = config_for(std::path::Path::new(vault_path));
+
+        phone.refuse(ResponseError::Denied("keep it".into()));
+        let key = removal_key(&config, phone.clone()).unwrap();
+        let err = open_failure(vault_path, Some(&key));
+        assert!(err.contains("The approval was denied: keep it"), "{err}");
+        assert!(take_approval_unanswered());
+        assert_eq!(std::fs::read(vault_path).unwrap(), before);
+    }
+
     #[test]
     fn answers_of_the_wrong_length_are_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -940,6 +1077,8 @@ pub(crate) mod tests {
         assert_eq!(request.action(), "open vault 'work'");
         request.operation = Operation::EnrollKey;
         assert_eq!(request.action(), "create the key for vault 'work'");
+        request.operation = Operation::RemoveKey;
+        assert_eq!(request.action(), "remove the key from vault 'work'");
         request.operation = Operation::Reveal {
             entry: String::new(),
             field: String::new(),

@@ -76,6 +76,48 @@ impl HwKeyAction {
     }
 }
 
+/// What a finished removal says. A phone keeps its copy of a key it no
+/// longer needs until the owner removes it there, so that is said too.
+fn removed_statement(vault: &str, enrolled: &Enrolled) -> String {
+    let removed = format!(
+        "Second factor removed from vault '{vault}'. It now opens with the master password (and \
+         keyfile) only. The recovery sheet and the device's key no longer open this vault."
+    );
+    match enrolled {
+        Enrolled::Hwkey(_) => removed,
+        Enrolled::Phone(_) => format!(
+            "{removed} The Passlane app still holds its copy of the key: remove it there too \
+             (Phone Key)."
+        ),
+    }
+}
+
+/// What a removal that was not confirmed ends with.
+const REMOVAL_ABORTED: &str = "Aborted. Nothing was changed.";
+
+/// The question every removal that takes its answer at a prompt asks
+/// first. No is the default.
+fn removal_question(vault: &str, enrolled: &Enrolled) -> String {
+    let what = match enrolled {
+        Enrolled::Hwkey(_) => "hardware key",
+        Enrolled::Phone(_) => "phone-held key",
+    };
+    format!("Remove the {what} from vault '{vault}'?")
+}
+
+/// What the question's help line says: what the vault opens with
+/// afterwards.
+const REMOVAL_HELP: &str = "The vault then opens with the master password (and keyfile) alone.";
+
+fn confirm_removal(vault: &str, enrolled: &Enrolled) -> bool {
+    use crate::ui::cancel::OrCancel;
+    inquire::Confirm::new(&removal_question(vault, enrolled))
+        .with_default(false)
+        .with_help_message(REMOVAL_HELP)
+        .prompt()
+        .or_cancel()
+}
+
 /// Which challenge-response factor a vault is enrolled with.
 #[derive(Debug, Clone)]
 enum Enrolled {
@@ -232,8 +274,8 @@ impl HwKeyAction {
         };
         // How the vault opens for the removal: recovery types its secret
         // in (a prompt, so a terminal); the enrolled factor otherwise —
-        // the key on its device, or the holder over the link transport,
-        // with a live session's held answer used first by the chain.
+        // a hardware key on its device, a phone-held key by its holder's
+        // approval of the removal itself.
         let mut recovery_key = None;
         let key = match (&enrolled, secret) {
             (Enrolled::Phone(_), true) | (Enrolled::Hwkey(_), true) => {
@@ -243,6 +285,9 @@ impl HwKeyAction {
                          --secret' for vault '{}' from a terminal.",
                         config.name
                     )));
+                }
+                if !confirm_removal(&config.name, &enrolled) {
+                    return Ok(REMOVAL_ABORTED.to_string());
                 }
                 ChallengeKey::Given(Some(
                     recovery_key.insert(hwkey::recovery_key_from_prompt()?),
@@ -267,9 +312,27 @@ impl HwKeyAction {
                     )?)))
                 }
             },
-            // A phone-gated vault: the chain holds the session's answer or
-            // asks the holder, exactly as for any command.
-            (Enrolled::Phone(_), false) => ChallengeKey::Enrolled,
+            // A phone-held key is taken off by a removal the holder
+            // approves as one: confirmed here first, at a terminal, then
+            // asked of the phone as "remove the key" and answered there
+            // for this command alone. A live session's held answer opens
+            // the vault for other commands and is not used for this one.
+            (Enrolled::Phone(_), false) => {
+                // The holder first: a vault whose holder cannot be asked
+                // at all is told the way back, wherever this runs.
+                let holder = crate::phone_key::transport_source(&config)?;
+                if !at_a_terminal() {
+                    return Err(Error::new(
+                        &crate::phone_key::transport::removal_needs_a_terminal(&config.name),
+                    ));
+                }
+                if !confirm_removal(&config.name, &enrolled) {
+                    return Ok(REMOVAL_ABORTED.to_string());
+                }
+                ChallengeKey::Given(Some(
+                    recovery_key.insert(crate::phone_key::removal_key(&config, holder)?),
+                ))
+            }
         };
         let mut vault = match unlock_keepass(key) {
             Ok(unlocked) => unlocked.vault,
@@ -308,11 +371,7 @@ impl HwKeyAction {
             return Err(e);
         }
 
-        Ok(format!(
-            "Second factor removed from vault '{}'. It now opens with the master password (and \
-             keyfile) only. The recovery sheet and the device's key no longer open this vault.",
-            config.name
-        ))
+        Ok(removed_statement(&config.name, &enrolled))
     }
 
     fn run_status(&self) -> Result<String, Error> {
@@ -901,10 +960,10 @@ mod tests {
         )
         .unwrap();
 
-        // Opening to remove it needs one approval; the save that strips
-        // the factor needs none.
+        // Opening to remove it needs one approval, of the removal; the
+        // save that strips the factor needs none.
         let mark = phone.mark();
-        let key = open_key(&config, phone.clone()).unwrap();
+        let key = crate::phone_key::removal_key(&config, phone.clone()).unwrap();
         let recorded = std::cell::RefCell::new(Vec::new());
         remove_factor(
             &config,
@@ -924,8 +983,8 @@ mod tests {
                 .iter()
                 .map(|r| r.operation.clone())
                 .collect::<Vec<_>>(),
-            [Operation::Unlock],
-            "one approval, for the open — the strip itself asks nothing"
+            [Operation::RemoveKey],
+            "one approval, of the removal — the strip itself asks nothing"
         );
         assert!(KeepassVault::open("master-pw", &config.path, None, None).is_ok());
     }
@@ -1125,6 +1184,39 @@ mod tests {
             1,
             "only the open asked; no save happened"
         );
+    }
+
+    #[test]
+    fn a_removal_is_confirmed_with_no_as_the_default_and_says_what_is_left() {
+        let phone = Enrolled::Phone(PhoneKeyConfig {
+            holder_kid: KID.to_string(),
+            vault_uid: None,
+            enrolled_at: 0,
+        });
+        assert_eq!(
+            removal_question("work", &phone),
+            "Remove the phone-held key from vault 'work'?"
+        );
+        assert!(REMOVAL_HELP.contains("master password"));
+        let said = removed_statement("work", &phone);
+        assert!(
+            said.starts_with("Second factor removed from vault 'work'."),
+            "{said}"
+        );
+        assert!(
+            said.contains("The Passlane app still holds its copy"),
+            "{said}"
+        );
+
+        let hwkey = Enrolled::Hwkey(HwKeyConfig {
+            slot: 2,
+            serial: None,
+        });
+        assert_eq!(
+            removal_question("work", &hwkey),
+            "Remove the hardware key from vault 'work'?"
+        );
+        assert!(!removed_statement("work", &hwkey).contains("Passlane app"));
     }
 
     #[test]

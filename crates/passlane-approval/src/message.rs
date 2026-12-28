@@ -18,6 +18,12 @@ use crate::error::{Error, Result};
 /// response is sealed to it. Envelopes of any other version are refused
 /// when they are parsed — nothing is answered, and nothing is opened, in
 /// an older form.
+///
+/// The `remove_key` operation ([`Operation::RemoveKey`]) was added inside
+/// version 2: the envelope and every other message are unchanged. An
+/// approver built before it does not know the operation's name and
+/// refuses the request when it parses the body (SPEC §7), so nothing is
+/// answered.
 pub const VERSION: u8 = 2;
 
 /// Which kind of message an envelope carries (mirrors the wire byte).
@@ -114,6 +120,14 @@ pub enum Operation {
     /// key has been scanned back, so the answer doubles as the scan-back
     /// confirmation the CLI waits for before it re-keys the vault.
     EnrollKey,
+    /// Take the phone-held key off the vault: the answer to the request's
+    /// challenge opens the vault for the save that writes it without the
+    /// key (SPEC §7).
+    ///
+    /// A removal is asked for by name, so that the approver shows it as
+    /// one. Its scope is always [`Scope::Once`], and its answer is used by
+    /// the command that asked and is never held for another.
+    RemoveKey,
 }
 
 /// How long an approval may be reused by the session agent.
@@ -303,7 +317,7 @@ pub enum Body {
         scope: Scope,
         /// The vault's 32-byte KDF seed as lower-case hex (64 characters)
         /// when the operation needs a challenge-response to proceed
-        /// (`Unlock`, `Save`, `EnrollKey`).
+        /// (`Unlock`, `Save`, `EnrollKey`, `RemoveKey`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         challenge: Option<SecretHex>,
         /// The request's one-time response key: a P-256 public key, hex
@@ -318,8 +332,8 @@ pub enum Body {
         decision: Decision,
         /// The scope actually granted (may be narrower than requested).
         scope: Scope,
-        /// The 20-byte HMAC-SHA1 response (hex) for an `Unlock`, `Save` or
-        /// `EnrollKey` approval.
+        /// The 20-byte HMAC-SHA1 response (hex) for an `Unlock`, `Save`,
+        /// `EnrollKey` or `RemoveKey` approval.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         response: Option<SecretHex>,
     },
@@ -352,10 +366,28 @@ impl Body {
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::ApprovalRequest {
+                operation,
+                scope,
                 challenge,
                 response_key,
                 ..
             } => {
+                // A removal is one use of one answer (SPEC §7): a request
+                // for it that offers reuse, or that names no challenge,
+                // is not a removal request.
+                if *operation == Operation::RemoveKey {
+                    if *scope != Scope::Once {
+                        return Err(Error::Malformed(
+                            "a remove_key request is single-use: its scope must be once"
+                                .to_string(),
+                        ));
+                    }
+                    if challenge.is_none() {
+                        return Err(Error::Malformed(
+                            "a remove_key request must carry a challenge".to_string(),
+                        ));
+                    }
+                }
                 check_hex_len(
                     "challenge",
                     challenge.as_ref().map(|c| c.as_hex()),
@@ -595,12 +627,46 @@ mod tests {
         assert_eq!(tag(&Operation::Unlock), "unlock");
         assert_eq!(tag(&Operation::Save), "save");
         assert_eq!(tag(&Operation::EnrollKey), "enroll_key");
+        assert_eq!(tag(&Operation::RemoveKey), "remove_key");
         // ...and an unknown tag is refused rather than defaulted.
         let unknown: std::result::Result<Operation, _> =
             serde_json::from_value(serde_json::json!({
                 "kind": "enrol_key"
             }));
         assert!(unknown.is_err());
+    }
+
+    fn removal_request(scope: Scope, challenge: Option<SecretHex>) -> Body {
+        Body::ApprovalRequest {
+            vault_id: "default".into(),
+            vault_name: "default".into(),
+            operation: Operation::RemoveKey,
+            requester: "anssi@macbook".into(),
+            scope,
+            challenge,
+            response_key: crate::keys::ResponseKey::from_bytes(&[0x42; 32])
+                .unwrap()
+                .public_hex(),
+        }
+    }
+
+    #[test]
+    fn a_removal_request_is_single_use_and_carries_a_challenge() {
+        let challenge = || Some(SecretHex::from_bytes(&[0xab; 32]));
+        let good = removal_request(Scope::Once, challenge());
+        assert!(good.validate().is_ok());
+        // It survives the wire as itself.
+        let json = serde_json::to_string(&good).unwrap();
+        assert!(
+            json.contains(r#""operation":{"kind":"remove_key"}"#),
+            "{json}"
+        );
+        assert_eq!(serde_json::from_str::<Body>(&json).unwrap(), good);
+
+        let timed = removal_request(Scope::Timed { seconds: 300 }, challenge());
+        assert!(matches!(timed.validate(), Err(Error::Malformed(m)) if m.contains("once")));
+        let bare = removal_request(Scope::Once, None);
+        assert!(matches!(bare.validate(), Err(Error::Malformed(m)) if m.contains("challenge")));
     }
 
     #[test]
