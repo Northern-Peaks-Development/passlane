@@ -293,7 +293,11 @@ fn node_looks_like_credential(node: &NodePtr) -> bool {
     let has_username = e.get_username().map(|u| !u.is_empty()).unwrap_or(false);
     let has_password = e.get_password().map(|p| !p.is_empty()).unwrap_or(false);
     let has_url = e.get_url().map(|u| !u.is_empty()).unwrap_or(false);
-    has_username || has_password || has_url
+    // A TOTP entry's URL field is the website its codes are for
+    // (`Totp::website`), so the URL alone does not make it a credential.
+    // With a username or a password it is both, as other KeePass clients
+    // store a login and its code in one entry.
+    has_username || has_password || (has_url && !node_has_totp(node))
 }
 
 /// True for absolute URIs like `https://…`, `mailto:…`, `tel:…` or `urn:…`
@@ -1097,8 +1101,12 @@ impl KeepassVault {
             .map(Self::node_to_totp)
             .filter(|totp| {
                 if let Some(grep) = &grep {
-                    if !totp.label().to_lowercase().contains(&grep.to_lowercase())
-                        && !totp.issuer().to_lowercase().contains(&grep.to_lowercase())
+                    let grep = grep.to_lowercase();
+                    if !totp.label().to_lowercase().contains(&grep)
+                        && !totp.issuer().to_lowercase().contains(&grep)
+                        && !totp
+                            .website()
+                            .is_some_and(|website| website.to_lowercase().contains(&grep))
                     {
                         return false;
                     }
@@ -1150,8 +1158,18 @@ impl KeepassVault {
                 panic!("Failed to convert node to TOTP: {}", e.message);
             }
             Ok(totp) => {
-                let (url, label, issuer, secret, algorithm, period, digits, id, last_modified) =
-                    totp;
+                let (
+                    url,
+                    label,
+                    issuer,
+                    secret,
+                    algorithm,
+                    period,
+                    digits,
+                    id,
+                    last_modified,
+                    website,
+                ) = totp;
                 Totp::new(
                     Some(&id),
                     &url,
@@ -1163,6 +1181,7 @@ impl KeepassVault {
                     digits,
                     last_modified.map(|dt| DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc)),
                 )
+                .with_website(website.as_deref())
                 .with_agent_policy(agent_policy)
             }
         }
@@ -1418,6 +1437,7 @@ impl KeepassVault {
             u32,
             Uuid,
             Option<NaiveDateTime>,
+            Option<String>,
         ),
         Error,
     > {
@@ -1443,6 +1463,7 @@ impl KeepassVault {
             otp.digits,
             e.get_uuid(),
             last_modified,
+            e.get_url().map(str::to_string),
         ))
     }
 
@@ -1572,6 +1593,15 @@ impl KeepassVault {
         }
     }
 
+    /// Write a TOTP entry's fields: the label as the title, the `otpauth://`
+    /// URL as the OTP value, and the website as the entry's URL field
+    /// (cleared when the entry has none, so an edit can remove it).
+    fn apply_totp_fields(entry: &mut Entry, totp: &Totp) {
+        entry.set_title(Some(totp.label()));
+        entry.set_raw_otp_value(Some(totp.url()));
+        entry.set_url(totp.stored_website());
+    }
+
     fn create_totp_entry(
         &mut self,
         parent_uuid: &Uuid,
@@ -1579,8 +1609,7 @@ impl KeepassVault {
     ) -> Result<Option<Uuid>, Error> {
         Ok(self.db.create_new_entry(*parent_uuid, 0).map(|node| {
             node.borrow_mut().downcast_mut::<Entry>().map(|entry| {
-                entry.set_title(Some(totp.label()));
-                entry.set_raw_otp_value(Some(totp.url()));
+                Self::apply_totp_fields(entry, totp);
                 entry.get_uuid()
             })
         })?)
@@ -1798,9 +1827,14 @@ impl TotpVault for KeepassVault {
     }
 
     fn save_totp(&mut self, totp: &Totp) -> Result<(), Error> {
+        self.save_totps(std::slice::from_ref(totp))
+    }
+
+    fn save_totps(&mut self, totps: &[Totp]) -> Result<(), Error> {
         let group = self.db.root.borrow().get_uuid();
-        self.create_totp_entry(&group, &totp)
-            .expect("Failed to save TOTP");
+        for totp in totps {
+            self.create_totp_entry(&group, totp)?;
+        }
         self.save_database()?;
         Ok(())
     }
@@ -1811,10 +1845,7 @@ impl TotpVault for KeepassVault {
 
     fn update_totp(&mut self, totp: Totp) -> Result<(), Error> {
         let uuid = totp.id();
-        self.update_entry(*uuid, |entry| {
-            entry.set_title(Some(totp.label()));
-            entry.set_raw_otp_value(Some(totp.url()));
-        })
+        self.update_entry(*uuid, |entry| Self::apply_totp_fields(entry, &totp))
     }
 }
 
@@ -2162,6 +2193,147 @@ mod tests {
                 .to_vec()
         );
         assert_eq!(*cvv, b"123".to_vec());
+    }
+
+    fn scratch_vault_path() -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.kdbx").to_str().unwrap().to_string();
+        // The temp dir must outlive the vault (see
+        // `vault_with_one_of_each_kind`).
+        std::mem::forget(dir);
+        path
+    }
+
+    fn totp_entry(label: &str, issuer: &str) -> Totp {
+        Totp::new(
+            None,
+            &format!("otpauth://totp/{label}?secret=JBSWY3DPEHPK3PXP&issuer={issuer}&digits=6"),
+            label,
+            issuer,
+            "JBSWY3DPEHPK3PXP",
+            "SHA1",
+            30,
+            6,
+            None,
+        )
+    }
+
+    #[test]
+    fn a_totp_entrys_website_is_stored_in_the_url_field_and_read_back() {
+        let path = scratch_vault_path();
+        let mut vault = KeepassVault::new(&path, "website-test-password", None, None).unwrap();
+        vault
+            .save_totp(
+                &totp_entry("GitHub:alice", "GitHub").with_website(Some("https://github.com")),
+            )
+            .unwrap();
+        vault.save_totp(&totp_entry("Plain:bob", "Plain")).unwrap();
+        drop(vault);
+
+        let mut vault = KeepassVault::open("website-test-password", &path, None, None).unwrap();
+        let github = vault.find_totp(Some("alice")).remove(0);
+        assert_eq!(github.stored_website(), Some("https://github.com"));
+        assert_eq!(github.website().as_deref(), Some("https://github.com"));
+        {
+            // It is the entry's own URL field, where other KeePass clients
+            // show and edit it.
+            let node = vault.db.search_node_by_uuid(*github.id()).unwrap();
+            let node = node.borrow();
+            let entry = node.downcast_ref::<Entry>().unwrap();
+            assert_eq!(entry.get_url(), Some("https://github.com"));
+        }
+        let plain = vault.find_totp(Some("bob")).remove(0);
+        assert_eq!(plain.stored_website(), None);
+        assert_eq!(plain.website(), None);
+
+        // The URL does not turn the entry into a credential.
+        assert!(vault.grep(None).is_empty());
+        // The code is still computed from the otpauth URL.
+        assert_eq!(vault.get_totp_code(github.id()).unwrap().value.len(), 6);
+
+        // An update changes the website, and one without it clears the field.
+        let id = *github.id();
+        vault
+            .update_totp(github.with_website(Some("https://github.com/login")))
+            .unwrap();
+        let changed = vault.find_totp(Some("alice")).remove(0);
+        assert_eq!(changed.stored_website(), Some("https://github.com/login"));
+        vault.update_totp(changed.with_website(None)).unwrap();
+        drop(vault);
+        let vault = KeepassVault::open("website-test-password", &path, None, None).unwrap();
+        let cleared = vault.find_totp(Some("alice")).remove(0);
+        assert_eq!(*cleared.id(), id);
+        assert_eq!(cleared.stored_website(), None);
+        assert_eq!(vault.find_totp(None).len(), 2);
+    }
+
+    #[test]
+    fn find_totp_matches_the_website() {
+        let path = scratch_vault_path();
+        let mut vault = KeepassVault::new(&path, "website-test-password", None, None).unwrap();
+        vault
+            .save_totps(&[
+                totp_entry("Work:alice", "Work").with_website(Some("https://Intra.Example.com")),
+                // No stored website: the issuer is a host name.
+                totp_entry("bob", "gitlab.com"),
+                totp_entry("Other:carol", "Other"),
+            ])
+            .unwrap();
+        assert_eq!(vault.find_totp(None).len(), 3);
+        let by_stored = vault.find_totp(Some("intra.example"));
+        assert_eq!(by_stored.len(), 1);
+        assert_eq!(by_stored[0].label(), "Work:alice");
+        let by_issuer_host = vault.find_totp(Some("GITLAB.com"));
+        assert_eq!(by_issuer_host.len(), 1);
+        assert_eq!(by_issuer_host[0].website().as_deref(), Some("gitlab.com"));
+        assert!(vault.find_totp(Some("example.org")).is_empty());
+    }
+
+    #[test]
+    fn save_totps_saves_every_entry_with_one_save() {
+        let path = scratch_vault_path();
+        let mut vault = KeepassVault::new(&path, "website-test-password", None, None).unwrap();
+        vault
+            .save_totps(&[
+                totp_entry("A:a", "A").with_website(Some("a.example")),
+                totp_entry("B:b", "B"),
+            ])
+            .unwrap();
+        drop(vault);
+        let vault = KeepassVault::open("website-test-password", &path, None, None).unwrap();
+        let totps = vault.find_totp(None);
+        assert_eq!(totps.len(), 2);
+        assert_eq!(
+            vault.find_totp(Some("A:a"))[0].stored_website(),
+            Some("a.example")
+        );
+    }
+
+    #[test]
+    fn an_entry_with_a_login_and_a_code_is_still_both() {
+        // Other KeePass clients keep a login and its code in one entry:
+        // username, password, URL and otp. It stays a credential, and its
+        // URL is the website of its code.
+        let path = scratch_vault_path();
+        let mut vault = KeepassVault::new(&path, "website-test-password", None, None).unwrap();
+        vault
+            .save_credentials(&vec![
+                Credential::new(None, "hunter2", "Shop", "alice", None, None)
+                    .with_url(Some("https://shop.example")),
+            ])
+            .unwrap();
+        let id = *vault.grep(None)[0].uuid();
+        vault
+            .update_entry(id, |entry| {
+                entry.set_raw_otp_value(Some(
+                    "otpauth://totp/Shop:alice?secret=JBSWY3DPEHPK3PXP&issuer=Shop",
+                ));
+            })
+            .unwrap();
+        assert_eq!(vault.grep(None).len(), 1);
+        let totps = vault.find_totp(None);
+        assert_eq!(totps.len(), 1);
+        assert_eq!(totps[0].website().as_deref(), Some("https://shop.example"));
     }
 
     #[test]

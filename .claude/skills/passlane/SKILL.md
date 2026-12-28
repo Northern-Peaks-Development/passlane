@@ -90,7 +90,7 @@ Entry fields by `type` (secret fields are `null` when the entry's agent policy w
 | `credentials`   | `uuid`, `title`, `url?`, `username`, `password` (null when withheld), `note?`, `tags`, `expires`, `expiry_time?`, `custom_attributes`, `agent`, `last_modified` |
 | `payment_cards` | `id`, `name`, `name_on_card`, `number` (null when withheld), `cvv` (null when withheld), `expiry` (`{month, year}`), `color?`, `billing_address?`, `agent`, `last_modified` |
 | `notes`         | `id`, `title`, `content` (null when withheld), `agent`, `last_modified` |
-| `totp`          | `id`, `label`, `issuer`, `secret` (null when withheld), `algorithm`, `period`, `digits`, `agent`, `last_modified` |
+| `totp`          | `id`, `label`, `issuer`, `website` (only when the entry has one), `secret` (null when withheld), `algorithm`, `period`, `digits`, `agent`, `last_modified` |
 | `totp_codes`    | `label`, `issuer`, `code` (null when withheld), `valid_for_seconds`, `agent` — **never includes the stored secret** |
 
 ## TOTP / 2FA codes

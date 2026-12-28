@@ -643,6 +643,13 @@ To add a new one time password authentication entry to the current vault:
 passlane add -o
 ```
 
+`add -o` asks for the label, the issuer and the secret, and for the **website** the codes are for
+(optional, for example `https://github.com`). The website is stored in the entry's URL field, where
+other KeePass clients show it; `passlane edit -o <name>` changes or clears it. `show -o` has a
+Website column, `list -o` a `Website:` line (`website` in the JSON), and both commands also find an
+entry by its website. An entry without a stored website still shows one when its issuer, or the part
+of its label before the `:`, is a host name such as `github.com`.
+
 Use -o to show the one time passwords. Following lists all OTP entries in the active vault:
 
 ```bash
@@ -706,6 +713,11 @@ First, make sure that the CSV file has a header line (1st line) with the followi
 
 The `title` field is the name of the service. The `service` and `url` columns are accepted as aliases for it, so no preparation is needed for older Passlane exports or Firefox-exported CSVs — in Firefox exports the URL doubles as the title. All other columns are optional — if omitted, credentials will be imported without them.
 
+One time password entries are imported with `passlane csv -o <path_to_csv_file>`. That file has the
+columns `label` and `secret`, and optionally `issuer`, `algorithm` (SHA1, SHA256 or SHA512; default
+SHA1), `period` (default 30), `digits` (default 6) and `website`. A row that cannot give codes ends
+the import with its row number, and nothing is imported.
+
 To export the credentials to a CSV file and import the file into Passlane:
 
 ```bash
@@ -742,6 +754,15 @@ To export secure notes to a file called notes.csv
 ```bash
 passlane export -n notes.csv
 ```
+
+To export one time password entries, with their secrets, to a file called codes.csv
+
+```bash
+passlane export -o codes.csv
+```
+
+The file has the columns label, issuer, secret, algorithm, period, digits and website, which is the
+format `passlane csv -o` imports.
 
 ### Scripting and Automation
 

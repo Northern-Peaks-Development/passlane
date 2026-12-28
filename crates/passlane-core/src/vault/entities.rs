@@ -366,6 +366,10 @@ pub struct Totp {
     algorithm: String,
     period: u64,
     digits: u32,
+    /// The entry's own URL field: the website the codes are for, as the
+    /// user stored it. See [`Totp::website`] for the value a summary shows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    website: Option<String>,
     last_modified: DateTime<Utc>,
     #[serde(skip)]
     agent_policy: AgentPolicy,
@@ -392,9 +396,20 @@ impl Totp {
             algorithm: algorithm.to_string(),
             period,
             digits,
+            website: None,
             last_modified: last_modified.unwrap_or_else(|| Utc::now()),
             agent_policy: AgentPolicy::Never,
         }
+    }
+
+    /// Set the website the codes are for: the entry's URL field. An empty
+    /// or all-whitespace value is no website.
+    pub fn with_website(mut self, website: Option<&str>) -> Self {
+        self.website = website
+            .map(sanitize)
+            .map(|website| website.trim().to_string())
+            .filter(|website| !website.is_empty());
+        self
     }
 
     /// Set the agent access policy (read from the KeePass entry's `agent`
@@ -412,8 +427,36 @@ impl Totp {
         &self.id
     }
 
+    /// The `otpauth://` URL the codes are computed from. It carries the
+    /// seed; the website is [`Totp::website`].
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    /// The website as it is stored in the entry's URL field, `None` when
+    /// that field is empty. This is what an edit or an export starts from;
+    /// a summary shows [`Totp::website`].
+    pub fn stored_website(&self) -> Option<&str> {
+        self.website.as_deref()
+    }
+
+    /// The website this entry's codes are for, as a summary carries it:
+    /// the entry's URL field when it is set, else the issuer when the
+    /// issuer is a host name (`github.com`), else the part of the label
+    /// before its first `:` when that is one (`github.com:alice`). A host
+    /// name found this way is returned in lower case. An issuer such as
+    /// `GitHub` is a name and no host, and the domain of an account's email
+    /// address (`alice@gmail.com`) is not the site the code is for: neither
+    /// gives a website.
+    pub fn website(&self) -> Option<String> {
+        if let Some(website) = &self.website {
+            return Some(website.clone());
+        }
+        host_name(&self.issuer).or_else(|| {
+            self.label
+                .split_once(':')
+                .and_then(|(issuer, _account)| host_name(issuer))
+        })
     }
 
     pub fn label(&self) -> &str {
@@ -443,6 +486,37 @@ impl Totp {
     pub fn last_modified(&self) -> &DateTime<Utc> {
         &self.last_modified
     }
+}
+
+/// `value` in lower case when it is a host name and nothing else: two or
+/// more dot-separated labels of ASCII letters, digits and inner hyphens,
+/// the last one (the top-level domain) at least two letters with no digit,
+/// so neither an IP address, a version number nor a name such as `GitHub`
+/// or `Acme Inc.` passes.
+fn host_name(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 253 {
+        return None;
+    }
+    let labels: Vec<&str> = value.split('.').collect();
+    if labels.len() < 2 {
+        return None;
+    }
+    let is_label = |label: &&str| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    };
+    if !labels.iter().all(is_label) {
+        return None;
+    }
+    let top_level = labels[labels.len() - 1];
+    if top_level.len() < 2 || !top_level.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    Some(value.to_ascii_lowercase())
 }
 
 impl Display for Totp {
@@ -927,6 +1001,119 @@ mod tests {
             6,
             None,
         )
+    }
+
+    fn totp_named(label: &str, issuer: &str) -> Totp {
+        Totp::new(
+            None,
+            "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP",
+            label,
+            issuer,
+            "JBSWY3DPEHPK3PXP",
+            "SHA1",
+            30,
+            6,
+            None,
+        )
+    }
+
+    #[test]
+    fn website_is_the_stored_url_field_when_set() {
+        let totp = totp_named("github.com:alice", "gitlab.com")
+            .with_website(Some("https://example.com/login"));
+        assert_eq!(totp.stored_website(), Some("https://example.com/login"));
+        assert_eq!(
+            totp.website().as_deref(),
+            Some("https://example.com/login"),
+            "the stored field wins over the issuer and the label"
+        );
+    }
+
+    #[test]
+    fn an_empty_website_is_no_website() {
+        for empty in [None, Some(""), Some("   ")] {
+            let totp = totp_named("alice", "GitHub").with_website(empty);
+            assert_eq!(totp.stored_website(), None);
+            assert_eq!(totp.website(), None);
+        }
+        let totp = totp_named("alice", "GitHub").with_website(Some("  github.com "));
+        assert_eq!(totp.stored_website(), Some("github.com"));
+    }
+
+    #[test]
+    fn website_falls_back_to_an_issuer_that_is_a_host_name() {
+        let totp = totp_named("alice", "GitHub.com");
+        assert_eq!(totp.stored_website(), None);
+        assert_eq!(totp.website().as_deref(), Some("github.com"));
+        // The issuer comes before the label.
+        let totp = totp_named("gitlab.com:alice", "github.com");
+        assert_eq!(totp.website().as_deref(), Some("github.com"));
+    }
+
+    #[test]
+    fn website_falls_back_to_the_host_before_the_labels_colon() {
+        let totp = totp_named("login.example.co.uk:alice@gmail.com", "Example");
+        assert_eq!(totp.website().as_deref(), Some("login.example.co.uk"));
+        let totp = totp_named("example.com:alice", "");
+        assert_eq!(totp.website().as_deref(), Some("example.com"));
+    }
+
+    #[test]
+    fn a_name_or_an_account_is_no_website() {
+        // A plain issuer name, and the usual `Issuer:account` label.
+        assert_eq!(totp_named("GitHub:alice", "GitHub").website(), None);
+        // The domain of the account's email address is not the site.
+        assert_eq!(totp_named("alice@gmail.com", "Google").website(), None);
+        assert_eq!(totp_named("Google:alice@gmail.com", "").website(), None);
+        // A label without a colon is an account, even if it looks like a host.
+        assert_eq!(totp_named("example.com", "").website(), None);
+    }
+
+    #[test]
+    fn host_name_accepts_host_names_only() {
+        for host in [
+            "github.com",
+            "a-b.example.org",
+            "xn--bcher-kva.example",
+            "A.IO",
+        ] {
+            assert_eq!(
+                host_name(host),
+                Some(host.to_ascii_lowercase()),
+                "{host} is a host name"
+            );
+        }
+        for other in [
+            "",
+            "GitHub",
+            "Acme Inc.",
+            "acme inc.com",
+            "192.168.1.1",
+            "v1.2",
+            "example.c",
+            ".com",
+            "example..com",
+            "-a.com",
+            "a-.com",
+            "https://github.com",
+            "github.com/login",
+            "alice@example.com",
+            "example.com:443",
+            "example.com.",
+        ] {
+            assert_eq!(host_name(other), None, "{other:?} is no host name");
+        }
+    }
+
+    #[test]
+    fn the_website_is_serialized_only_when_stored() {
+        let without = serde_json::to_value(totp_named("alice", "github.com")).unwrap();
+        assert!(without.get("website").is_none());
+        let with = serde_json::to_value(
+            totp_named("alice", "GitHub").with_website(Some("https://github.com")),
+        )
+        .unwrap();
+        assert_eq!(with["website"], "https://github.com");
     }
 
     #[test]

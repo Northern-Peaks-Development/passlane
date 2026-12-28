@@ -462,6 +462,12 @@ pub(crate) fn ask_modified_totp<'a>(the_match: &'a Totp) -> Totp {
         .parse::<u64>()
         .unwrap();
     let algorithm = ask_with_initial("Algorithm", Some(the_match.algorithm()), None);
+    let website = ask_with_initial_optional(
+        "Enter website (optional)",
+        the_match.stored_website(),
+        Some("Press enter to keep current value, or type clear to remove"),
+        true,
+    );
 
     Totp::new(
         Some(the_match.id()),
@@ -474,6 +480,7 @@ pub(crate) fn ask_modified_totp<'a>(the_match: &'a Totp) -> Totp {
         digits,
         None,
     )
+    .with_website(edited_optional_field(website, the_match.stored_website()).as_deref())
 }
 
 fn ask_master_password_with<F: Fn(&str) -> String>(question: Option<&str>, reader: F) -> String {
@@ -674,7 +681,7 @@ const TOTP_URL_LABEL: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b':')
     .remove(b'@');
 
-fn format_totp_url(
+pub(crate) fn format_totp_url(
     label: &str,
     secret: &str,
     issuer: &str,
@@ -701,6 +708,12 @@ pub(crate) fn ask_totp_info() -> Totp {
     );
 
     let issuer = ask_with_initial("Enter issuer:", None, None);
+    let website = ask_with_initial_optional(
+        "Enter website (optional):",
+        None,
+        Some("The site the codes are for, such as https://github.com. Press enter to skip"),
+        true,
+    );
     let secret = ask_with_initial(
         "Enter secret, or leave empty to keep the current secret:",
         None,
@@ -739,6 +752,7 @@ pub(crate) fn ask_totp_info() -> Totp {
             digits as u32,
             None,
         )
+        .with_website(website.as_deref())
     } else {
         Totp::new(
             None,
@@ -751,6 +765,7 @@ pub(crate) fn ask_totp_info() -> Totp {
             6,
             None,
         )
+        .with_website(website.as_deref())
     }
 }
 
