@@ -44,7 +44,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --locked --workspace --all-targets
-      - run: cargo test --locked --bin passlane -- keychain:: approvals::identity::
+      # Quoted: an unquoted ':: ' would read as a YAML mapping.
+      - run: "cargo test --locked --bin passlane -- keychain:: approvals::identity::"
       - run: cargo test --locked --bin passlane the_real_ -- --ignored
 
   linux-keychain:
