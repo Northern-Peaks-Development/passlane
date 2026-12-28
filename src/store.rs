@@ -226,16 +226,47 @@ fn create_export_file(file_path: &str) -> Result<std::fs::File, Error> {
 /// A file that exists is opened for writing and made owner-only, which
 /// are the export's own two steps on it and can each be refused (a file
 /// that a group may write is not one this user may chmod). Its content
-/// is left as it is: it is truncated only when the export writes it. A
-/// file that does not exist is created owner-only, as the export will
-/// create it, and removed again, so an export that ends early leaves
-/// nothing behind. The error is the one the export itself would give.
+/// is left as it is: it is truncated only when the export writes it.
+///
+/// A file that does not exist is not created, so an export that ends
+/// early leaves nothing behind and nothing of that name is ever removed:
+/// the check creates an owner-only file of a name of its own in the same
+/// folder, as the export will create its file, and removes it. The error
+/// is the one the export itself would give.
+///
+/// This is a check for the owner's sake, not a reservation: the export
+/// opens the file by its name when it writes, as it always has.
 pub(crate) fn check_export_target(file_path: &str) -> Result<(), Error> {
     let path = Path::new(file_path);
     let refused = |e: std::io::Error| Error::new(&format!("Could not write '{file_path}': {e}"));
     if path.exists() {
         return check_existing_export_target(path).map_err(refused);
     }
+    check_export_folder(path).map_err(refused)
+}
+
+/// Create and remove an owner-only file next to `path`, under a name no
+/// other file has: this process's id and the time are part of it, and it
+/// is created only if it does not exist.
+fn check_export_folder(path: &Path) -> std::io::Result<()> {
+    let Some(name) = path.file_name() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not the name of a file",
+        ));
+    };
+    let folder = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let mut probe_name = std::ffi::OsString::from(".");
+    probe_name.push(name);
+    probe_name.push(format!(".passlane-check-{}-{nanos}", std::process::id()));
+    let probe = folder.join(probe_name);
+
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -243,19 +274,8 @@ pub(crate) fn check_export_target(file_path: &str) -> Result<(), Error> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    match options.open(path) {
-        Ok(file) => {
-            drop(file);
-            let _ = std::fs::remove_file(path);
-            Ok(())
-        }
-        // Another process created it since the look above: it exists, so
-        // it is checked as an existing file.
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            check_existing_export_target(path).map_err(refused)
-        }
-        Err(e) => Err(refused(e)),
-    }
+    drop(options.open(&probe)?);
+    std::fs::remove_file(&probe)
 }
 
 /// What [`create_private_file`] does to a file that exists, without the
@@ -958,7 +978,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let new = dir.path().join("new.csv");
         check_export_target(new.to_str().unwrap()).unwrap();
-        assert!(!new.exists(), "the check left a file behind");
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "the check left a file behind"
+        );
+        // A bare file name is a file of the current folder.
+        assert!(check_export_folder(Path::new("passlane-178-never-created.csv")).is_ok());
+        assert!(!Path::new("passlane-178-never-created.csv").exists());
 
         // An earlier export is not truncated by the check.
         let old = dir.path().join("old.csv");

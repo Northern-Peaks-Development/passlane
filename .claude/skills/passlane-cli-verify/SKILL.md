@@ -197,7 +197,7 @@ active vault is the test vault), wait for `passlane> ` before each line:
 | `import otp <minimal file>` (`label,secret`) | `Imported 1 entries` |
 | `import otp <bad file>` (a row with algorithm `MD5`) | `row 3 (label '…'): the algorithm 'MD5' is not one of …`, and no master-password prompt before it |
 | `import otp <missing file>` | `Could not read '<absolute path>': No such file or directory` |
-| `import otp <good file>` again | `2 rows are already in the vault (same label and issuer) and were skipped. Import them anyway with --duplicates.`, `Imported 0 entries, skipped 2 already in the vault`, and no approval block for a save |
+| `import otp <good file>` again | `2 rows are already in the vault (same label and issuer) and were skipped. Import them anyway with --duplicates.`, `Imported 0 entries, skipped 2 already in the vault`, and, for a phone-keyed vault, the `open vault` approval block only (nothing is saved) |
 | `import otp --duplicates <good file>` | `Imported 2 entries` |
 | `import otp` | `Usage: import [otp] [--duplicates] <file>` |
 | `import otp ~/codes.csv`, `import otp "<dir with space>/m.csv"`, `…/my\ dir/m.csv` | `Imported 1 entries` each |

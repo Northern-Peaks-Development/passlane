@@ -104,7 +104,8 @@ impl ImportCsvAction {
 
     /// Save what was read and is not in the vault yet (everything with
     /// `--duplicates`), with one save, and none when nothing is added: a
-    /// file imported a second time asks for no touch and no approval.
+    /// file imported a second time needs the touch or the approval that
+    /// opens the vault, and not a second one for a save.
     fn save(
         &self,
         vault: &mut Box<dyn Vault>,
