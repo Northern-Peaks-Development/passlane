@@ -176,7 +176,10 @@ impl std::fmt::Display for ApprovalError {
         // read as sentences, and none of them carries secret material.
         match self {
             Self::Replay => {
-                write!(f, "This message was already used; a fresh request is needed.")
+                write!(
+                    f,
+                    "This message was already used; a fresh request is needed."
+                )
             }
             Self::Expired { at } => write!(f, "The message expired at {at}."),
             Self::UnknownSender { kid } => write!(
@@ -287,10 +290,13 @@ impl ApprovalPeerPin {
             enc_pub: self.enc_pub.clone(),
             sig_pub: self.sig_pub.clone(),
             paired_at: self.paired_at,
-            webauthn: self.webauthn.as_ref().map(|w| passlane_approval::keys::WebauthnPin {
-                rp_id: w.rp_id.clone(),
-                origin: w.origin.clone(),
-            }),
+            webauthn: self
+                .webauthn
+                .as_ref()
+                .map(|w| passlane_approval::keys::WebauthnPin {
+                    rp_id: w.rp_id.clone(),
+                    origin: w.origin.clone(),
+                }),
         })
     }
 }
@@ -885,13 +891,8 @@ pub fn approval_open_pairing_request(
     let secret = pairing_secret(secret)?;
     let envelope = parse_envelope(&envelope)?;
     nonces.with_inner(|store| {
-        let (body, pin) = open_pairing_request(
-            &secret,
-            &envelope,
-            now,
-            &policy.to_protocol(),
-            store,
-        )?;
+        let (body, pin) =
+            open_pairing_request(&secret, &envelope, now, &policy.to_protocol(), store)?;
         // Unreachable in practice: open_pairing_request validates the
         // body's message type — but this boundary never coerces.
         let device = match &*body {
@@ -899,7 +900,7 @@ pub fn approval_open_pairing_request(
             _ => {
                 return Err(ApprovalError::Malformed {
                     message: "the envelope does not carry a pairing request".to_string(),
-                })
+                });
             }
         };
         store.save()?;
@@ -972,7 +973,7 @@ pub fn approval_open_pairing_response(
             _ => {
                 return Err(ApprovalError::Malformed {
                     message: "the envelope does not carry a pairing response".to_string(),
-                })
+                });
             }
         };
         store.save()?;
@@ -1158,7 +1159,12 @@ pub fn approval_enrollment_challenge(
     cli_enc_pub: Vec<u8>,
     cli_sig_pub: Vec<u8>,
 ) -> String {
-    webauthn::enrollment_challenge(&enrollment_nonce, &ecdh_public_key, &cli_enc_pub, &cli_sig_pub)
+    webauthn::enrollment_challenge(
+        &enrollment_nonce,
+        &ecdh_public_key,
+        &cli_enc_pub,
+        &cli_sig_pub,
+    )
 }
 
 /// The Phase 0 enrollment confirmation code: twelve digits in two
@@ -1201,8 +1207,11 @@ pub fn approval_verify_webauthn_assertion(
     expected_challenge: String,
 ) -> Result<(), ApprovalError> {
     let passkey = PublicKey::from_bytes(&passkey_public)?.verifying_key()?;
-    let assertion =
-        webauthn::WebauthnAssertion::from_raw(&authenticator_data, &client_data_json, &signature_der);
+    let assertion = webauthn::WebauthnAssertion::from_raw(
+        &authenticator_data,
+        &client_data_json,
+        &signature_der,
+    );
     webauthn::verify_assertion(&passkey, &rp_id, &origin, &assertion, &expected_challenge)?;
     Ok(())
 }
@@ -1236,7 +1245,10 @@ mod tests {
                 1_000,
                 approval_default_policy(),
             );
-            assert!(matches!(sealed, Err(ApprovalError::Key { .. })), "{sealed:?}");
+            assert!(
+                matches!(sealed, Err(ApprovalError::Key { .. })),
+                "{sealed:?}"
+            );
         }
         let older = ApprovalError::from(error::Error::Version(1));
         assert!(matches!(
@@ -1265,16 +1277,19 @@ mod tests {
             }),
         };
         let ffi_pin: ApprovalPeerPin = pin.clone().into();
-        assert_eq!(ffi_pin, ApprovalPeerPin {
-            label: "mbp".into(),
-            enc_pub: pin.enc_pub.clone(),
-            sig_pub: pin.sig_pub.clone(),
-            paired_at: 42,
-            webauthn: Some(ApprovalWebauthnPin {
-                rp_id: "approve.passlane.test".into(),
-                origin: "https://approve.passlane.test".into(),
-            }),
-        });
+        assert_eq!(
+            ffi_pin,
+            ApprovalPeerPin {
+                label: "mbp".into(),
+                enc_pub: pin.enc_pub.clone(),
+                sig_pub: pin.sig_pub.clone(),
+                paired_at: 42,
+                webauthn: Some(ApprovalWebauthnPin {
+                    rp_id: "approve.passlane.test".into(),
+                    origin: "https://approve.passlane.test".into(),
+                }),
+            }
+        );
         assert_eq!(ffi_pin.to_protocol().unwrap(), pin);
         // A corrupt pin (off-curve key) is refused at the boundary.
         let mut broken = ffi_pin;

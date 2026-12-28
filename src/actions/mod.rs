@@ -769,7 +769,9 @@ static CLIPBOARD: Mutex<Option<Clipboard>> = Mutex::new(None);
 /// handle is kept in [`CLIPBOARD`] afterwards, so the copy outlives
 /// this call. Nothing happens when the platform has no clipboard.
 fn with_clipboard(f: impl FnOnce(&mut Clipboard)) {
-    let mut guard = CLIPBOARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut guard = CLIPBOARD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if guard.is_none() {
         *guard = Clipboard::new().ok();
     }
@@ -2166,7 +2168,10 @@ mod tests {
     /// `list --json` is the JSON alone (issue #126).
     #[test]
     fn every_unlock_source_has_a_one_line_notice() {
-        assert_eq!(unlock_notice(PasswordSource::Keychain), "Unlocking vault...");
+        assert_eq!(
+            unlock_notice(PasswordSource::Keychain),
+            "Unlocking vault..."
+        );
         assert_eq!(unlock_notice(PasswordSource::Prompt), "Unlocking vault...");
         assert_eq!(
             unlock_notice(PasswordSource::SessionAgent),

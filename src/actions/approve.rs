@@ -182,7 +182,11 @@ type Connect = dyn Fn() -> Result<(), String>;
 
 /// [`keep_in_session_agent`] with the agent injected: `connect` ensures
 /// an agent is reachable (or says why not), `hold` hands the answer over.
-fn hand_over(handoff: &ResponseHandoff<'_>, connect: &Connect, hold: &Hold<'_>) -> Result<(), String> {
+fn hand_over(
+    handoff: &ResponseHandoff<'_>,
+    connect: &Connect,
+    hold: &Hold<'_>,
+) -> Result<(), String> {
     if let Err(why) = connect() {
         return Err(format!(
             "this response (request {}…) carries the answer that {} but there is nowhere to \
@@ -284,12 +288,7 @@ impl Action for ApproveAction {
                         rid_short(&rid)
                     ));
                 }
-                log.log_challenge_decision(
-                    &rid,
-                    &vault,
-                    verified.kind.label(),
-                    Decision::Approved,
-                );
+                log.log_challenge_decision(&rid, &vault, verified.kind.label(), Decision::Approved);
                 Ok(approved_message(verified.kind, &vault, &rid))
             }
             ApproveOutcome::Denied {
@@ -308,12 +307,7 @@ impl Action for ApproveAction {
                         rid_short(&rid)
                     )));
                 }
-                log.log_challenge_decision(
-                    &rid,
-                    &vault,
-                    verified.kind.label(),
-                    Decision::Denied,
-                );
+                log.log_challenge_decision(&rid, &vault, verified.kind.label(), Decision::Denied);
                 let why = reason.map(|r| format!(" Reason: {r}.")).unwrap_or_default();
                 Err(Error::new(&denied_message(
                     verified.kind,
@@ -371,7 +365,10 @@ mod tests {
     /// block names them (passlane#120), and only an open is re-run.
     #[test]
     fn a_failure_after_the_handoff_says_where_the_answer_is() {
-        assert_eq!(after_the_handoff("no such request", false), "no such request");
+        assert_eq!(
+            after_the_handoff("no such request", false),
+            "no such request"
+        );
         let message = after_the_handoff("could not persist the replay store: disk full", true);
         assert!(message.starts_with("could not persist the replay store: disk full. "));
         assert!(message.contains("its answer is held there"), "{message}");
@@ -458,7 +455,10 @@ mod tests {
         // A file that is not there is an error that names it.
         let (missing, _) = blob_with(&action, false, None, "");
         let message = missing.unwrap_err().message;
-        assert!(message.contains("could not read the response file"), "{message}");
+        assert!(
+            message.contains("could not read the response file"),
+            "{message}"
+        );
     }
 
     #[cfg(unix)]
@@ -478,7 +478,11 @@ mod tests {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(blob.unwrap(), "from-file");
         assert_eq!(notices.len(), 1);
-        assert!(notices[0].contains("could not be removed"), "{}", notices[0]);
+        assert!(
+            notices[0].contains("could not be removed"),
+            "{}",
+            notices[0]
+        );
     }
 
     #[test]
@@ -507,7 +511,12 @@ mod tests {
     fn an_empty_standard_input_says_how_to_give_a_response() {
         let (err, _) = blob_with(&given(None), false, None, " \n");
         let message = err.unwrap_err().message;
-        for expected in ["standard input was empty", "--response -", "@file", "at a terminal"] {
+        for expected in [
+            "standard input was empty",
+            "--response -",
+            "@file",
+            "at a terminal",
+        ] {
             assert!(message.contains(expected), "{message}");
         }
     }

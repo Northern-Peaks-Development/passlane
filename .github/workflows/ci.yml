@@ -11,6 +11,18 @@ permissions:
   contents: read
 
 jobs:
+  fmt:
+    # The workspace is formatted with rustfmt's defaults (no rustfmt.toml):
+    # the edition comes from each crate's Cargo.toml (2024, which also
+    # selects the 2024 style edition), the width is the default 100.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
   test:
     runs-on: ubuntu-latest
     steps:

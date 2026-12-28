@@ -108,7 +108,10 @@ pub fn show_credential(credential: &Credential, show_password: bool, plain: bool
     let mut table = Table::new();
     apply_plain(&mut table, plain);
     let mut add_row = |label: &str, value: String| {
-        table.add_row(vec![coloured(Cell::new(label), Color::Yellow), Cell::new(value)]);
+        table.add_row(vec![
+            coloured(Cell::new(label), Color::Yellow),
+            Cell::new(value),
+        ]);
     };
     add_row("Title", credential.title().to_string());
     add_row("URL", credential.url().unwrap_or("-").to_string());
