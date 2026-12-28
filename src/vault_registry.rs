@@ -948,7 +948,9 @@ mod tests {
         // Empty keyfile string.
         std::fs::write(
             &path,
-            &registry_json(r#"{"version":1,"vaults":[{"name":"a","path":"/a.kdbx","keyfile":""}]}"#),
+            &registry_json(
+                r#"{"version":1,"vaults":[{"name":"a","path":"/a.kdbx","keyfile":""}]}"#,
+            ),
         )
         .unwrap();
         let err = load_from(dir.path()).unwrap_err();
@@ -957,7 +959,9 @@ mod tests {
         // Hardware key slot outside 1..=2.
         std::fs::write(
             &path,
-            &registry_json(r#"{"version":1,"vaults":[{"name":"a","path":"/a.kdbx","hwkey":{"slot":7}}]}"#),
+            &registry_json(
+                r#"{"version":1,"vaults":[{"name":"a","path":"/a.kdbx","hwkey":{"slot":7}}]}"#,
+            ),
         )
         .unwrap();
         let err = load_from(dir.path()).unwrap_err();
@@ -1275,7 +1279,9 @@ mod tests {
         write(
             dir.path(),
             REGISTRY_FILENAME,
-            &registry_json(r#"{"version":1,"vaults":[{"name":"a","path":"/a.kdbx","hwkey":{"slot":2,"serial":7}}]}"#),
+            &registry_json(
+                r#"{"version":1,"vaults":[{"name":"a","path":"/a.kdbx","hwkey":{"slot":2,"serial":7}}]}"#,
+            ),
         );
         let vaults = load_from(dir.path()).unwrap();
         assert_eq!(vaults.len(), 1);
@@ -1306,10 +1312,22 @@ mod tests {
     #[test]
     fn migrate_full_legacy_config() {
         let dir = tempdir().unwrap();
-        write(dir.path(), ".vault_path", &format!("{}\n", platform_absolute("/old/store.kdbx")));
-        write(dir.path(), ".keyfile_path", &format!("{}\n", platform_absolute("/old/keyfile")));
+        write(
+            dir.path(),
+            ".vault_path",
+            &format!("{}\n", platform_absolute("/old/store.kdbx")),
+        );
+        write(
+            dir.path(),
+            ".keyfile_path",
+            &format!("{}\n", platform_absolute("/old/keyfile")),
+        );
         write(dir.path(), ".hwkey", "slot=2\nserial=12345678\n");
-        write(dir.path(), ".totp_vault_path", &format!("{}\n", platform_absolute("/old/totp.kdbx")));
+        write(
+            dir.path(),
+            ".totp_vault_path",
+            &format!("{}\n", platform_absolute("/old/totp.kdbx")),
+        );
 
         let names = migrate_files_from(dir.path()).unwrap().unwrap();
         assert_eq!(names, vec!["default", "totp"]);
@@ -1337,7 +1355,11 @@ mod tests {
     #[test]
     fn migrate_totp_only_config() {
         let dir = tempdir().unwrap();
-        write(dir.path(), ".totp_vault_path", &format!("{}\n", platform_absolute("/old/totp.kdbx")));
+        write(
+            dir.path(),
+            ".totp_vault_path",
+            &format!("{}\n", platform_absolute("/old/totp.kdbx")),
+        );
         let names = migrate_files_from(dir.path()).unwrap().unwrap();
         assert_eq!(names, vec!["totp"]);
         assert_eq!(get_active_from(dir.path()), Some("totp".to_string()));
@@ -1351,7 +1373,11 @@ mod tests {
         assert!(!registry_path(dir.path()).exists());
 
         // Registry already present: never touch anything.
-        write(dir.path(), ".vault_path", &format!("{}\n", platform_absolute("/old/store.kdbx")));
+        write(
+            dir.path(),
+            ".vault_path",
+            &format!("{}\n", platform_absolute("/old/store.kdbx")),
+        );
         add_vault_to(dir.path(), sample_vault("mine")).unwrap();
         assert!(migrate_files_from(dir.path()).unwrap().is_none());
         assert!(dir.path().join(".vault_path").exists());
@@ -1362,7 +1388,11 @@ mod tests {
         let dir = tempdir().unwrap();
         // A keyfile config without a vault path still migrates the main vault
         // with the default store.kdbx location.
-        write(dir.path(), ".keyfile_path", &format!("{}\n", platform_absolute("/old/keyfile")));
+        write(
+            dir.path(),
+            ".keyfile_path",
+            &format!("{}\n", platform_absolute("/old/keyfile")),
+        );
         let names = migrate_files_from(dir.path()).unwrap().unwrap();
         assert_eq!(names, vec!["default"]);
         let vaults = load_from(dir.path()).unwrap();
@@ -1435,7 +1465,11 @@ mod tests {
     #[test]
     fn migrate_makes_relative_keyfile_absolute() {
         let dir = tempdir().unwrap();
-        write(dir.path(), ".vault_path", &format!("{}\n", platform_absolute("/old/store.kdbx")));
+        write(
+            dir.path(),
+            ".vault_path",
+            &format!("{}\n", platform_absolute("/old/store.kdbx")),
+        );
         write(dir.path(), ".keyfile_path", "keys/keyfile\n");
         migrate_files_from(dir.path()).unwrap();
         let vaults = load_from(dir.path()).unwrap();
@@ -1460,7 +1494,11 @@ mod tests {
     fn migrate_fails_hard_on_unreadable_hwkey_config() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempdir().unwrap();
-        write(dir.path(), ".vault_path", &format!("{}\n", platform_absolute("/old/store.kdbx")));
+        write(
+            dir.path(),
+            ".vault_path",
+            &format!("{}\n", platform_absolute("/old/store.kdbx")),
+        );
         let hwkey = dir.path().join(".hwkey");
         std::fs::write(&hwkey, "slot=2\n").unwrap();
         std::fs::set_permissions(&hwkey, std::fs::Permissions::from_mode(0o000)).unwrap();

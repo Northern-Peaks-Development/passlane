@@ -45,7 +45,6 @@ jobs:
     # two real-store tests round-trip an item through the runner's
     # Credential Manager (docs/features/keychain.md).
     #
-    #
     # The whole suite runs here too (passlane#161). --no-fail-fast: a
     # Windows failure is read from the job log, so one run should show
     # every failing test of every crate.
