@@ -387,7 +387,9 @@ mod tests {
         };
         assert!(text("vaults\\My Vault.kdbx").ends_with("vaults\\My Vault.kdbx"));
         assert!(text("~\\vaults\\work.kdbx").ends_with("vaults\\work.kdbx"));
-        assert!(text("~\\vaults\\work.kdbx").starts_with("/home/ada"));
+        // Compared as a path: on Windows the result is spelled with
+        // backslashes all the way.
+        assert!(Path::new(&text("~\\vaults\\work.kdbx")).starts_with("/home/ada"));
         assert!(
             parse_path("vaults\\", &windows_rules())
                 .unwrap()
@@ -537,7 +539,10 @@ mod tests {
                 .unwrap_err()
                 .contains("current folder")
         );
-        assert_eq!(parsed("/abs/work.kdbx", &ctx), Path::new("/abs/work.kdbx"));
+        // An absolute path needs no current folder. On Windows that is a
+        // path with a drive: `/abs` alone is the root of the current one.
+        let absolute = crate::vault_registry::platform_absolute("/abs/work.kdbx");
+        assert_eq!(parsed(&absolute, &ctx), Path::new(&absolute));
     }
 
     #[test]
@@ -755,7 +760,7 @@ mod tests {
             existing_vault_location("vaults/work.kdbx", &ctx),
             Err(format!(
                 "There is no file at '{}'.",
-                dir.path().join("vaults/work.kdbx").display()
+                dir.path().join("vaults").join("work.kdbx").display()
             ))
         );
         // As given: no `.kdbx` is added to the name of an existing vault.
@@ -763,7 +768,7 @@ mod tests {
             existing_vault_location("vaults/work", &ctx),
             Err(format!(
                 "There is no file at '{}'.",
-                dir.path().join("vaults/work").display()
+                dir.path().join("vaults").join("work").display()
             ))
         );
         assert_eq!(
@@ -808,7 +813,7 @@ mod tests {
             keyfile_location("keys/missing.keyx", &ctx),
             Err(format!(
                 "There is no file at '{}'.",
-                dir.path().join("keys/missing.keyx").display()
+                dir.path().join("keys").join("missing.keyx").display()
             ))
         );
         let error = keyfile_location("keys", &ctx).unwrap_err();
