@@ -235,8 +235,9 @@ SIM="$PWD/target/debug/examples/sim-app"; AG="$PWD/target/debug/passlane-agent" 
   is not what is being verified. `--link` also **copies the link to the real
   clipboard**; so does a plain `show` with the password. Prefer `list` to `show`, and
   use `--link` only when the clipboard line is what is being verified.
-- The QR code needs a terminal about 110 columns wide. A pty narrower than that gets
-  `The terminal is 80 columns wide and the QR code needs 109.` and the link instead, so
+- The QR code's width depends on the request's size (113 columns for pairing, 117 for a
+  request of a vault with a short name, 121 with a long one). A pty narrower than that gets
+  `The terminal is 80 columns wide and the QR code needs 117.` and the link instead, so
   set the pty's size when the block with the QR code is the thing to verify (expect:
   `set stty_init "columns 130 rows 70"` before `spawn`; python: `TIOCSWINSZ` on the pty).
 - A command that saves (`csv`, `add`, `edit`) shows two blocks: `open vault`, then
@@ -249,7 +250,8 @@ SIM="$PWD/target/debug/examples/sim-app"; AG="$PWD/target/debug/passlane-agent" 
 - **An approval that fails ends the command** (exit code 1, one approval block, no
   password prompt after it): `That approval response answers request …` for a response
   to an earlier request (keep the response of a successful run and paste it again),
-  `The approval response was not accepted: …` for anything that is no response,
+  `The approval response was not accepted: <reason>. This prompt waits for request …` for
+  anything that is no response,
   `The approval was denied: denied on the simulator` after `--deny`. To check it for a
   master password that was not typed, start the scratch agent, run `unlock --session`,
   then a command that saves (the held answer ends at the save): the next `list` prints

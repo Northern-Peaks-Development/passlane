@@ -461,10 +461,10 @@ pub(crate) fn describe_holder(
             })
             .unwrap_or_else(|| {
                 format!(
-                    "holder {} is NOT pinned (recover with 'passlane hwkey remove --secret', \
-                     then pair with 'passlane approvals pair' and enroll again with 'passlane \
-                     hwkey add --phone' — re-pairing alone creates a new identity that holds \
-                     no key for this vault)",
+                    "holder {} is NOT pinned (recover with 'passlane --vault {vault} hwkey \
+                     remove --secret', then pair with 'passlane approvals pair' and enroll \
+                     again with 'passlane --vault {vault} hwkey add --phone' — re-pairing \
+                     alone creates a new identity that holds no key for this vault)",
                     phone_key.holder_kid
                 )
             }),
@@ -612,6 +612,25 @@ mod pending_tests {
         assert_eq!(
             describe_request(&record(RequestKind::Reveal)),
             "reveal 'password' of 'example.com' (vault work)"
+        );
+    }
+
+    /// The line about a holder that is no longer pinned gives its
+    /// recovery commands for the vault it is about, which need not be the
+    /// active vault (passlane#153).
+    #[test]
+    fn a_holder_that_is_not_pinned_gets_commands_for_its_own_vault() {
+        let phone_key = crate::vault_registry::PhoneKeyConfig {
+            holder_kid: "0123456789abcdef".into(),
+            vault_uid: None,
+            enrolled_at: 1_765_238_400,
+        };
+        assert_eq!(
+            describe_holder("work", &phone_key, Ok(Vec::new())),
+            "holder 0123456789abcdef is NOT pinned (recover with 'passlane --vault work hwkey \
+             remove --secret', then pair with 'passlane approvals pair' and enroll again with \
+             'passlane --vault work hwkey add --phone' — re-pairing alone creates a new \
+             identity that holds no key for this vault), since 2025-12-09"
         );
     }
 }

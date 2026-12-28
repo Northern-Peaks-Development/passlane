@@ -548,6 +548,10 @@ fn rejected_paste_message(
     expected_rid: &str,
 ) -> String {
     let mut message = format!("The approval response was not accepted: {reason}");
+    // The verifier's reasons are not sentences; more sentences follow.
+    if !message.ends_with(['.', '!', '?']) {
+        message.push('.');
+    }
     match answered_request(blob) {
         Some(answered) => {
             message.push_str(&format!(
@@ -2137,6 +2141,11 @@ pub(crate) mod tests {
         };
         assert!(message.contains("not accepted"), "{message}");
         assert!(message.contains("bad magic"), "{message}");
+        // The reason ends its sentence before the next one (passlane#153).
+        assert!(
+            message.contains("bad magic. This prompt waits for request "),
+            "{message}"
+        );
         assert!(
             message.contains("Run the command again."),
             "{message}"
