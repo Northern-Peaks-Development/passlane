@@ -201,9 +201,25 @@ fn encode_custom_attributes(attributes: &[(String, String)]) -> String {
         .join(";")
 }
 
+/// Open a file to import. The error names the file: the system's own
+/// message ("No such file or directory") does not, and in the REPL the
+/// path that was typed is not the path that was opened (`~`, quotes).
+fn open_import_file(file_path: &str) -> anyhow::Result<std::fs::File> {
+    OpenOptions::new()
+        .read(true)
+        .open(PathBuf::from(file_path))
+        .map_err(|e| anyhow::anyhow!("Could not read '{file_path}': {e}"))
+}
+
+/// Create the file of an export, owner-only (see [`create_private_file`]).
+/// The error names the file, as for an import.
+fn create_export_file(file_path: &str) -> Result<std::fs::File, Error> {
+    create_private_file(file_path)
+        .map_err(|e| Error::new(&format!("Could not write '{file_path}': {e}")))
+}
+
 pub fn read_from_csv(file_path: &str) -> anyhow::Result<Vec<Credential>> {
-    let path = PathBuf::from(file_path);
-    let in_file = OpenOptions::new().read(true).open(path)?;
+    let in_file = open_import_file(file_path)?;
     let mut reader = ReaderBuilder::new().has_headers(true).from_reader(in_file);
     // The csv crate deserializes an empty field into None for Option<String>,
     // so a blank title cell is indistinguishable from a missing column at the
@@ -270,9 +286,7 @@ const TOTP_ALGORITHMS: [&str; 3] = ["SHA1", "SHA256", "SHA512"];
 /// its row number, and nothing is returned: a file is imported whole or
 /// not at all.
 pub fn read_totp_from_csv(file_path: &str) -> anyhow::Result<Vec<Totp>> {
-    let in_file = OpenOptions::new()
-        .read(true)
-        .open(PathBuf::from(file_path))?;
+    let in_file = open_import_file(file_path)?;
     let mut reader = ReaderBuilder::new().has_headers(true).from_reader(in_file);
     let mut totps = Vec::new();
     for (index, result) in reader.deserialize::<CsvTotpImportRow>().enumerate() {
@@ -363,7 +377,7 @@ pub(crate) fn write_credentials_to_csv(
     file_path: &str,
     creds: &Vec<Credential>,
 ) -> Result<i64, Error> {
-    let mut wtr = Writer::from_writer(create_private_file(file_path)?);
+    let mut wtr = Writer::from_writer(create_export_file(file_path)?);
     for cred in creds {
         wtr.serialize(CSVCredential {
             uuid: cred.uuid().to_string(),
@@ -391,7 +405,7 @@ pub(crate) fn write_payment_cards_to_csv(
     file_path: &str,
     cards: &Vec<PaymentCard>,
 ) -> Result<i64, Error> {
-    let mut wtr = Writer::from_writer(create_private_file(file_path)?);
+    let mut wtr = Writer::from_writer(create_export_file(file_path)?);
     for card in cards {
         wtr.serialize(CSVPaymentCard {
             name: String::from(card.name()),
@@ -415,7 +429,7 @@ pub(crate) fn write_payment_cards_to_csv(
 }
 
 pub(crate) fn write_totps_to_csv(file_path: &str, totps: &[Totp]) -> Result<i64, Error> {
-    let mut wtr = Writer::from_writer(create_private_file(file_path)?);
+    let mut wtr = Writer::from_writer(create_export_file(file_path)?);
     for totp in totps {
         wtr.serialize(CSVTotp {
             label: totp.label().to_string(),
@@ -435,7 +449,7 @@ pub(crate) fn write_totps_to_csv(file_path: &str, totps: &[Totp]) -> Result<i64,
 }
 
 pub(crate) fn write_secure_notes_to_csv(file_path: &str, notes: &Vec<Note>) -> Result<i64, Error> {
-    let mut wtr = Writer::from_writer(create_private_file(file_path)?);
+    let mut wtr = Writer::from_writer(create_export_file(file_path)?);
     for note in notes {
         wtr.serialize(CSVSecureNote {
             title: note.title().to_string(),
@@ -832,5 +846,32 @@ mod tests {
         // A credentials file is not a TOTP file.
         let tmp = csv_file("username,password,title\nalice,pw,github.com\n");
         assert!(read_totp_from_csv(tmp.path().to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn test_an_import_file_that_cannot_be_opened_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("no-such-file.csv");
+        let missing = missing.to_str().unwrap();
+        let expected = format!("Could not read '{missing}': ");
+        let error = read_totp_from_csv(missing)
+            .err()
+            .expect("no file")
+            .to_string();
+        assert!(error.starts_with(&expected), "{error}");
+        let error = read_from_csv(missing).err().expect("no file").to_string();
+        assert!(error.starts_with(&expected), "{error}");
+    }
+
+    #[test]
+    fn test_an_export_file_that_cannot_be_written_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("no-such-folder").join("out.csv");
+        let path = path.to_str().unwrap();
+        let expected = format!("Could not write '{path}': ");
+        let error = write_totps_to_csv(path, &[]).unwrap_err();
+        assert!(error.message.starts_with(&expected), "{}", error.message);
+        let error = write_credentials_to_csv(path, &vec![]).unwrap_err();
+        assert!(error.message.starts_with(&expected), "{}", error.message);
     }
 }

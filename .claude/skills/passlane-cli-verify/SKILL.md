@@ -137,6 +137,14 @@ Rules:
 - **TOTP / payment cards:** interactive `add -o` / `add -p` via expect (same pattern as
   above; TOTP asks label → issuer → website (optional, Enter skips) → secret → defaults-confirm, cards ask name → color →
   number → holder → month → year → cvv → address).
+- **TOTP entries from a file:** `$P --vault $NAME csv -o codes.csv` (columns `label`,
+  `secret`; optionally `issuer`, `algorithm`, `period`, `digits`, `website`). Imported
+  entries have the default policy (`never`), and no passlane command sets the `agent`
+  attribute of a TOTP entry. For a vault with one TOTP entry of each policy
+  (`Allowed:alice`, `Asked:bob`, `Refused:carol`), let the test fixture write one:
+  `PASSLANE_VERIFY_VAULT_DIR=$T cargo test --test repl_otp -- --ignored verification_fixture`
+  writes `$T/otp-policies.kdbx` (master password `repl175-master-password`); add it as an
+  existing vault.
 - **Notes via `add -n` don't work under a pty** — the multiline editor only ends on
   EOF, which neither `script` nor expect forwards cleanly. Verify note behavior with
   unit tests, or add the note another way.
@@ -174,6 +182,39 @@ inquire/rustyline need a terminal; feeding a plain pipe hangs or panics. Wrap in
   reveals run in the *owner* context (an `agent=ask` entry prompts "Approve revealing…?").
   To exercise the *agent* context (no prompts, refusals), run the binary with `</dev/null`
   stdin or a stdout-revealing flag (`--out`, `--once`, `list --json`), or redirect stdout.
+
+## The REPL's `import otp` and `export otp`
+
+The REPL runs under a pty like any prompt, and `tests/repl_otp.rs` drives the same two
+commands without one (lines on a pipe, the vault opened through a session-agent session
+in a scratch `HOME`). What only a terminal shows is the owner's question on export, so
+check that here. In the REPL (`$P --vault $NAME`, or `$P` with a scratch `HOME` whose
+active vault is the test vault), wait for `passlane> ` before each line:
+
+| Line | Marker |
+| --- | --- |
+| `import otp <good file>` (every column) | `Imported 2 entries` |
+| `import otp <minimal file>` (`label,secret`) | `Imported 1 entries` |
+| `import otp <bad file>` (a row with algorithm `MD5`) | `row 3 (label '…'): the algorithm 'MD5' is not one of …`, and no master-password prompt before it |
+| `import otp <missing file>` | `Could not read '<absolute path>': No such file or directory` |
+| `import otp` | `Usage: import [otp] <file>` |
+| `import otp ~/codes.csv`, `import otp "<dir with space>/m.csv"`, `…/my\ dir/m.csv` | `Imported 1 entries` each |
+| `import otp $HOME/x.csv` | `'$HOME' is not expanded: …` |
+| `export otp` | `Usage: export [type] <file>` |
+| `export otp <file>`, answer `n` | `Skipped N entries restricted by their agent policy.`, the plaintext warning, `Exported 1 entries` (the `allow` entry) |
+| `export otp '~/out yes.csv'`, answer `y` | the warning with the absolute path, `Exported <all> entries` |
+| `export otp <missing dir>/x.csv` | `Could not write '<path>': …` |
+
+- The export asks `N entries are restricted by their agent policy (agent=never/ask).
+  Include them in the export anyway? (y/N)` only when the vault has such entries and
+  stdin is a terminal. inquire redraws the prompt, so in expect answer it **once** (a flag
+  around the `send`), or the second answer is typed at the next `passlane> `. The same
+  holds for `Master password of vault` in a scratch `HOME`, where every command asks.
+- Afterwards read the files: the `n` export holds only the `allow` entry, both are mode
+  `0600`, and `PASSLANE_APPROVAL_LOG` has a `request` line for the `ask` entry per export
+  (plus a `decision … approved` line for the `y` one) and nothing for the other two.
+- Importing the same file twice adds its entries twice: recreate the vault between runs
+  when the counts matter.
 
 ## Phone-keyed vaults: the simulated phone
 

@@ -125,57 +125,25 @@ pub fn parse_input(line: &str) -> ReplCommand {
         }
         "gen" => ReplCommand::Gen,
         "import" => {
-            // import [otp] <file>: a first word that names the TOTP type,
-            // followed by a file, imports TOTP entries. Alone it is the
-            // file's name, as it always was.
-            let is_totp =
-                rest.len() > 1 && parse_item_type(&rest[0].to_lowercase()) == Some(ItemType::Totp);
-            if is_totp {
-                ReplCommand::Import {
-                    item_type: ItemType::Totp,
-                    file_path: Some(rest[1].to_string()),
-                }
-            } else {
-                ReplCommand::Import {
-                    item_type: ItemType::Credential,
-                    file_path: rest.first().map(|s| s.to_string()),
-                }
+            // import [otp] <file>: a first word that names the TOTP type
+            // imports TOTP entries, and the rest of the line is the file.
+            // The other type names are not imported and stay part of the
+            // file's name.
+            let (item_type, file_path) = match parse_type_and_file(argument_text(trimmed)) {
+                (Some(ItemType::Totp), file_path) => (ItemType::Totp, file_path),
+                _ => (ItemType::Credential, file_argument(argument_text(trimmed))),
+            };
+            ReplCommand::Import {
+                item_type,
+                file_path,
             }
         }
         "export" => {
             // export [type] <file>
-            if rest.is_empty() {
-                ReplCommand::Export {
-                    item_type: ItemType::Credential,
-                    file_path: None,
-                }
-            } else if rest.len() == 1 {
-                // Could be a type or a file path
-                let token = rest[0].to_lowercase();
-                if let Some(item_type) = parse_item_type(&token) {
-                    ReplCommand::Export {
-                        item_type,
-                        file_path: None,
-                    }
-                } else {
-                    ReplCommand::Export {
-                        item_type: ItemType::Credential,
-                        file_path: Some(rest[0].to_string()),
-                    }
-                }
-            } else {
-                let token = rest[0].to_lowercase();
-                if let Some(item_type) = parse_item_type(&token) {
-                    ReplCommand::Export {
-                        item_type,
-                        file_path: Some(rest[1].to_string()),
-                    }
-                } else {
-                    ReplCommand::Export {
-                        item_type: ItemType::Credential,
-                        file_path: Some(rest[0].to_string()),
-                    }
-                }
+            let (item_type, file_path) = parse_type_and_file(argument_text(trimmed));
+            ReplCommand::Export {
+                item_type: item_type.unwrap_or(ItemType::Credential),
+                file_path,
             }
         }
         "lock" => ReplCommand::Lock,
@@ -216,6 +184,30 @@ pub fn parse_input(line: &str) -> ReplCommand {
         }
         "quit" | "exit" => ReplCommand::Quit,
         _ => ReplCommand::Unknown(command),
+    }
+}
+
+/// What follows the command word, as it was typed.
+fn argument_text(line: &str) -> &str {
+    line.split_once(char::is_whitespace)
+        .map_or("", |(_, rest)| rest.trim())
+}
+
+/// A file argument as it was typed, quotes and spaces included: `dispatch`
+/// turns it into a path, since the REPL has no shell that would.
+fn file_argument(text: &str) -> Option<String> {
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// Split `[type] <file>`: a first word that names an entry type, then the
+/// file, which is the rest of the line.
+fn parse_type_and_file(text: &str) -> (Option<ItemType>, Option<String>) {
+    let (first, rest) = text
+        .split_once(char::is_whitespace)
+        .map_or((text, ""), |(first, rest)| (first, rest.trim()));
+    match parse_item_type(&first.to_lowercase()) {
+        Some(item_type) => (Some(item_type), file_argument(rest)),
+        None => (None, file_argument(text)),
     }
 }
 
@@ -432,20 +424,92 @@ mod tests {
                 _ => panic!("Expected Import command"),
             }
         }
-        // One word is a file name, whatever it is; other types are not
-        // imported and stay a file name too.
-        for (input, file) in [("import otp", "otp"), ("import cards cards.csv", "cards")] {
-            match parse_input(input) {
+        // The other types are not imported: their names are part of the
+        // file's name.
+        match parse_input("import cards cards.csv") {
+            ReplCommand::Import {
+                item_type,
+                file_path,
+            } => {
+                assert_eq!(item_type, ItemType::Credential);
+                assert_eq!(file_path, Some("cards cards.csv".to_string()));
+            }
+            _ => panic!("Expected Import command"),
+        }
+    }
+
+    #[test]
+    fn test_import_otp_without_path() {
+        // The type alone names no file, as in `export otp`.
+        for input in ["import otp", "import totp  "] {
+            assert_eq!(
+                parse_input(input),
+                ReplCommand::Import {
+                    item_type: ItemType::Totp,
+                    file_path: None,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn test_file_argument_is_the_rest_of_the_line() {
+        // Quotes, spaces and `~` reach dispatch as they were typed.
+        for (input, item_type, file) in [
+            (
+                "import otp \"/tmp/my codes/a.csv\"",
+                ItemType::Totp,
+                "\"/tmp/my codes/a.csv\"",
+            ),
+            (
+                "import   ~/My Files/logins.csv ",
+                ItemType::Credential,
+                "~/My Files/logins.csv",
+            ),
+            (
+                "import otp   ~/codes\\ 2026.csv",
+                ItemType::Totp,
+                "~/codes\\ 2026.csv",
+            ),
+        ] {
+            assert_eq!(
+                parse_input(input),
                 ReplCommand::Import {
                     item_type,
-                    file_path,
-                } => {
-                    assert_eq!(item_type, ItemType::Credential);
-                    assert_eq!(file_path, Some(file.to_string()));
-                }
-                _ => panic!("Expected Import command"),
-            }
+                    file_path: Some(file.to_string()),
+                },
+                "{input}"
+            );
         }
+        for (input, item_type, file) in [
+            (
+                "export OTP 'my codes.csv'",
+                ItemType::Totp,
+                "'my codes.csv'",
+            ),
+            (
+                "export my logins.csv",
+                ItemType::Credential,
+                "my logins.csv",
+            ),
+            ("export notes ~/n.csv", ItemType::Note, "~/n.csv"),
+        ] {
+            assert_eq!(
+                parse_input(input),
+                ReplCommand::Export {
+                    item_type,
+                    file_path: Some(file.to_string()),
+                },
+                "{input}"
+            );
+        }
+        assert_eq!(
+            parse_input("export otp"),
+            ReplCommand::Export {
+                item_type: ItemType::Totp,
+                file_path: None,
+            }
+        );
     }
 
     #[test]

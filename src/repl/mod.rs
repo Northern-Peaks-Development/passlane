@@ -20,6 +20,7 @@ use crate::actions::unlock::UnlockAction;
 use crate::actions::vault::{VaultAction, VaultCommand};
 use crate::actions::{Action, ItemType, UnlockingAction};
 use crate::completion_cache;
+use crate::ui::path_input::{PathContext, parse_path};
 use crate::vault_registry;
 
 use commands::{ReplCommand, parse_input};
@@ -236,14 +237,10 @@ fn dispatch(command: ReplCommand) -> Result<(), String> {
             item_type,
             file_path,
         } => {
-            let file_path = match file_path {
-                Some(p) => p,
-                None => {
-                    return Err(
-                        "Usage: import [otp] <file> — a CSV file path is required".to_string()
-                    );
-                }
-            };
+            let file_path = resolve_file_argument(
+                file_path.as_deref(),
+                "Usage: import [otp] <file> — a CSV file path is required",
+            )?;
             let action = ImportCsvAction {
                 file_path,
                 item_type,
@@ -258,12 +255,10 @@ fn dispatch(command: ReplCommand) -> Result<(), String> {
             item_type,
             file_path,
         } => {
-            let file_path = match file_path {
-                Some(p) => p,
-                None => {
-                    return Err("Usage: export [type] <file> — a file path is required".to_string());
-                }
-            };
+            let file_path = resolve_file_argument(
+                file_path.as_deref(),
+                "Usage: export [type] <file> — a file path is required",
+            )?;
             let action = ExportAction {
                 file_path,
                 item_type,
@@ -339,6 +334,26 @@ fn dispatch(command: ReplCommand) -> Result<(), String> {
     Ok(())
 }
 
+/// The file of `import` and `export` as a path. No shell reads a REPL
+/// line, so what a shell does for the same commands is done here: `~` is
+/// the home folder, quotes and `\ ` keep a name with spaces together (an
+/// unquoted space is kept too), and a relative path starts at the current
+/// folder. `usage` is the answer when no file was named.
+fn resolve_file_argument(argument: Option<&str>, usage: &str) -> Result<String, String> {
+    resolve_file_argument_in(argument, usage, &PathContext::current())
+}
+
+fn resolve_file_argument_in(
+    argument: Option<&str>,
+    usage: &str,
+    ctx: &PathContext,
+) -> Result<String, String> {
+    match parse_path(argument.unwrap_or(""), ctx)? {
+        Some(parsed) => Ok(parsed.path.to_string_lossy().into_owned()),
+        None => Err(usage.to_string()),
+    }
+}
+
 fn print_completions_instructions() {
     let instructions = r#"
 Shell completions let you press Tab to auto-complete passlane commands and flags.
@@ -395,5 +410,55 @@ fn print_status() {
             " "
         };
         println!("{} {:<12} {} ({})", marker, vault.name, vault.path, state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn ctx() -> PathContext {
+        PathContext {
+            home: Some(PathBuf::from("/home/alice")),
+            cwd: Some(PathBuf::from("/work")),
+            backslash_escapes: true,
+        }
+    }
+
+    #[test]
+    fn a_file_argument_becomes_the_path_a_shell_would_pass() {
+        for (typed, path) in [
+            ("/tmp/codes.csv", "/tmp/codes.csv"),
+            ("codes.csv", "/work/codes.csv"),
+            ("~/codes.csv", "/home/alice/codes.csv"),
+            ("\"/tmp/my codes/a.csv\"", "/tmp/my codes/a.csv"),
+            ("'~/my codes.csv'", "/home/alice/my codes.csv"),
+            ("/tmp/my\\ codes.csv", "/tmp/my codes.csv"),
+            // A space needs no quoting: the file is the rest of the line.
+            ("/tmp/my codes.csv", "/tmp/my codes.csv"),
+        ] {
+            // Compared as paths: Windows writes them with its own separator.
+            let resolved = resolve_file_argument_in(Some(typed), "usage", &ctx()).unwrap();
+            assert_eq!(Path::new(&resolved), Path::new(path), "{typed}");
+        }
+    }
+
+    #[test]
+    fn no_file_argument_is_answered_with_the_usage() {
+        for typed in [None, Some(""), Some("  "), Some("\"\"")] {
+            assert_eq!(
+                resolve_file_argument_in(typed, "Usage: import", &ctx()),
+                Err("Usage: import".to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn what_is_not_expanded_is_said_instead_of_used_as_a_name() {
+        let error = resolve_file_argument_in(Some("$HOME/codes.csv"), "usage", &ctx()).unwrap_err();
+        assert!(error.contains("'$HOME' is not expanded"), "{error}");
+        let error = resolve_file_argument_in(Some("~bob/codes.csv"), "usage", &ctx()).unwrap_err();
+        assert!(error.contains("'~bob' is not expanded"), "{error}");
     }
 }
