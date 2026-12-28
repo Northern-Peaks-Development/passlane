@@ -7,7 +7,8 @@
 #   tests/windows-keychain/check.sh target/debug/passlane.exe
 #
 # It writes a vault registry of its own, so it refuses to run where there
-# is a ~/.passlane already: it is for a throwaway account.
+# is one already: it is for a throwaway account. (The directory itself
+# may be there: the test suite that runs before it creates it.)
 set -u
 
 passlane=${1:?the passlane binary}
@@ -23,13 +24,13 @@ fail() {
     exit 1
 }
 
-if [ -e "$HOME/.passlane" ]; then
-    echo "$HOME/.passlane exists: this check is for an account without one" >&2
+if [ -e "$HOME/.passlane/vaults.json" ] || [ -e "$HOME/.passlane/.active_vault" ]; then
+    echo "$HOME/.passlane has a vault registry: this check is for an account without one" >&2
     exit 2
 fi
 
 out=$(mktemp)
-mkdir "$HOME/.passlane"
+mkdir -p "$HOME/.passlane"
 # The vault's file is never opened: the lock state is the keychain's.
 printf '[{"name":"%s","path":"C:\\\\lock-check\\\\none.kdbx"}]' "$vault" > "$HOME/.passlane/vaults.json"
 printf '%s' "$vault" > "$HOME/.passlane/.active_vault"
@@ -66,5 +67,5 @@ while [ "$i" -lt "$rounds" ]; do
     grep -q "Vault '$vault' was already locked" "$out" || fail "round $i: the second lock found something to remove"
 done
 
-rm -rf "$HOME/.passlane" "$out"
+rm -f "$HOME/.passlane/vaults.json" "$HOME/.passlane/.active_vault" "$out"
 echo "lock, then the next command: the password was gone in all $rounds rounds"
