@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use csv::{ReaderBuilder, Writer};
-use passlane_core::vault::entities::{Credential, Error, Note, PaymentCard, parse_tags};
+use passlane_core::vault::entities::{Credential, Error, Note, PaymentCard, Totp, parse_tags};
 use percent_encoding::{AsciiSet, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
@@ -49,6 +49,37 @@ pub struct CSVPaymentCard {
 pub struct CSVSecureNote {
     pub title: String,
     pub note: String,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct CSVTotp {
+    pub label: String,
+    pub issuer: String,
+    pub secret: String,
+    pub algorithm: String,
+    pub period: u64,
+    pub digits: u32,
+    /// The entry's URL field, empty when it has none
+    pub website: String,
+}
+
+/// A row of a TOTP import. Only `label` and `secret` are required, so a
+/// file with those two columns imports; the rest take the defaults of
+/// `add -o` (SHA1, 30 seconds, 6 digits) and no website.
+#[derive(Debug, Deserialize)]
+struct CsvTotpImportRow {
+    label: String,
+    secret: String,
+    #[serde(default)]
+    issuer: Option<String>,
+    #[serde(default)]
+    algorithm: Option<String>,
+    #[serde(default)]
+    period: Option<u64>,
+    #[serde(default)]
+    digits: Option<u32>,
+    #[serde(default, alias = "url")]
+    website: Option<String>,
 }
 
 fn home_dir() -> PathBuf {
@@ -230,6 +261,83 @@ pub fn read_from_csv(file_path: &str) -> anyhow::Result<Vec<Credential>> {
     Ok(credentials)
 }
 
+const TOTP_ALGORITHMS: [&str; 3] = ["SHA1", "SHA256", "SHA512"];
+
+/// Read TOTP entries from a CSV file with the columns `label` and
+/// `secret`, and optionally `issuer`, `algorithm`, `period`, `digits` and
+/// `website` (`url` is accepted for it). Every row must give working
+/// codes. A row that gives none ends the import with an error that names
+/// its row number, and nothing is returned: a file is imported whole or
+/// not at all.
+pub fn read_totp_from_csv(file_path: &str) -> anyhow::Result<Vec<Totp>> {
+    let in_file = OpenOptions::new()
+        .read(true)
+        .open(PathBuf::from(file_path))?;
+    let mut reader = ReaderBuilder::new().has_headers(true).from_reader(in_file);
+    let mut totps = Vec::new();
+    for (index, result) in reader.deserialize::<CsvTotpImportRow>().enumerate() {
+        // Row 1 is the header.
+        let row_number = index + 2;
+        let row = result.map_err(|e| anyhow::anyhow!("row {row_number}: {e}"))?;
+        let label = row.label.trim();
+        // Base32 as authenticator apps show it: spaces between groups and
+        // either case.
+        let secret: String = row
+            .secret
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_uppercase();
+        if label.is_empty() && secret.is_empty() {
+            continue;
+        }
+        let fail = |reason: &str| anyhow::anyhow!("row {row_number} (label '{label}'): {reason}");
+        if label.is_empty() {
+            return Err(fail("the label is empty"));
+        }
+        if secret.is_empty() {
+            return Err(fail("the secret is empty"));
+        }
+        let algorithm = row
+            .algorithm
+            .as_deref()
+            .map(str::trim)
+            .filter(|algorithm| !algorithm.is_empty())
+            .unwrap_or("SHA1")
+            .to_uppercase();
+        if !TOTP_ALGORITHMS.contains(&algorithm.as_str()) {
+            return Err(fail(&format!(
+                "the algorithm '{algorithm}' is not one of SHA1, SHA256 and SHA512"
+            )));
+        }
+        let period = row.period.unwrap_or(30);
+        if period == 0 {
+            return Err(fail("the period is 0 seconds"));
+        }
+        let digits = row.digits.unwrap_or(6);
+        let issuer = row.issuer.as_deref().unwrap_or("").trim();
+        let totp = Totp::new(
+            None,
+            &crate::ui::input::format_totp_url(label, &secret, issuer, period, &algorithm, digits),
+            label,
+            issuer,
+            &secret,
+            &algorithm,
+            period,
+            digits,
+            None,
+        )
+        .with_website(row.website.as_deref());
+        // The vault lists an entry only when its otpauth URL gives codes;
+        // one that does not would be saved and never seen again.
+        if let Err(e) = totp.get_code() {
+            return Err(fail(&format!("no code can be generated ({})", e.message)));
+        }
+        totps.push(totp);
+    }
+    Ok(totps)
+}
+
 /// Create (or truncate) a file that will hold sensitive data. On Unix the file
 /// is restricted to owner-only access (0o600), and existing files get their
 /// permissions tightened too, since they are about to receive fresh sensitive
@@ -304,6 +412,26 @@ pub(crate) fn write_payment_cards_to_csv(
     }
     wtr.flush()?;
     Ok(cards.len() as i64)
+}
+
+pub(crate) fn write_totps_to_csv(file_path: &str, totps: &[Totp]) -> Result<i64, Error> {
+    let mut wtr = Writer::from_writer(create_private_file(file_path)?);
+    for totp in totps {
+        wtr.serialize(CSVTotp {
+            label: totp.label().to_string(),
+            issuer: totp.issuer().to_string(),
+            secret: totp.secret().to_string(),
+            algorithm: totp.algorithm().to_string(),
+            period: totp.period(),
+            digits: totp.digits(),
+            // The stored field only: a website read from the issuer or the
+            // label is in those columns already.
+            website: totp.stored_website().unwrap_or("").to_string(),
+        })
+        .map_err(csv_error)?;
+    }
+    wtr.flush()?;
+    Ok(totps.len() as i64)
 }
 
 pub(crate) fn write_secure_notes_to_csv(file_path: &str, notes: &Vec<Note>) -> Result<i64, Error> {
@@ -557,5 +685,152 @@ mod tests {
         assert_eq!(imported[0].username(), "bob");
         // A fresh uuid should have been generated since the guid was unparseable.
         assert_eq!(imported[0].uuid().get_version_num(), 4);
+    }
+
+    fn csv_file(content: &str) -> NamedTempFile {
+        let tmp = NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), content).unwrap();
+        tmp
+    }
+
+    fn totp_fixture(label: &str) -> Totp {
+        Totp::new(
+            None,
+            &crate::ui::input::format_totp_url(
+                label,
+                "JBSWY3DPEHPK3PXP",
+                "GitHub",
+                60,
+                "SHA256",
+                8,
+            ),
+            label,
+            "GitHub",
+            "JBSWY3DPEHPK3PXP",
+            "SHA256",
+            60,
+            8,
+            None,
+        )
+    }
+
+    #[test]
+    fn test_totp_csv_roundtrip_carries_every_field_and_the_website() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_str().unwrap().to_string();
+        let with_site =
+            totp_fixture("GitHub:alice@example.com").with_website(Some("https://github.com/login"));
+        let without_site = totp_fixture("Other, Inc:bob");
+        let count = write_totps_to_csv(&path, &[with_site.clone(), without_site]).unwrap();
+        assert_eq!(count, 2);
+
+        let imported = read_totp_from_csv(&path).unwrap();
+        assert_eq!(imported.len(), 2);
+        let first = &imported[0];
+        assert_eq!(first.label(), "GitHub:alice@example.com");
+        assert_eq!(first.issuer(), "GitHub");
+        assert_eq!(first.secret(), "JBSWY3DPEHPK3PXP");
+        assert_eq!(first.algorithm(), "SHA256");
+        assert_eq!(first.period(), 60);
+        assert_eq!(first.digits(), 8);
+        assert_eq!(first.stored_website(), Some("https://github.com/login"));
+        // The same otpauth URL, so the same codes.
+        assert_eq!(first.url(), with_site.url());
+        assert_eq!(imported[1].label(), "Other, Inc:bob");
+        assert_eq!(imported[1].stored_website(), None);
+    }
+
+    #[test]
+    fn test_totp_csv_export_does_not_store_a_derived_website() {
+        // The issuer is a host name, so the summary shows a website, but
+        // the entry's URL field is empty and stays empty in the file.
+        let totp = Totp::new(
+            None,
+            "otpauth://totp/alice?secret=JBSWY3DPEHPK3PXP&issuer=github.com",
+            "alice",
+            "github.com",
+            "JBSWY3DPEHPK3PXP",
+            "SHA1",
+            30,
+            6,
+            None,
+        );
+        assert_eq!(totp.website().as_deref(), Some("github.com"));
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_str().unwrap().to_string();
+        write_totps_to_csv(&path, &[totp]).unwrap();
+        let imported = read_totp_from_csv(&path).unwrap();
+        assert_eq!(imported[0].stored_website(), None);
+        assert_eq!(imported[0].website().as_deref(), Some("github.com"));
+    }
+
+    #[test]
+    fn test_totp_csv_import_without_the_optional_columns() {
+        // A file without a website column (and without the other optional
+        // ones) imports, with the defaults of `add -o`.
+        let tmp = csv_file("label,secret\nGitHub:alice,jbsw y3dp ehpk 3pxp\n,\n");
+        let imported = read_totp_from_csv(tmp.path().to_str().unwrap()).unwrap();
+        assert_eq!(imported.len(), 1, "the empty row is skipped");
+        let totp = &imported[0];
+        assert_eq!(totp.label(), "GitHub:alice");
+        assert_eq!(totp.issuer(), "");
+        assert_eq!(totp.secret(), "JBSWY3DPEHPK3PXP");
+        assert_eq!(totp.algorithm(), "SHA1");
+        assert_eq!(totp.period(), 30);
+        assert_eq!(totp.digits(), 6);
+        assert_eq!(totp.stored_website(), None);
+        assert_eq!(totp.get_code().unwrap().value.len(), 6);
+    }
+
+    #[test]
+    fn test_totp_csv_import_accepts_a_url_column_and_empty_optional_cells() {
+        let tmp = csv_file(
+            "issuer,label,secret,algorithm,period,digits,url\n\
+             Shop,Shop:alice,JBSWY3DPEHPK3PXP,,,,shop.example\n\
+             Bank,Bank:bob,JBSWY3DPEHPK3PXP,sha512,45,8,\n",
+        );
+        let imported = read_totp_from_csv(tmp.path().to_str().unwrap()).unwrap();
+        assert_eq!(imported.len(), 2);
+        assert_eq!(imported[0].stored_website(), Some("shop.example"));
+        assert_eq!(imported[0].algorithm(), "SHA1");
+        assert_eq!(imported[0].period(), 30);
+        assert_eq!(imported[1].stored_website(), None);
+        assert_eq!(imported[1].algorithm(), "SHA512");
+        assert_eq!(imported[1].period(), 45);
+        assert_eq!(imported[1].digits(), 8);
+    }
+
+    #[test]
+    fn test_totp_csv_import_refuses_a_row_that_gives_no_codes() {
+        for (rows, expected) in [
+            (
+                "ok:a,JBSWY3DPEHPK3PXP,SHA1,30\nbad:b,,SHA1,30\n",
+                "row 3 (label 'bad:b'): the secret is empty",
+            ),
+            (
+                ",JBSWY3DPEHPK3PXP,SHA1,30\n",
+                "row 2 (label ''): the label is empty",
+            ),
+            (
+                "bad:b,JBSWY3DPEHPK3PXP,MD5,30\n",
+                "the algorithm 'MD5' is not one of",
+            ),
+            ("bad:b,JBSWY3DPEHPK3PXP,SHA1,0\n", "the period is 0 seconds"),
+            (
+                "bad:b,not-base32!,SHA1,30\n",
+                "row 2 (label 'bad:b'): no code can be generated",
+            ),
+            ("bad:b,JBSWY3DPEHPK3PXP,SHA1,soon\n", "row 2: "),
+        ] {
+            let tmp = csv_file(&format!("label,secret,algorithm,period\n{rows}"));
+            let error = match read_totp_from_csv(tmp.path().to_str().unwrap()) {
+                Ok(totps) => panic!("{rows:?} imported {} entries", totps.len()),
+                Err(e) => e.to_string(),
+            };
+            assert!(error.contains(expected), "{rows:?}: {error}");
+        }
+        // A credentials file is not a TOTP file.
+        let tmp = csv_file("username,password,title\nalice,pw,github.com\n");
+        assert!(read_totp_from_csv(tmp.path().to_str().unwrap()).is_err());
     }
 }

@@ -135,7 +135,7 @@ Rules:
   policy — check with a plain `list` run that `agent: ask` actually shows.
 
 - **TOTP / payment cards:** interactive `add -o` / `add -p` via expect (same pattern as
-  above; TOTP asks label → issuer → secret → defaults-confirm, cards ask name → color →
+  above; TOTP asks label → issuer → website (optional, Enter skips) → secret → defaults-confirm, cards ask name → color →
   number → holder → month → year → cvv → address).
 - **Notes via `add -n` don't work under a pty** — the multiline editor only ends on
   EOF, which neither `script` nor expect forwards cleanly. Verify note behavior with

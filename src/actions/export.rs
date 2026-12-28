@@ -5,7 +5,7 @@ use std::io::IsTerminal;
 use crate::actions::{ItemType, UnlockingAction};
 use crate::agent::{RevealContext, RevealDecision, decide};
 use crate::store;
-use passlane_core::vault::entities::{AgentPolicy, Credential, Error, Note, PaymentCard};
+use passlane_core::vault::entities::{AgentPolicy, Credential, Error, Note, PaymentCard, Totp};
 use passlane_core::vault::vault_trait::Vault;
 
 pub struct ExportAction {
@@ -175,7 +175,34 @@ impl ExportAction {
             };
             store::write_secure_notes_to_csv(&self.file_path, &exported)
         } else {
-            Ok(0)
+            let totps = vault.find_totp(None);
+            let restricted_count =
+                restricted(&totps.iter().map(|t| t.agent_policy()).collect::<Vec<_>>());
+            let include = if prompt_for_inclusion {
+                confirm_include_restricted(restricted_count)
+            } else {
+                false
+            };
+            crate::agent::log_bulk_ask_requests_with(
+                approval_log,
+                totps
+                    .iter()
+                    .map(|t| (t.label().to_string(), t.agent_policy())),
+                "secret",
+                include,
+            );
+            let exported: Vec<Totp> = if include {
+                totps
+            } else {
+                skip_notice(restricted_count);
+                totps
+                    .into_iter()
+                    .filter(|t| {
+                        decide(t.agent_policy(), RevealContext::Agent) == RevealDecision::Reveal
+                    })
+                    .collect()
+            };
+            store::write_totps_to_csv(&self.file_path, &exported)
         }
     }
 }
@@ -183,12 +210,12 @@ impl ExportAction {
 impl UnlockingAction for ExportAction {
     fn run_with_vault(&self, vault: &mut Box<dyn Vault>) -> Result<Option<String>, Error> {
         let count = self.export_csv(vault)?;
-        // Payment and note exports write the file even when empty; credential
-        // exports return early without touching the file when there are none.
+        // Payment, note and TOTP exports write the file even when empty;
+        // credential exports return early without touching the file when
+        // there are none.
         let file_written = match self.item_type {
             ItemType::Credential => count > 0,
-            ItemType::Payment | ItemType::Note => true,
-            ItemType::Totp => false,
+            ItemType::Payment | ItemType::Note | ItemType::Totp => true,
         };
         if file_written {
             eprintln!(
@@ -208,8 +235,10 @@ mod tests {
 
     /// A vault stub returning fixed entries, so the export filtering is
     /// testable without a kdbx file.
+    #[derive(Default)]
     struct StubVault {
         credentials: Vec<Credential>,
+        totps: Vec<Totp>,
     }
 
     impl PasswordVault for StubVault {
@@ -265,7 +294,7 @@ mod tests {
 
     impl TotpVault for StubVault {
         fn find_totp(&self, _: Option<&str>) -> Vec<passlane_core::vault::entities::Totp> {
-            Vec::new()
+            self.totps.clone()
         }
         fn save_totp(&mut self, _: &passlane_core::vault::entities::Totp) -> Result<(), Error> {
             Ok(())
@@ -329,6 +358,7 @@ mod tests {
         // leave the old secrets readable.
         let mut vault: Box<dyn Vault> = Box::new(StubVault {
             credentials: vec![cred("root", None)],
+            ..StubVault::default()
         });
         export_with_temp_log(&export_action(path.to_str().unwrap()), &mut vault)
             .0
@@ -350,6 +380,7 @@ mod tests {
                 cred("root", None),
                 cred("stripe", Some("ask")),
             ],
+            ..StubVault::default()
         });
         let (count, log_dir) =
             export_with_temp_log(&export_action(path.to_str().unwrap()), &mut vault);
@@ -362,5 +393,66 @@ mod tests {
         assert!(content.contains("github.com"));
         assert!(!content.contains("stripe"));
         assert!(!content.contains(",root,"));
+    }
+
+    fn totp(label: &str, policy: AgentPolicy) -> Totp {
+        Totp::new(
+            None,
+            "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP",
+            label,
+            "Issuer",
+            "JBSWY3DPEHPK3PXP",
+            "SHA1",
+            30,
+            6,
+            None,
+        )
+        .with_agent_policy(policy)
+    }
+
+    #[test]
+    fn totp_export_carries_the_website_and_filters_to_allowed_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("codes.csv");
+        let mut vault: Box<dyn Vault> = Box::new(StubVault {
+            totps: vec![
+                totp("open:alice", AgentPolicy::Allow).with_website(Some("https://open.example")),
+                totp("bare:bob", AgentPolicy::Allow),
+                totp("closed:carol", AgentPolicy::Never)
+                    .with_website(Some("https://closed.example")),
+                totp("asked:dave", AgentPolicy::Ask),
+            ],
+            ..StubVault::default()
+        });
+        let action = ExportAction {
+            file_path: path.to_str().unwrap().to_string(),
+            item_type: ItemType::Totp,
+        };
+        let (count, log_dir) = export_with_temp_log(&action, &mut vault);
+        assert_eq!(count.unwrap(), 2);
+        let content = std::fs::read_to_string(&path).unwrap();
+        let mut lines = content.lines();
+        assert_eq!(
+            lines.next(),
+            Some("label,issuer,secret,algorithm,period,digits,website")
+        );
+        assert_eq!(
+            lines.next(),
+            Some("open:alice,Issuer,JBSWY3DPEHPK3PXP,SHA1,30,6,https://open.example")
+        );
+        assert_eq!(
+            lines.next(),
+            Some("bare:bob,Issuer,JBSWY3DPEHPK3PXP,SHA1,30,6,")
+        );
+        assert_eq!(lines.next(), None, "restricted entries are left out");
+        let logged =
+            std::fs::read_to_string(log_dir.unwrap().path().join("approvals.log")).unwrap();
+        assert!(logged.contains("\"entry\":\"asked:dave\""));
+
+        // What was exported imports again, website included.
+        let imported = crate::store::read_totp_from_csv(path.to_str().unwrap()).unwrap();
+        assert_eq!(imported.len(), 2);
+        assert_eq!(imported[0].stored_website(), Some("https://open.example"));
+        assert_eq!(imported[1].stored_website(), None);
     }
 }

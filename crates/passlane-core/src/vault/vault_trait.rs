@@ -40,6 +40,16 @@ pub trait TotpVault {
 
     fn save_totp(&mut self, totp: &Totp) -> Result<(), Error>;
 
+    /// Save several entries (an import). The default saves them one by
+    /// one; a vault whose save is expensive, or needs an approval, saves
+    /// once.
+    fn save_totps(&mut self, totps: &[Totp]) -> Result<(), Error> {
+        for totp in totps {
+            self.save_totp(totp)?;
+        }
+        Ok(())
+    }
+
     fn delete_totp(&mut self, uuid: &Uuid) -> Result<(), Error>;
 
     fn update_totp(&mut self, totp: Totp) -> Result<(), Error>;

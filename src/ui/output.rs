@@ -292,6 +292,14 @@ pub(crate) fn show_note(note: &Note) {
     println!("---------------------------");
 }
 
+/// The website column of the TOTP table: the entry's website, cut to the
+/// width a credential's URL gets, and empty when the entry names none.
+fn totp_website_cell(totp: &Totp) -> String {
+    totp.website()
+        .map(|website| website.chars().take(40).collect())
+        .unwrap_or_default()
+}
+
 pub(crate) fn show_totp_table(totps: &[Totp], plain: bool) {
     let mut table = Table::new();
     apply_plain(&mut table, plain);
@@ -300,6 +308,7 @@ pub(crate) fn show_totp_table(totps: &[Totp], plain: bool) {
             header_cell("".to_string()),
             header_cell("Label".to_string()),
             header_cell("Issuer".to_string()),
+            header_cell("Website".to_string()),
             header_cell("Modified".to_string()),
         ]
         .into_iter()
@@ -310,6 +319,7 @@ pub(crate) fn show_totp_table(totps: &[Totp], plain: bool) {
             coloured(Cell::new(index.to_string()), Color::Yellow),
             Cell::new(totp.label().to_string()),
             Cell::new(totp.issuer().to_string()),
+            Cell::new(totp_website_cell(totp)),
             Cell::new(totp.last_modified().format("%d.%m.%Y %H:%M").to_string()),
         ]);
     }

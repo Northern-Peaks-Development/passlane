@@ -232,14 +232,22 @@ fn dispatch(command: ReplCommand) -> Result<(), String> {
             println!("{}", password);
             println!("Password copied to clipboard.");
         }
-        ReplCommand::Import { file_path } => {
+        ReplCommand::Import {
+            item_type,
+            file_path,
+        } => {
             let file_path = match file_path {
                 Some(p) => p,
                 None => {
-                    return Err("Usage: import <file> — a CSV file path is required".to_string());
+                    return Err(
+                        "Usage: import [otp] <file> — a CSV file path is required".to_string()
+                    );
                 }
             };
-            let action = ImportCsvAction { file_path };
+            let action = ImportCsvAction {
+                file_path,
+                item_type,
+            };
             match action.execute() {
                 Ok(Some(msg)) => println!("{}", msg),
                 Ok(None) => {}

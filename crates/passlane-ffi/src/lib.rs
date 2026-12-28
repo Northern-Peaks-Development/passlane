@@ -172,6 +172,18 @@ pub struct EntrySummary {
     /// The credential's URL; `None` for the other entry kinds.
     pub url: Option<String>,
     pub item_type: ItemType,
+    /// The website a TOTP entry's codes are for; `None` for the other
+    /// entry kinds, and for a TOTP entry that names none. It is the
+    /// entry's URL field as the user stored it (`https://github.com/login`
+    /// or a bare `github.com`), else a host name in lower case taken from
+    /// the issuer or from the label's part before `:` when that is a host
+    /// name (core's `Totp::website`).
+    ///
+    /// Added after the first release of this record (passlane#172), with a
+    /// default: generated code that builds an `EntrySummary` without it
+    /// still compiles.
+    #[uniffi(default = None)]
+    pub website: Option<String>,
 }
 
 /// A TOTP code pair for rendering the countdown ring and the two-window
@@ -354,7 +366,7 @@ impl PasslaneVault {
 
     /// Search the vault, with the CLI's matching semantics: a
     /// case-insensitive substring match — credentials over title, URL,
-    /// username and tags, TOTP entries over label and issuer, notes over
+    /// username and tags, TOTP entries over label, issuer and website, notes over
     /// title, payment cards over name. An empty query matches everything,
     /// like the CLI's list commands.
     ///
@@ -477,6 +489,7 @@ fn search_entries(
                 username: summary_username(c.username()),
                 url: c.url().map(str::to_string),
                 item_type,
+                website: None,
             })
             .collect(),
         ItemType::Payment => vault
@@ -489,6 +502,7 @@ fn search_entries(
                 username: None,
                 url: None,
                 item_type,
+                website: None,
             })
             .collect(),
         ItemType::Note => vault
@@ -501,6 +515,7 @@ fn search_entries(
                 username: None,
                 url: None,
                 item_type,
+                website: None,
             })
             .collect(),
         ItemType::Totp => vault
@@ -512,6 +527,7 @@ fn search_entries(
                 username: None,
                 url: None,
                 item_type,
+                website: t.website(),
             })
             .collect(),
     };
