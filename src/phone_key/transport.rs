@@ -174,8 +174,8 @@ pub(crate) struct Shown<'a> {
 
 /// The approval block of an interactive run, as text: what
 /// [`RealTerminal::show`] prints around the QR code, in this order. One
-/// layout for the three approvals a phone-held key gives — open, save and
-/// create the key.
+/// layout for the approvals a phone-held key gives — open, save, create
+/// the key and remove the key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ApprovalBlock {
     /// "Approve on your phone: open vault 'work'" — the one emphasised

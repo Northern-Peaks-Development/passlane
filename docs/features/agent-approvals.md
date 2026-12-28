@@ -256,9 +256,9 @@ timely decision; replays are refused exactly once.
 (0600). One line per event:
 
 - `request` — an `ask` reveal was attempted (in either context), or a
-  vault's phone-held key was asked to open or save the vault or to create
-  the key (`policy` is `phone-key`, `field` is `unlock`, `save` or
-  `enroll_key`, and there is no entry); carries the vault, entry title,
+  vault's phone-held key was asked to open or save the vault, to create
+  the key or to remove it (`policy` is `phone-key`, `field` is `unlock`,
+  `save`, `enroll_key` or `remove_key`, and there is no entry); carries the vault, entry title,
   field, the requester (the name this computer declares, `<user> on
   <host>` unless `PASSLANE_COMPUTER_NAME` sets another), and the
   protocol approval request body.
