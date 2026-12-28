@@ -399,7 +399,7 @@ pub(crate) fn absolutize(path: &str) -> String {
     let trimmed = path.trim();
     let expanded = if trimmed == "~" {
         dirs::home_dir().map(|h| h.to_string_lossy().to_string())
-    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+    } else if let Some(rest) = strip_home_prefix(trimmed) {
         dirs::home_dir().map(|h| h.join(rest).to_string_lossy().to_string())
     } else {
         None
@@ -411,6 +411,30 @@ pub(crate) fn absolutize(path: &str) -> String {
         std::env::current_dir()
             .map(|cwd| cwd.join(&candidate).to_string_lossy().to_string())
             .unwrap_or(candidate)
+    }
+}
+
+/// What follows a leading `~/`; on Windows `~\` is the same thing.
+fn strip_home_prefix(path: &str) -> Option<&str> {
+    path.strip_prefix("~/").or_else(|| {
+        if cfg!(windows) {
+            path.strip_prefix("~\\")
+        } else {
+            None
+        }
+    })
+}
+
+/// A Unix-style absolute path of a test fixture as an absolute path of
+/// the platform the tests run on: Windows has no absolute path without a
+/// drive, and the registry refuses a relative one.
+#[cfg(test)]
+pub(crate) fn platform_absolute(path: &str) -> String {
+    assert!(path.starts_with('/'), "{path}");
+    if cfg!(windows) {
+        format!("C:{path}")
+    } else {
+        path.to_string()
     }
 }
 
@@ -837,10 +861,20 @@ mod tests {
     fn sample_vault(name: &str) -> VaultConfig {
         VaultConfig {
             name: name.to_string(),
-            path: format!("/tmp/{}.kdbx", name),
+            path: platform_absolute(&format!("/tmp/{}.kdbx", name)),
             keyfile: None,
             hwkey: None,
             phone_key: None,
+        }
+    }
+
+    /// A registry file written by hand, with its Unix-style fixture paths
+    /// made absolute for this platform ([`platform_absolute`]).
+    fn registry_json(json: &str) -> String {
+        if cfg!(windows) {
+            json.replace(r#""path":"/"#, r#""path":"C:/"#)
+        } else {
+            json.to_string()
         }
     }
 
@@ -856,8 +890,8 @@ mod tests {
             sample_vault("personal"),
             VaultConfig {
                 name: "work".to_string(),
-                path: "/vaults/work.kdbx".to_string(),
-                keyfile: Some("/vaults/key".to_string()),
+                path: platform_absolute("/vaults/work.kdbx"),
+                keyfile: Some(platform_absolute("/vaults/key")),
                 hwkey: Some(HwKeyConfig {
                     slot: 2,
                     serial: Some(42),
@@ -887,7 +921,7 @@ mod tests {
         // completion-cache filenames.
         std::fs::write(
             &path,
-            r#"{"version":1,"vaults":[{"name":"../evil","path":"/x.kdbx"}]}"#,
+            &registry_json(r#"{"version":1,"vaults":[{"name":"../evil","path":"/x.kdbx"}]}"#),
         )
         .unwrap();
         let err = load_from(dir.path()).unwrap_err();
@@ -896,7 +930,7 @@ mod tests {
         // Duplicate names.
         std::fs::write(
             &path,
-            r#"{"version":1,"vaults":[{"name":"a","path":"/a.kdbx"},{"name":"a","path":"/b.kdbx"}]}"#,
+            &registry_json(r#"{"version":1,"vaults":[{"name":"a","path":"/a.kdbx"},{"name":"a","path":"/b.kdbx"}]}"#),
         )
         .unwrap();
         let err = load_from(dir.path()).unwrap_err();
@@ -914,7 +948,7 @@ mod tests {
         // Empty keyfile string.
         std::fs::write(
             &path,
-            r#"{"version":1,"vaults":[{"name":"a","path":"/a.kdbx","keyfile":""}]}"#,
+            &registry_json(r#"{"version":1,"vaults":[{"name":"a","path":"/a.kdbx","keyfile":""}]}"#),
         )
         .unwrap();
         let err = load_from(dir.path()).unwrap_err();
@@ -923,7 +957,7 @@ mod tests {
         // Hardware key slot outside 1..=2.
         std::fs::write(
             &path,
-            r#"{"version":1,"vaults":[{"name":"a","path":"/a.kdbx","hwkey":{"slot":7}}]}"#,
+            &registry_json(r#"{"version":1,"vaults":[{"name":"a","path":"/a.kdbx","hwkey":{"slot":7}}]}"#),
         )
         .unwrap();
         let err = load_from(dir.path()).unwrap_err();
@@ -932,7 +966,7 @@ mod tests {
         // A phone-held key holder that is not a key id.
         std::fs::write(
             &path,
-            r#"{"version":1,"vaults":[{"name":"a","path":"/a.kdbx","phone_key":{"holder_kid":"my phone"}}]}"#,
+            &registry_json(r#"{"version":1,"vaults":[{"name":"a","path":"/a.kdbx","phone_key":{"holder_kid":"my phone"}}]}"#),
         )
         .unwrap();
         let err = load_from(dir.path()).unwrap_err();
@@ -944,7 +978,7 @@ mod tests {
         );
         std::fs::write(
             &path,
-            r#"{"version":1,"vaults":[{"name":"a","path":"/a.kdbx","phone_key":{"holder_kid":"ABCDEF0123456789"}}]}"#,
+            &registry_json(r#"{"version":1,"vaults":[{"name":"a","path":"/a.kdbx","phone_key":{"holder_kid":"ABCDEF0123456789"}}]}"#),
         )
         .unwrap();
         let err = load_from(dir.path()).unwrap_err();
@@ -953,7 +987,7 @@ mod tests {
         // Both challenge-response factors at once: one KDBX slot.
         std::fs::write(
             &path,
-            r#"{"version":1,"vaults":[{"name":"a","path":"/a.kdbx","hwkey":{"slot":1},"phone_key":{"holder_kid":"0123456789abcdef"}}]}"#,
+            &registry_json(r#"{"version":1,"vaults":[{"name":"a","path":"/a.kdbx","hwkey":{"slot":1},"phone_key":{"holder_kid":"0123456789abcdef"}}]}"#),
         )
         .unwrap();
         let err = load_from(dir.path()).unwrap_err();
@@ -974,7 +1008,7 @@ mod tests {
         assert!(err.message.contains("must be absolute"), "{}", err.message);
         std::fs::write(
             &path,
-            r#"{"version":1,"vaults":[{"name":"a","path":"/a.kdbx","keyfile":"keys/keyfile"}]}"#,
+            &registry_json(r#"{"version":1,"vaults":[{"name":"a","path":"/a.kdbx","keyfile":"keys/keyfile"}]}"#),
         )
         .unwrap();
         let err = load_from(dir.path()).unwrap_err();
@@ -1241,7 +1275,7 @@ mod tests {
         write(
             dir.path(),
             REGISTRY_FILENAME,
-            r#"{"version":1,"vaults":[{"name":"a","path":"/a.kdbx","hwkey":{"slot":2,"serial":7}}]}"#,
+            &registry_json(r#"{"version":1,"vaults":[{"name":"a","path":"/a.kdbx","hwkey":{"slot":2,"serial":7}}]}"#),
         );
         let vaults = load_from(dir.path()).unwrap();
         assert_eq!(vaults.len(), 1);
@@ -1272,18 +1306,18 @@ mod tests {
     #[test]
     fn migrate_full_legacy_config() {
         let dir = tempdir().unwrap();
-        write(dir.path(), ".vault_path", "/old/store.kdbx\n");
-        write(dir.path(), ".keyfile_path", "/old/keyfile\n");
+        write(dir.path(), ".vault_path", &format!("{}\n", platform_absolute("/old/store.kdbx")));
+        write(dir.path(), ".keyfile_path", &format!("{}\n", platform_absolute("/old/keyfile")));
         write(dir.path(), ".hwkey", "slot=2\nserial=12345678\n");
-        write(dir.path(), ".totp_vault_path", "/old/totp.kdbx\n");
+        write(dir.path(), ".totp_vault_path", &format!("{}\n", platform_absolute("/old/totp.kdbx")));
 
         let names = migrate_files_from(dir.path()).unwrap().unwrap();
         assert_eq!(names, vec!["default", "totp"]);
 
         let vaults = load_from(dir.path()).unwrap();
         let main = find(&vaults, "default").unwrap();
-        assert_eq!(main.path, "/old/store.kdbx");
-        assert_eq!(main.keyfile.as_deref(), Some("/old/keyfile"));
+        assert_eq!(main.path, platform_absolute("/old/store.kdbx"));
+        assert_eq!(main.keyfile, Some(platform_absolute("/old/keyfile")));
         assert_eq!(
             main.hwkey,
             Some(HwKeyConfig {
@@ -1292,7 +1326,7 @@ mod tests {
             })
         );
         let totp = find(&vaults, "totp").unwrap();
-        assert_eq!(totp.path, "/old/totp.kdbx");
+        assert_eq!(totp.path, platform_absolute("/old/totp.kdbx"));
         assert_eq!(get_active_from(dir.path()), Some("default".to_string()));
 
         for file in LEGACY_CONFIG_FILES {
@@ -1303,7 +1337,7 @@ mod tests {
     #[test]
     fn migrate_totp_only_config() {
         let dir = tempdir().unwrap();
-        write(dir.path(), ".totp_vault_path", "/old/totp.kdbx\n");
+        write(dir.path(), ".totp_vault_path", &format!("{}\n", platform_absolute("/old/totp.kdbx")));
         let names = migrate_files_from(dir.path()).unwrap().unwrap();
         assert_eq!(names, vec!["totp"]);
         assert_eq!(get_active_from(dir.path()), Some("totp".to_string()));
@@ -1317,7 +1351,7 @@ mod tests {
         assert!(!registry_path(dir.path()).exists());
 
         // Registry already present: never touch anything.
-        write(dir.path(), ".vault_path", "/old/store.kdbx\n");
+        write(dir.path(), ".vault_path", &format!("{}\n", platform_absolute("/old/store.kdbx")));
         add_vault_to(dir.path(), sample_vault("mine")).unwrap();
         assert!(migrate_files_from(dir.path()).unwrap().is_none());
         assert!(dir.path().join(".vault_path").exists());
@@ -1328,13 +1362,13 @@ mod tests {
         let dir = tempdir().unwrap();
         // A keyfile config without a vault path still migrates the main vault
         // with the default store.kdbx location.
-        write(dir.path(), ".keyfile_path", "/old/keyfile\n");
+        write(dir.path(), ".keyfile_path", &format!("{}\n", platform_absolute("/old/keyfile")));
         let names = migrate_files_from(dir.path()).unwrap().unwrap();
         assert_eq!(names, vec!["default"]);
         let vaults = load_from(dir.path()).unwrap();
         let main = find(&vaults, "default").unwrap();
         assert!(main.path.ends_with("store.kdbx"));
-        assert_eq!(main.keyfile.as_deref(), Some("/old/keyfile"));
+        assert_eq!(main.keyfile, Some(platform_absolute("/old/keyfile")));
     }
 
     #[test]
@@ -1344,11 +1378,18 @@ mod tests {
             Path::new(&absolutize("vaults/x.kdbx")),
             cwd.join("vaults/x.kdbx")
         );
-        assert_eq!(absolutize("/abs/store.kdbx"), "/abs/store.kdbx");
+        let absolute = platform_absolute("/abs/store.kdbx");
+        assert_eq!(absolutize(&absolute), absolute);
         let home = dirs::home_dir().unwrap();
         assert_eq!(
             Path::new(&absolutize("~/store.kdbx")),
             home.join("store.kdbx")
+        );
+        // Windows spells the same thing with its own separator; elsewhere
+        // a backslash is part of a name.
+        assert_eq!(
+            Path::new(&absolutize("~\\store.kdbx")) == home.join("store.kdbx"),
+            cfg!(windows)
         );
     }
 
@@ -1394,7 +1435,7 @@ mod tests {
     #[test]
     fn migrate_makes_relative_keyfile_absolute() {
         let dir = tempdir().unwrap();
-        write(dir.path(), ".vault_path", "/old/store.kdbx\n");
+        write(dir.path(), ".vault_path", &format!("{}\n", platform_absolute("/old/store.kdbx")));
         write(dir.path(), ".keyfile_path", "keys/keyfile\n");
         migrate_files_from(dir.path()).unwrap();
         let vaults = load_from(dir.path()).unwrap();
@@ -1419,7 +1460,7 @@ mod tests {
     fn migrate_fails_hard_on_unreadable_hwkey_config() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempdir().unwrap();
-        write(dir.path(), ".vault_path", "/old/store.kdbx\n");
+        write(dir.path(), ".vault_path", &format!("{}\n", platform_absolute("/old/store.kdbx")));
         let hwkey = dir.path().join(".hwkey");
         std::fs::write(&hwkey, "slot=2\n").unwrap();
         std::fs::set_permissions(&hwkey, std::fs::Permissions::from_mode(0o000)).unwrap();
