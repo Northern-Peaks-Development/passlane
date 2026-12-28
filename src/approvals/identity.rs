@@ -227,6 +227,19 @@ fn read_file(path: &Path) -> Result<OnDisk, String> {
     }
 }
 
+/// The identity's public encryption key as the file names it, without
+/// the private keys being needed: `None` when there is no identity yet.
+/// Nothing is created or moved, and the keychain is not read.
+pub(crate) fn public_encryption_key(dir: &Path) -> Result<Option<Vec<u8>>, String> {
+    match read_file(&dir.join(IDENTITY_FILENAME))? {
+        OnDisk::Nothing => Ok(None),
+        OnDisk::Private(keys) => Ok(Some(keys.encryption_public().to_vec())),
+        OnDisk::Public(public) => passlane_approval::encoding::hex_decode(&public.enc_pub)
+            .map(Some)
+            .map_err(|e| format!("{IDENTITY_FILENAME} does not hold a public key: {e}")),
+    }
+}
+
 fn public_file(keys: &IdentityKeys) -> PublicFile {
     PublicFile {
         store: "keychain".into(),

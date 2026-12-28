@@ -240,7 +240,10 @@ links — one QR per entry would be approval fatigue; the emission rate
 limiting hook (SPEC §4) belongs to the session agent (passlane#54).
 
 `passlane approvals list` / `pending` / `rename <old> <new>` /
-`remove <label>` manage the pins and show what is awaiting an answer. Requests expire with their envelope
+`remove <label>` manage the pins and show what is awaiting an answer;
+`list` ends with `This computer: <name> (key id …)`, the name and the
+short key id the Passlane app lists this computer with
+([phone-held-key.md](phone-held-key.md#this-computers-name-and-key-id-passlane162)). Requests expire with their envelope
 (a few minutes; enroll/save ceremonies carry a longer TTL); expired
 requests are pruned automatically. An answer the owner made in time is
 still redeemable after the request expired — up to twice the request's
@@ -256,7 +259,9 @@ timely decision; replays are refused exactly once.
   vault's phone-held key was asked to open or save the vault or to create
   the key (`policy` is `phone-key`, `field` is `unlock`, `save` or
   `enroll_key`, and there is no entry); carries the vault, entry title,
-  field, the requester, and the protocol approval request body.
+  field, the requester (the name this computer declares, `<user> on
+  <host>` unless `PASSLANE_COMPUTER_NAME` sets another), and the
+  protocol approval request body.
 - `decision` — how a request ended, with the request's `id`. `decision`
   is one of:
   - `approved` — the owner approved, on the phone, on the approval page

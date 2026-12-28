@@ -24,6 +24,8 @@ Confirmation code: 123456-789012 — the app must show the same code …
 > Paste the pairing response the app produced (leave empty to cancel) [input is not shown]:
 Received 1068 characters.
 > Mutual confirmation code: 987654-321098 — does the app show the same code? Yes
+This computer: ada on Ada’s MacBook Pro (key id 2383a4c0)
+The app lists this computer under that name, with the same key id.
 
 Approve on your phone: create the key for vault 'work'
 
@@ -533,6 +535,46 @@ and the pairing codes do not cover the name.
 Names are unique, not empty, and one line of text. `approvals enroll`
 refuses the name of a paired phone; enrolling the page again under its
 own label replaces its pin, as before.
+
+## This computer's name and key id (passlane#162)
+
+The app lists every computer it is paired with: a name, the day it was
+paired, and the first 8 characters of the computer's key id.
+
+- **The name** is the one this computer declares when it pairs:
+  `<user> on <host>`, for example `ada on Ada’s MacBook Pro`. The host is
+  the computer's name where the system has one (macOS: Settings › General
+  › About › Name), else the host name without its domain (`ada on
+  build-7`). Two computers of one person therefore have different
+  names. An approval request names the asking computer in the same way.
+- **`--name <NAME>`** sets the whole name for the phone a command pairs:
+  `approvals pair`, and the pairing inside `hwkey add --phone`,
+  `vault add` and `init`. **`PASSLANE_COMPUTER_NAME`** sets it for every
+  command of a shell, pairing and approval requests alike; the option
+  comes first, and an empty value counts as not set. A name is one line
+  of at most 64 characters.
+- **A computer that is already paired keeps its name on the phone.** The
+  phone stores the name at pairing and is not told about a later change,
+  so a computer paired by an earlier passlane is still listed under the
+  user name alone. Rename it in the app, in the list of paired computers
+  under Phone Key. The new name is the phone's own; nothing changes on
+  this computer.
+- **The key id** tells two computers apart whatever they are called.
+  `passlane approvals list` ends with this computer's own line, and a
+  finished pairing prints the same line:
+
+  ```
+  $ passlane approvals list
+  Pinned approvers:
+    iPhone (paired 2026-12-28 17:52 UTC)
+  This computer: ada on Ada’s MacBook Pro (key id 2383a4c0)
+  ```
+
+  The 8 characters are the ones the app shows beside this computer, so
+  the two can be compared. The name on that line is the one this
+  computer declares now, which a phone paired earlier may not have. A
+  computer that has never paired or asked for an approval has no
+  identity yet, and no such line.
 
 ## The approval page holds no vault key (passlane#149)
 

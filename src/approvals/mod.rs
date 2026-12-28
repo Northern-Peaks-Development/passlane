@@ -32,6 +32,7 @@
 //! request's [`KeyCustody`]; it is erased when the answer is redeemed, or
 //! when the request's redemption deadline passes.
 
+pub mod computer;
 pub mod cose;
 pub mod display;
 pub(crate) mod identity;
@@ -130,6 +131,17 @@ pub(crate) fn nonce_store_path(dir: &std::path::Path) -> PathBuf {
 pub fn load_identity(dir: &std::path::Path) -> Result<IdentityKeys, String> {
     identity::load_for_this_run(dir)
         .map_err(|e| format!("could not load the approval identity: {e}"))
+}
+
+/// The short key id of this computer's identity, as a paired phone
+/// lists it — `None` while this computer has no identity yet. Reads the
+/// identity file's public part only: nothing is created, and the
+/// keychain is not asked.
+pub fn own_key_id(dir: &std::path::Path) -> Result<Option<String>, String> {
+    let key = identity::public_encryption_key(dir)
+        .map_err(|e| format!("could not read the approval identity: {e}"))?;
+    Ok(key
+        .map(|key| computer::short_key_id(&passlane_approval::keys::kid(b"enc", &key)).to_string()))
 }
 
 /// The pinned approvers.

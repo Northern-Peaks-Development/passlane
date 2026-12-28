@@ -295,6 +295,10 @@ passlane hwkey add --phone
 Every iPhone pairs under the name `iPhone`. When you pair a second one, passlane asks for another name; you can also
 choose it with `passlane approvals pair --label <NAME>`, or change it later with `passlane approvals rename <OLD> <NEW>`.
 
+This computer tells the phone its name as `<user> on <host>`, so two of your computers are listed apart in the app;
+`--name <NAME>` (or `PASSLANE_COMPUTER_NAME`) sets another. `passlane approvals list` ends with
+`This computer: <name> (key id …)`: the same 8 characters the app shows beside this computer.
+
 With no phone paired yet, the command pairs one first. From then on a command that opens the vault shows one
 block, on stderr, and waits for the response the app gives after you approve:
 

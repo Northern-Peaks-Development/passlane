@@ -541,16 +541,11 @@ fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
     result
 }
 
-/// Best-effort identity of the local requester for the log: the user the
-/// process runs as. (The protocol's `requester` field is "user@host for
-/// the CLI"; a reliable host name needs the pairing machinery, so the
-/// local log records the user only.)
+/// Who asks: the name this computer declares, `<user> on <host>` unless
+/// one was set (see [`crate::approvals::computer`]). It is the requester
+/// of an approval request and of the local log's lines.
 pub(crate) fn requester() -> String {
-    std::env::var("USER")
-        .ok()
-        .filter(|u| !u.is_empty())
-        .or_else(|| std::env::var("USERNAME").ok().filter(|u| !u.is_empty()))
-        .unwrap_or_else(|| "unknown".to_string())
+    crate::approvals::computer::name()
 }
 
 /// The command the owner can run to reveal an entry interactively, for
