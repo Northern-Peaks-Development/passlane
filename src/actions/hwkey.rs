@@ -532,7 +532,7 @@ pub(crate) fn choose_registered_holder(
              cannot be asked to verify it. The phone answers only the CLI it was paired with: \
              register the vault on the machine where it was enrolled, or bring that machine's \
              approval state over — approval_peers.json AND the approval identity, this CLI's \
-             private keys (on macOS they are in the keychain: see \
+             private keys (they are in the keychain where there is one: see \
              docs/features/agent-approvals.md for taking them out into \
              approval_identity.json), moved securely and never over an existing identity — or strip the factor there with the recovery sheet ('passlane hwkey \
              remove --secret') and enroll a key here afresh. Pairing here would not help: a \

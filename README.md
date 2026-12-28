@@ -320,6 +320,17 @@ Use the unlock command to store the active vault's master password in your compu
 master password every time you access your passwords and other vault contents. On Macs you can then use biometric authentication
 to gain access to the keychain and further to the vault without typing any passwords.
 
+| System  | Where the master password is stored                                  |
+|---------|-----------------------------------------------------------------------|
+| macOS   | Keychain                                                              |
+| Windows | Credential Manager                                                    |
+| Linux   | the Secret Service of the desktop session (GNOME Keyring, KWallet, KeePassXC) |
+
+A Linux system without a Secret Service — a server, a container, an SSH login — has no keychain. `passlane unlock` then
+says `no keychain on this system: the password is not stored` and does not report the vault as unlocked; use
+`passlane unlock --session` (below) to hold the password in memory instead. See
+[docs/features/keychain.md](docs/features/keychain.md).
+
 ```bash
 passlane unlock
 ```

@@ -9,6 +9,10 @@
 //! demanding the recovery sheet be scanned back) at enrollment. Every
 //! secret stays inside the mock; the CLI only ever sees 20-byte answers.
 
+// The session agent listens on a Unix socket: there is none of it on
+// Windows, and neither are these tests.
+#![cfg(unix)]
+
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read as _};
 use std::path::{Path, PathBuf};

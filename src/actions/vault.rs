@@ -324,6 +324,11 @@ pub(crate) trait SetupEnv {
     fn ask_make_active(&self, vault_name: &str) -> bool;
     /// `unlock_command` is the command that stores the password later.
     fn ask_store_password(&self, unlock_command: &str) -> bool;
+    /// Whether this system has a keychain that keeps the password. Without
+    /// one the question is not asked and the summary says so.
+    fn keychain_available(&self) -> bool {
+        true
+    }
 
     /// The phone that will hold a new vault's key, paired now if none
     /// is. An error means the phone cannot be used.
@@ -398,6 +403,10 @@ impl SetupEnv for TerminalSetup {
         ask_store_master_password(unlock_command)
     }
 
+    fn keychain_available(&self) -> bool {
+        keychain::is_available()
+    }
+
     fn phone_for_new_vault(&self, _vault_name: &str) -> Result<SetupPhone, Error> {
         let holder = crate::actions::hwkey::choose_holder(None, None, self.phone_label.as_deref())?;
         // Naming the phone is all that is said here (design section 6):
@@ -463,6 +472,8 @@ pub(crate) struct SetupSummary {
     pub protection: Protection,
     pub active: bool,
     pub password_stored: bool,
+    /// This system has no keychain: the question was not asked.
+    pub no_keychain: bool,
     /// The phone was chosen for a new vault but could not be used, and the
     /// vault was created without it: the summary says how to add it later.
     pub phone_can_be_added_later: bool,
@@ -806,13 +817,17 @@ pub(crate) fn run_setup(
     // The vault exists and is registered from here on: a cancel at the
     // closing questions says so ("Cancelled." alone would read as nothing
     // having been added).
+    let no_keychain = !env.keychain_available();
     let (active, password_stored) =
         crate::ui::cancel::noting(&added_before_cancel_note(&name, &protection), || {
             let active = env.ask_make_active(&name);
             if active {
                 vault_registry::set_active_to(&dir, &name)?;
             }
-            let password_stored = env.ask_store_password(&command_for(&name, active, "unlock"));
+            // Without a keychain there is nothing to ask: the summary
+            // says once that the password is not stored.
+            let password_stored = !no_keychain
+                && env.ask_store_password(&command_for(&name, active, "unlock"));
             if password_stored {
                 env.store_master_password(&name, &password)?;
             }
@@ -825,6 +840,7 @@ pub(crate) fn run_setup(
         protection,
         active,
         password_stored,
+        no_keychain,
         phone_can_be_added_later,
     })
 }
@@ -980,6 +996,8 @@ pub(crate) fn closing_summary(summary: &SetupSummary, styled: bool) -> String {
             "Keychain",
             if summary.password_stored {
                 "master password stored".to_string()
+            } else if summary.no_keychain {
+                keychain::NO_KEYCHAIN.to_string()
             } else {
                 format!(
                     "master password not stored — '{}' stores it",
@@ -1768,6 +1786,8 @@ mod tests {
         /// Esc at the "active vault?" question.
         cancel_at_active_question: bool,
         stored: std::cell::RefCell<Vec<(String, String)>>,
+        /// The system has no keychain.
+        no_keychain: bool,
     }
 
     impl Scripted {
@@ -1788,6 +1808,7 @@ mod tests {
                 cancel_at_factor_question: false,
                 cancel_at_active_question: false,
                 stored: Default::default(),
+                no_keychain: false,
             }
         }
 
@@ -1886,6 +1907,9 @@ mod tests {
             self.logged(&format!("store password (later: {unlock_command})"));
             self.store
         }
+        fn keychain_available(&self) -> bool {
+            !self.no_keychain
+        }
         fn phone_for_new_vault(&self, vault_name: &str) -> Result<SetupPhone, Error> {
             self.logged(&format!("phone for {vault_name}"));
             self.phones.borrow_mut().pop_front().expect("a phone")
@@ -1941,6 +1965,23 @@ mod tests {
         "make work active",
     ];
 
+    /// Without a keychain (a Linux login with no Secret Service) the
+    /// password question is not put — its answer could not be honoured —
+    /// and nothing is reported as stored (passlane#156).
+    #[test]
+    fn without_a_keychain_the_password_question_is_not_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = Scripted::new(dir.path(), false, &[SecondFactor::None]);
+        env.store = true;
+        env.no_keychain = true;
+
+        let summary = run_setup(Some("work".to_string()), &env).unwrap();
+
+        assert_eq!(env.log(), NEW_VAULT_STEPS.to_vec());
+        assert!(summary.no_keychain && !summary.password_stored);
+        assert!(env.stored.borrow().is_empty());
+    }
+
     #[test]
     fn a_new_vault_is_asked_about_in_the_order_vault_protection_finish() {
         let dir = tempfile::tempdir().unwrap();
@@ -1962,6 +2003,7 @@ mod tests {
                 protection: Protection::None,
                 active: false,
                 password_stored: false,
+                no_keychain: false,
                 phone_can_be_added_later: false,
             }
         );
@@ -2827,6 +2869,7 @@ mod tests {
             protection,
             active: false,
             password_stored: false,
+            no_keychain: false,
             phone_can_be_added_later: false,
         }
     }
@@ -2874,6 +2917,21 @@ mod tests {
              \x20 Active vault   yes\n\
              \x20 Keychain       master password stored"
         );
+    }
+
+    #[test]
+    fn the_closing_summary_says_once_that_there_is_no_keychain() {
+        let mut summary = summary_of(Protection::None);
+        summary.no_keychain = true;
+        let text = closing_summary(&summary, false);
+        assert!(
+            text.contains(
+                "\x20 Keychain       no keychain on this system: the password is not stored"
+            ),
+            "{text}"
+        );
+        // 'unlock' cannot store it either, so it is not offered.
+        assert!(!text.contains("stores it"), "{text}");
     }
 
     #[test]

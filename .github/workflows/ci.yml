@@ -26,6 +26,39 @@ jobs:
       # still compile there, with virtual keys only.
       - run: cargo build --locked -p passlane-core --no-default-features --features keepass-ng/challenge_response_usb
 
+  windows:
+    # The Windows build keeps master passwords and the approval identity
+    # in Credential Manager (passlane#156). Nothing else builds the
+    # workspace on Windows, and the store cannot run in a container: the
+    # two real-store tests round-trip an item through the runner's
+    # Credential Manager (docs/features/keychain.md).
+    #
+    # Only the keychain and approval-identity tests run here. The rest
+    # of the suite has never run on Windows and does not pass there yet
+    # (34 tests when this job was added: fixtures with Unix paths, and
+    # the approval log, which could not be written); that is its own
+    # piece of work, and `cargo test --workspace` belongs here once it
+    # is done.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --locked --workspace --all-targets
+      # Quoted: an unquoted ':: ' would read as a YAML mapping.
+      - run: "cargo test --locked --bin passlane -- keychain:: approvals::identity::"
+      - run: cargo test --locked --bin passlane the_real_ -- --ignored
+
+  linux-keychain:
+    # The real CLI on Linux with and without a Secret Service
+    # (passlane#156): without one, nothing may be reported as stored or
+    # unlocked; with GNOME Keyring, `unlock` must keep the master
+    # password for the next command. The same recipe runs locally:
+    # docs/features/keychain.md.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: tests/linux-keychain/run.sh
+
   ios:
     # The no-USB configuration must build for iOS, where libusb does not
     # exist: the vault still opens with password, keyfile and virtual keys.
@@ -89,4 +122,20 @@ jobs:
           # env_logger and wraps chrono (RUSTSEC-2026-0542); fxhash by
           # inquire (RUSTSEC-2025-0057); proc-macro-error2 by a transitive
           # derive (RUSTSEC-2026-0173). Vulnerabilities stay loud.
-          ignore: RUSTSEC-2026-0543,RUSTSEC-2026-0542,RUSTSEC-2025-0057,RUSTSEC-2026-0173
+          #
+          # RUSTSEC-2026-0724 (zbus 4) is the one vulnerability here, and
+          # it is ignored because zbus is not compiled: it is in
+          # Cargo.lock only as a weak dependency feature of keyring's
+          # `crypto-rust` (the Secret Service client in use is the
+          # libdbus one, see Cargo.toml). The step below fails the day
+          # that stops being true.
+          ignore: RUSTSEC-2026-0543,RUSTSEC-2026-0542,RUSTSEC-2025-0057,RUSTSEC-2026-0173,RUSTSEC-2026-0724
+      - uses: dtolnay/rust-toolchain@stable
+      - name: zbus is in Cargo.lock but in no build
+        run: |
+          used=$(cargo tree --locked --workspace --all-features --target all --prefix none -i zbus 2>/dev/null || true)
+          if [ -n "$used" ]; then
+            echo "zbus is compiled now, so RUSTSEC-2026-0724 applies:"
+            echo "$used"
+            exit 1
+          fi

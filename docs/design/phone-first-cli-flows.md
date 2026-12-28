@@ -326,6 +326,9 @@ Tip: a save always asks. To skip the open in later commands, choose a time limit
   approve it.
 ```
 
+On a system without a keychain (passlane#156: Linux with no Secret Service) question 9 is not asked and the
+row reads `Keychain       no keychain on this system: the password is not stored`.
+
 The commands in the block carry `--vault <name>` unless the vault was made the active one: a plain
 `passlane unlock` or `passlane hwkey remove` works on the active vault. (Corrected in #121: the
 first version of this block showed the plain commands for a vault that is not active.)
