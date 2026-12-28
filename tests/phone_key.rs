@@ -1,11 +1,11 @@
 //! Phone-held key, end to end (passlane#53): the real `passlane` binary,
 //! the real `passlane-agent` on a scratch socket, and a mocked phone
-//! standing in for the approval page that holds the vault's key.
+//! standing in for the Passlane app that holds the vault's key.
 //!
-//! The mock is the page's logic, not a stub of the CLI's: it opens each
-//! request envelope with the page's ECDH key, checks the CLI's signature,
-//! and answers with a WebAuthn-signed `Allow` carrying the HMAC-SHA1 of
-//! the challenge under the secret it holds — creating that secret (and
+//! The mock is the app's logic, not a stub of the CLI's: it opens each
+//! request envelope with its own key, checks the CLI's signature, and
+//! answers with a signed `Allow` carrying the HMAC-SHA1 of the
+//! challenge under the secret it holds — creating that secret (and
 //! demanding the recovery sheet be scanned back) at enrollment. Every
 //! secret stays inside the mock; the CLI only ever sees 20-byte answers.
 
@@ -48,8 +48,10 @@ fn hmac_sha1(key: &[u8], message: &[u8]) -> [u8; 20] {
     mac.finalize().into_bytes().into()
 }
 
-/// A page that holds phone keys: one ECDH identity (matching the CLI's
-/// pin of it), one passkey stand-in, and the secrets it has created.
+/// A phone that holds vault keys: one identity (matching the CLI's pin
+/// of it) and the secrets it has created. With `is_app` off it is pinned
+/// as the approval page instead (a passkey stand-in signs), for the
+/// tests of what the CLI says about a page.
 struct MockPhone {
     page: IdentityKeys,
     passkey: p256::ecdsa::SigningKey,
@@ -66,8 +68,8 @@ struct MockPhone {
     deny_next: Mutex<Option<String>>,
     asked: Mutex<Vec<Operation>>,
     /// The approver is the Passlane app on a phone, not the approval
-    /// page (passlane#116): it is pinned without a passkey and signs its
-    /// answers with its own identity, as the app does.
+    /// page: it is pinned without a passkey and signs its answers with
+    /// its own identity, as the app does.
     is_app: bool,
 }
 
@@ -202,7 +204,7 @@ impl MockPhone {
             Decision::Allow => {
                 let secret = match operation {
                     Operation::EnrollKey => {
-                        // The page creates the key — but only once its
+                        // The phone creates the key — but only once its
                         // recovery sheet has been scanned back.
                         if !self.sheet_scanned_back.load(Ordering::SeqCst) {
                             return Err(
@@ -364,14 +366,14 @@ struct World {
 }
 
 impl World {
+    /// A world whose approver is the Passlane app on a phone.
     fn new() -> Self {
-        Self::with_approver(false)
+        Self::with_approver(true)
     }
 
-    /// A world whose approver is the Passlane app on a phone, not the
-    /// approval page.
-    fn with_app_phone() -> Self {
-        Self::with_approver(true)
+    /// A world whose only approver is the approval page.
+    fn with_page() -> Self {
+        Self::with_approver(false)
     }
 
     fn with_approver(is_app: bool) -> Self {
@@ -640,10 +642,10 @@ impl World {
         );
         let out = String::from_utf8_lossy(&rest.stdout);
         // The one closing statement: the result, what to keep, and the
-        // advice — in the words for this rig's holder, the approval page.
+        // advice.
         assert!(
             out.contains(&format!(
-                "Vault '{}' now needs the approval page 'approval-page' to open and save.",
+                "Vault '{}' now needs your phone 'iPhone' to open and save.",
                 self.vault_name
             )),
             "{out}"
@@ -653,7 +655,7 @@ impl World {
         assert!(!out.contains("do not ask again"), "{out}");
         let stderr = String::from_utf8_lossy(&rest.stderr);
         assert!(
-            stderr.contains("Using the approval page 'approval-page'."),
+            stderr.contains("Using your phone 'iPhone'."),
             "{stderr}"
         );
         for announcement in ["will hold the key", "Asking '", "one approval"] {
@@ -697,111 +699,6 @@ fn crate_phone_uid(holder_kid: &str, path: &str) -> String {
     hasher.update(b"\0");
     hasher.update(id_path.as_bytes());
     passlane_approval::encoding::hex_encode(&hasher.finalize()[..16])
-}
-
-/// The page's real phone-key code (node WebCrypto standing in for the
-/// browser's) answered a fixed challenge under a fixed secret; this test
-/// opens that envelope with passlane-approval and recomputes the answer
-/// independently. Both sides must agree on HMAC-SHA1(secret, challenge)
-/// and on the envelope that carries it.
-#[test]
-fn page_phone_key_fixture_opens_and_answers_in_rust() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("page")
-        .join("tests")
-        .join("fixtures")
-        .join("page-phone-key-v2.json");
-    let doc: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).expect("fixture committed"))
-            .expect("fixture is valid JSON");
-    let pin: PeerPin = serde_json::from_value(doc["sender_pin"].clone()).unwrap();
-    let envelope = Envelope::from_base64url(doc["envelope_base64url"].as_str().unwrap()).unwrap();
-    let now = doc["now"].as_u64().unwrap();
-    let secret =
-        passlane_approval::encoding::hex_decode(doc["secret_hex"].as_str().unwrap()).unwrap();
-    let challenge =
-        passlane_approval::encoding::hex_decode(doc["challenge_hex"].as_str().unwrap()).unwrap();
-    assert_eq!(envelope.header().rid, doc["rid"].as_str().unwrap());
-
-    // The response opens with the one-time key its request carried...
-    let response_key = passlane_approval::keys::ResponseKey::from_bytes(
-        &passlane_approval::encoding::hex_decode(doc["response_key"]["secret"].as_str().unwrap())
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        envelope.header().rkid,
-        response_key.kid(),
-        "the header names the response key"
-    );
-    let (request_ts, request_exp) = (
-        doc["request"]["ts"].as_u64().unwrap(),
-        doc["request"]["exp"].as_u64().unwrap(),
-    );
-    // ...and with nothing else: not the requester's identity key, as the
-    // key it is or presented as the response key.
-    let requester = &doc["requester"];
-    let identity_scalar =
-        passlane_approval::encoding::hex_decode(requester["enc_secret"].as_str().unwrap()).unwrap();
-    let identity = IdentityKeys::from_bytes(
-        &identity_scalar,
-        &passlane_approval::encoding::hex_decode(requester["sig_secret"].as_str().unwrap())
-            .unwrap(),
-    )
-    .unwrap();
-    assert!(
-        passlane_approval::envelope::open(
-            &identity,
-            std::slice::from_ref(&pin),
-            &envelope,
-            now,
-            &Policy::default(),
-            &mut InMemoryNonceStore::default(),
-        )
-        .is_err(),
-        "a response is never opened with an identity key"
-    );
-    let identity_as_response_key =
-        passlane_approval::keys::ResponseKey::from_bytes(&identity_scalar).unwrap();
-    assert!(
-        passlane_approval::envelope::open_response(
-            &identity_as_response_key,
-            std::slice::from_ref(&pin),
-            &envelope,
-            request_ts,
-            request_exp,
-            now,
-            &Policy::default(),
-            &mut InMemoryNonceStore::default(),
-        )
-        .is_err(),
-        "the requester's identity scalar does not open the response"
-    );
-
-    let body = passlane_approval::envelope::open_response(
-        &response_key,
-        std::slice::from_ref(&pin),
-        &envelope,
-        request_ts,
-        request_exp,
-        now,
-        &Policy::default(),
-        &mut InMemoryNonceStore::default(),
-    )
-    .expect("the page's phone-key envelope verifies");
-    let Body::ApprovalResponse {
-        decision: Decision::Allow,
-        response,
-        ..
-    } = &*body
-    else {
-        panic!("expected an allowing response carrying an answer");
-    };
-    // The recomputation: the same HMAC-SHA1 keepass-ng's LocalChallenge
-    // (and a YubiKey slot programmed with the sheet secret) computes.
-    let answer = response.as_ref().unwrap().as_bytes().unwrap();
-    assert_eq!(answer.as_slice(), hmac_sha1(&secret, &challenge));
-    assert_eq!(answer.len(), 20);
 }
 
 /// The first `https://…/approve.html#…` in some output.
@@ -1433,11 +1330,11 @@ fn status_and_vault_info_show_the_enrolled_holder() {
         )),
         "{status}"
     );
-    assert!(status.contains("held by 'approval-page'"), "{status}");
+    assert!(status.contains("held by 'iPhone'"), "{status}");
 
     let info = world.run_ok(&["vault", "info"]);
     assert!(info.contains("Phone key:"), "{info}");
-    assert!(info.contains("held by 'approval-page'"), "{info}");
+    assert!(info.contains("held by 'iPhone'"), "{info}");
 
     let list = world.run_ok(&["vault", "list"]);
     assert!(list.contains("Phone key"), "{list}");
@@ -1481,8 +1378,8 @@ fn a_second_enrollment_is_refused_and_paring_is_needed_without_a_pin() {
         "the phone is asked nothing new"
     );
 
-    // A world with nothing pinned needs a terminal to pair, and says so —
-    // with both pairing paths: the app, and the page.
+    // A world with nothing pinned needs a terminal to pair, and says so:
+    // the key is held by the app, so the app's pairing is the one named.
     let bare = World::new();
     std::fs::remove_file(bare.approvals.join("approval_peers.json")).unwrap();
     let out = bare.run(&["hwkey", "add", "--phone"]);
@@ -1492,9 +1389,97 @@ fn a_second_enrollment_is_refused_and_paring_is_needed_without_a_pin() {
         stderr.contains("'passlane approvals pair' at a terminal"),
         "{stderr}"
     );
+    assert!(!stderr.contains("approvals enroll"), "{stderr}");
+}
+
+/// The approval page approves reveals and holds no vault key
+/// (passlane#149): with only the page enrolled the command asks for the
+/// phone pairing as with nothing paired, the page named with
+/// `--approver` is refused, and nothing is sent to it.
+#[test]
+fn the_approval_page_is_not_given_a_vault_key() {
+    let world = World::with_page();
+    let before = std::fs::read(&world.vault_path).unwrap();
+
+    let out = world.run(&["hwkey", "add", "--phone"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("'passlane approvals enroll'"),
-        "the page path stays named for users without the app: {stderr}"
+        stderr.contains("no phone is paired yet")
+            && stderr.contains("'passlane approvals pair' at a terminal"),
+        "{stderr}"
+    );
+
+    let out = world.run(&["hwkey", "add", "--phone", "--approver", "approval-page"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "'approval-page' is the approval page, which approves reveals and holds no vault key."
+        ),
+        "{stderr}"
+    );
+    assert!(stderr.contains("'passlane approvals pair'"), "{stderr}");
+
+    assert!(world.phone.asked().is_empty(), "the page is asked nothing");
+    assert!(world.phone_key().is_none(), "no factor is recorded");
+    assert_eq!(std::fs::read(&world.vault_path).unwrap(), before);
+}
+
+/// A vault whose registry entry names the approval page as the holder
+/// of its key (a set-up from before the page stopped holding keys):
+/// opening it asks the page nothing and says the way back.
+#[test]
+fn a_vault_whose_key_was_on_the_approval_page_is_told_the_way_back() {
+    let world = World::with_page();
+    let registry = world.home.join(".passlane").join("vaults.json");
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
+    doc["vaults"][0]["phone_key"] = serde_json::json!({
+        "holder_kid": world.phone.kid(),
+        "vault_uid": "0123456789abcdef0123456789abcdef",
+        "enrolled_at": 1_760_000_000,
+    });
+    std::fs::write(&registry, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+
+    for command in [&["list"][..], &["hwkey", "remove"][..]] {
+        let out = world.run(command);
+        assert!(!out.status.success(), "{command:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(
+                "This vault's key was held by the approval page 'approval-page', and the \
+                 approval page no longer holds keys."
+            ),
+            "{command:?}: {stderr}"
+        );
+        assert!(
+            stderr.contains(&format!(
+                "'passlane --vault {} hwkey remove --secret'",
+                world.vault_name
+            )) && stderr.contains(&format!(
+                "'passlane --vault {} hwkey add --phone'",
+                world.vault_name
+            )),
+            "{command:?}: {stderr}"
+        );
+        assert!(!stderr.contains("approve.html"), "no request is made: {stderr}");
+        assert!(out.stdout.is_empty(), "{command:?}");
+    }
+    assert!(world.phone.asked().is_empty(), "the page is asked nothing");
+
+    let status = world.run(&["hwkey", "status"]);
+    let status = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        status.contains("was held by the approval page 'approval-page', which no longer holds keys"),
+        "{status}"
+    );
+    assert!(
+        status.contains(&format!(
+            "'passlane --vault {} hwkey remove --secret'",
+            world.vault_name
+        )),
+        "{status}"
     );
 }
 
@@ -1737,12 +1722,11 @@ fn without_the_clipboard_notice(transcript: &str) -> String {
 
 /// The approval block as a person sees it (passlane#115), for the three
 /// approvals a phone-held key gives: create the key, open, and save —
-/// and a cancelled one — the real binary at a terminal, the mocked page
-/// answering. The mock is
-/// an approval-page holder, so the block names the page and the save's
-/// advice names `unlock --session`.
+/// and a cancelled one — the real binary at a terminal, the mocked phone
+/// answering. The commands are run with `--link`, so each block has the
+/// link under its heading as well as the QR code.
 ///
-/// An interactive run copies its approval link to the clipboard of the
+/// An interactive run with `--link` copies its approval link to the clipboard of the
 /// machine it runs on, so the test runs where that machine is nobody's
 /// desk: in CI (`CI` is set), which is where a regression in the real
 /// terminal output has to be caught. Elsewhere it runs when asked to:
@@ -1762,7 +1746,7 @@ fn the_approval_block_at_a_terminal_for_create_key_open_and_save() {
     let world = World::new();
 
     // Create the key.
-    let mut run = AtATerminal::start(&world, &["hwkey", "add", "--phone"], false);
+    let mut run = AtATerminal::start(&world, &["hwkey", "add", "--phone", "--link"], false);
     world.phone.scan_back();
     run.approve_on(&world.phone);
     let (success, screen) = run.finish();
@@ -1770,13 +1754,13 @@ fn the_approval_block_at_a_terminal_for_create_key_open_and_save() {
     println!("--- hwkey add --phone\n{create}\n");
     assert!(success, "{create}");
     let block = "\n\
-Approve on the approval page: create the key for vault 'work'
+Approve on your phone: create the key for vault 'work'
 https://page.test/approve.html#…
 
     (QR code)
 
-Open the link, or scan the code. The page creates the key and shows a recovery sheet:
-save or print the sheet, then type its secret back on the page. Paste the response here.
+Scan the code with the Passlane app, or open the link. The app creates the key and shows a
+recovery sheet: save or print the sheet, then scan it back in the app. Paste the response here.
 Expires HH:MM (15 min).
 > Paste the approval response (empty to cancel) [input is not shown]:
 Received N characters.
@@ -1791,7 +1775,7 @@ Received N characters.
     // The enrollment texts (design section 6): one half line names the
     // holder before the block, nothing else is announced, and one
     // statement closes the command — the only place the tip is given.
-    let named = "Using the approval page 'approval-page'.\n\nApprove on the approval page:";
+    let named = "Using your phone 'iPhone'.\n\nApprove on your phone:";
     assert!(create.contains(named), "{create}");
     let announcements = [
         "will hold the key",
@@ -1806,11 +1790,13 @@ Received N characters.
         );
     }
     let closing = "Received N characters.\n\n\
-Vault 'work' now needs the approval page 'approval-page' to open and save.\n\
-! Keep the recovery sheet offline. Without the approval page it is the only way into this\n";
+Vault 'work' now needs your phone 'iPhone' to open and save.\n\
+! Keep the recovery sheet offline. Without your phone it is the only way into this vault\n";
     assert!(create.contains(closing), "{create}");
     assert!(
-        create.contains("Tip: a save always asks. To skip the open in later commands, run\n"),
+        create.contains(
+            "Tip: a save always asks. To skip the open in later commands, choose a time limit when you\n"
+        ),
         "{create}"
     );
     assert_eq!(create.matches("Tip:").count(), 1, "{create}");
@@ -1824,7 +1810,7 @@ Vault 'work' now needs the approval page 'approval-page' to open and save.\n\
     // the save block carries the advice.
     let csv = world.keeper.path().join("entries.csv");
     std::fs::write(&csv, "username,password,title\nalice,synthetic-pw,example.com\n").unwrap();
-    let mut run = AtATerminal::start(&world, &["csv", csv.to_str().unwrap()], false);
+    let mut run = AtATerminal::start(&world, &["csv", csv.to_str().unwrap(), "--link"], false);
     run.approve_on(&world.phone);
     run.wait_for("for 60 minutes");
     run.wait_for("(y/N)");
@@ -1835,25 +1821,25 @@ Vault 'work' now needs the approval page 'approval-page' to open and save.\n\
     println!("--- csv entries.csv\n{save}\n");
     assert!(success, "{save}");
     let open_block = "\n\
-Approve on the approval page: open vault 'work'
+Approve on your phone: open vault 'work'
 https://page.test/approve.html#…
 
     (QR code)
 
-Open the link, or scan the code, and approve on the page. Then paste the response here.
+Scan the code with the Passlane app, or open the link, and approve. Then paste the response here.
 Expires HH:MM (5 min).
 > Paste the approval response (empty to cancel) [input is not shown]:
 Received N characters.
 ";
     let save_block = "\n\
-Approve on the approval page: save vault 'work'
+Approve on your phone: save vault 'work'
 This command needs two approvals: one to open, one to save. A save always asks;
-to skip the open, run 'passlane unlock --session' first.
+to skip the open in later commands, choose a time limit when you approve it.
 https://page.test/approve.html#…
 
     (QR code)
 
-Open the link, or scan the code, and approve on the page. Then paste the response here.
+Scan the code with the Passlane app, or open the link, and approve. Then paste the response here.
 Expires HH:MM (15 min).
 > Paste the approval response (empty to cancel) [input is not shown]:
 Received N characters.
@@ -1867,7 +1853,7 @@ Received N characters.
     );
     assert!(
         save.contains(
-            "Skip the approval page for vault 'work' for 60 minutes, or until the next save?"
+            "Skip the phone for vault 'work' for 60 minutes, or until the next save?"
         ),
         "{save}"
     );
@@ -1878,14 +1864,14 @@ Received N characters.
 
     // An open, styled: the heading is the one emphasised line, the
     // expiry is dimmed, and the paste prompt carries no escape code.
-    let mut run = AtATerminal::start(&world, &["list"], true);
+    let mut run = AtATerminal::start(&world, &["list", "--link"], true);
     run.approve_on(&world.phone);
     run.wait_for("(y/N)");
     run.enter("n");
     let (success, screen) = run.finish();
     assert!(success, "{screen}");
     let heading = format!(
-        "\x1b[1mApprove on the approval page: open vault '{}'\x1b[0m",
+        "\x1b[1mApprove on your phone: open vault '{}'\x1b[0m",
         world.vault_name
     );
     assert!(screen.contains(&heading), "{screen:?}");
@@ -1948,7 +1934,7 @@ const QR_CODE: &str = "    (QR code)";
 #[cfg(unix)]
 #[test]
 fn the_approval_block_shows_the_link_only_when_asked_or_needed() {
-    let world = World::with_app_phone();
+    let world = World::new();
 
     // The default, creating the key: the code, and no link.
     let mut run = AtATerminal::start(&world, &["hwkey", "add", "--phone"], false);
@@ -2109,7 +2095,7 @@ Expires HH:MM (5 min).
 #[cfg(unix)]
 #[test]
 fn a_redirected_stderr_gets_the_link_and_no_qr_code() {
-    let world = World::with_app_phone();
+    let world = World::new();
     world.enroll_from_elsewhere();
 
     let stderr_path = world.keeper.path().join("stderr.txt");
@@ -2162,7 +2148,7 @@ fn a_redirected_stderr_gets_the_link_and_no_qr_code() {
 /// no QR code on a stderr that is not a terminal.
 #[test]
 fn without_a_terminal_the_link_is_on_stdout_whatever_the_options_say() {
-    let world = World::with_app_phone();
+    let world = World::new();
     world.enroll_from_elsewhere();
 
     for (args, env) in [
@@ -2267,7 +2253,7 @@ fn with_link_the_block_adds_the_link() {
         );
         return;
     }
-    let world = World::with_app_phone();
+    let world = World::new();
     world.enroll_from_elsewhere();
 
     let block = "\n\

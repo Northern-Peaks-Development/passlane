@@ -435,8 +435,10 @@ pub(crate) fn pair_approver(
 
 /// One line about a phone-held key's holder: its label if it is still
 /// pinned, and when it was enrolled. A pinned-approvers file that cannot
-/// be read is reported as such, not mistaken for "not pinned".
+/// be read is reported as such, not mistaken for "not pinned". `vault`
+/// is the vault's name, for the commands the line gives.
 pub(crate) fn describe_holder(
+    vault: &str,
     phone_key: &crate::vault_registry::PhoneKeyConfig,
     peers: Result<Vec<PeerPin>, String>,
 ) -> String {
@@ -444,13 +446,25 @@ pub(crate) fn describe_holder(
         Ok(peers) => peers
             .iter()
             .find(|peer| peer.enc_kid().ok().as_deref() == Some(phone_key.holder_kid.as_str()))
-            .map(|peer| format!("held by '{}'", peer.label))
+            .map(|peer| {
+                if crate::actions::hwkey::is_approval_page(peer) {
+                    // The approval page holds no vault key (passlane#149).
+                    format!(
+                        "was held by the approval page '{}', which no longer holds keys \
+                         (recover with 'passlane --vault {vault} hwkey remove --secret', then \
+                         enroll again with 'passlane --vault {vault} hwkey add --phone')",
+                        peer.label
+                    )
+                } else {
+                    format!("held by '{}'", peer.label)
+                }
+            })
             .unwrap_or_else(|| {
                 format!(
                     "holder {} is NOT pinned (recover with 'passlane hwkey remove --secret', \
-                     then pair with 'passlane approvals pair' — or 'passlane approvals enroll' \
-                     for the approval page — and enroll again with 'passlane hwkey add --phone' \
-                     — re-pairing alone creates a new identity that holds no key for this vault)",
+                     then pair with 'passlane approvals pair' and enroll again with 'passlane \
+                     hwkey add --phone' — re-pairing alone creates a new identity that holds \
+                     no key for this vault)",
                     phone_key.holder_kid
                 )
             }),

@@ -256,6 +256,20 @@ SIM="$PWD/target/debug/examples/sim-app"; AG="$PWD/target/debug/passlane-agent" 
   `Unlocking vault via the session agent...` and its own approval block.
 - A vault whose registry entry lacks a factor the file needs (delete `phone_key` from the
   scratch `vaults.json`) ends with `Incorrect key. The password may still be right: …`.
+- **The approval page is no holder** (#149). `$P approvals enroll` pins the page for reveals
+  only. With only the page pinned, `hwkey add --phone` and the phone step of `vault add`
+  print `No phone is paired yet, so pair first: …` and pair; with phones paired the question
+  is `Which phone?` and the page is not listed. `--approver <the page's label>` ends, before
+  the master-password prompt, with `'<label>' is the approval page, which approves reveals
+  and holds no vault key. …`. A vault whose `phone_key.holder_kid` in the scratch
+  `vaults.json` is the page's kid ends every open with `This vault's key was held by the
+  approval page '<label>', and the approval page no longer holds keys. …`.
+- **The page itself** (reveals, its fixed message for an open, save or create-key link, the
+  notice about keys a browser still stores) is exercised in the same scratch world: serve
+  `page/` locally over https, open it in a headless browser with a virtual passkey
+  authenticator, enroll with `$P approvals enroll --page <local URL>`, and approve the link
+  an `ask` entry's refused read prints. Never the deployed page. Its unit tests are
+  `cd page && node tests/run.mjs`.
 
 ## Gotchas
 

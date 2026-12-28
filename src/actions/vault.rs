@@ -233,6 +233,7 @@ impl VaultAction {
                 Some(phone_key) => format!(
                     "Phone key:    {}",
                     super::approvals::describe_holder(
+                        &config.name,
                         phone_key,
                         crate::approvals::load_peers_pinned(&crate::approvals::state_dir())
                     )
@@ -294,8 +295,6 @@ pub fn setup_vault(name_arg: Option<String>, phone_label: Option<String>) -> Res
 /// under, and the transport its answers arrive through.
 pub(crate) struct SetupPhone {
     pub label: String,
-    /// The approval page holds the key, not the app on a phone.
-    pub page: bool,
     pub holder_kid: String,
     pub source: Arc<dyn crate::phone_key::ResponseSource>,
 }
@@ -406,7 +405,6 @@ impl SetupEnv for TerminalSetup {
         let holder_kid = holder_kid(&holder)?;
         Ok(SetupPhone {
             label: holder.label.clone(),
-            page: holder.webauthn.is_some(),
             holder_kid,
             source: link_transport(holder),
         })
@@ -419,7 +417,6 @@ impl SetupEnv for TerminalSetup {
         let holder_kid = holder_kid(&holder)?;
         Ok(SetupPhone {
             label: holder.label.clone(),
-            page: holder.webauthn.is_some(),
             holder_kid,
             source: link_transport(holder),
         })
@@ -448,10 +445,9 @@ fn holder_kid(holder: &passlane_approval::keys::PeerPin) -> Result<String, Error
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Protection {
     None,
-    /// `page`: the approval page holds the key, not the app on a phone.
+    /// The Passlane app on the paired phone `label` holds the key.
     Phone {
         label: String,
-        page: bool,
     },
     HardwareKey {
         slot: u8,
@@ -625,7 +621,6 @@ pub(crate) fn run_setup(
                     )?);
                     protection = Protection::Phone {
                         label: phone.label,
-                        page: phone.page,
                     };
                 }
             }
@@ -754,7 +749,6 @@ pub(crate) fn run_setup(
                             Ok(Enrollment::Done(_)) => {
                                 return Ok(Protection::Phone {
                                     label: phone.label,
-                                    page: phone.page,
                                 });
                             }
                             // Refused, expired, cancelled: the file is
@@ -961,10 +955,9 @@ pub(crate) fn closing_summary(summary: &SetupSummary, styled: bool) -> String {
     }
     match &summary.protection {
         Protection::None => {}
-        Protection::Phone { label, page } => opens_with.push(
+        Protection::Phone { label } => opens_with.push(
             crate::actions::hwkey::Holder {
                 label: label.clone(),
-                page: *page,
             }
             .phrase(),
         ),
@@ -1015,13 +1008,10 @@ pub(crate) fn closing_summary(summary: &SetupSummary, styled: bool) -> String {
     // The enrollment's advice (design section 6), in the same block as
     // the warning: the closing statement of 'hwkey add --phone', said
     // here once.
-    if let Protection::Phone { page, .. } = &summary.protection {
+    if let Protection::Phone { .. } = &summary.protection {
         lines.push(style::paint(
             Role::Dim,
-            &crate::actions::hwkey::time_limit_tip(
-                *page,
-                &command_for(name, summary.active, "unlock --session"),
-            ),
+            crate::actions::hwkey::time_limit_tip(),
             styled,
         ));
     }
@@ -1042,9 +1032,9 @@ fn recovery_warning(name: &str, active: bool, protection: &Protection) -> Option
     let recover = command_for(name, active, "hwkey remove --secret");
     match protection {
         Protection::None => None,
-        Protection::Phone { page, .. } => Some(crate::actions::hwkey::recovery_sheet_warning(
-            *page, &recover,
-        )),
+        Protection::Phone { .. } => {
+            Some(crate::actions::hwkey::recovery_sheet_warning(&recover))
+        }
         Protection::HardwareKey { .. } => Some(format!(
             "Keep a copy of the slot's secret offline. Without your hardware key it is the only \
              way into\n  this vault ('{recover}')."
@@ -1922,7 +1912,6 @@ mod tests {
     fn setup_phone(phone: &Arc<MockPhone>) -> SetupPhone {
         SetupPhone {
             label: "iPhone".to_string(),
-            page: false,
             holder_kid: KID.to_string(),
             source: phone.clone(),
         }
@@ -2091,7 +2080,6 @@ mod tests {
             summary.protection,
             Protection::Phone {
                 label: "iPhone".to_string(),
-                page: false,
             }
         );
         assert!(!summary.phone_can_be_added_later);
@@ -2447,7 +2435,6 @@ mod tests {
         });
         let env = env.with_phone(Ok(SetupPhone {
             label: "iPhone".to_string(),
-            page: false,
             holder_kid: KID.to_string(),
             source: replacing,
         }));
@@ -2480,7 +2467,6 @@ mod tests {
         });
         let env = env.with_phone(Ok(SetupPhone {
             label: "iPhone".to_string(),
-            page: false,
             holder_kid: KID.to_string(),
             source: replacing,
         }));
@@ -2637,7 +2623,6 @@ mod tests {
             "work",
             &Protection::Phone {
                 label: "iPhone".to_string(),
-                page: false,
             },
         );
         assert!(phone.contains("Keep the recovery sheet offline"), "{phone}");
@@ -2850,7 +2835,6 @@ mod tests {
     fn the_closing_summary_of_a_phone_keyed_vault() {
         let summary = summary_of(Protection::Phone {
             label: "iPhone".to_string(),
-            page: false,
         });
         assert_eq!(
             closing_summary(&summary, false),
@@ -2866,31 +2850,6 @@ mod tests {
              Tip: a save always asks. To skip the open in later commands, choose a time limit when you\n\
              \x20 approve it."
         );
-    }
-
-    #[test]
-    fn the_closing_summary_of_a_vault_held_by_the_approval_page_names_the_page() {
-        // The page is not a phone, and it has no choice of a time limit:
-        // the tip names the command instead, for the vault it reaches.
-        let summary = summary_of(Protection::Phone {
-            label: "approval-page".to_string(),
-            page: true,
-        });
-        let text = closing_summary(&summary, false);
-        assert!(
-            text.contains("Opens with     master password and the approval page 'approval-page'"),
-            "{text}"
-        );
-        assert!(
-            text.ends_with(
-                "! Keep the recovery sheet offline. Without the approval page it is the only way into this\n\
-                 \x20 vault ('passlane --vault work hwkey remove --secret').\n\
-                 Tip: a save always asks. To skip the open in later commands, run\n\
-                 \x20 'passlane --vault work unlock --session' first."
-            ),
-            "{text}"
-        );
-        assert!(!text.contains("your phone"), "{text}");
     }
 
     #[test]
@@ -2954,7 +2913,6 @@ mod tests {
         for protection in [
             Protection::Phone {
                 label: "iPhone".to_string(),
-                page: false,
             },
             Protection::HardwareKey { slot: 1 },
         ] {
@@ -2987,7 +2945,6 @@ mod tests {
     fn the_closing_summary_is_the_same_text_with_and_without_colour() {
         let summary = summary_of(Protection::Phone {
             label: "iPhone".to_string(),
-            page: false,
         });
         let plain = closing_summary(&summary, false);
         let styled = closing_summary(&summary, true);

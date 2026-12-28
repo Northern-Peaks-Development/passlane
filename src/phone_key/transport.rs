@@ -163,12 +163,8 @@ pub(crate) struct Shown<'a> {
     pub exp: u64,
     /// The link belongs on stdout (an agent relays it) rather than stderr.
     pub link_on_stdout: bool,
-    /// The vault's key is held by the approval page, not by the app on a
-    /// phone: the block names the page and leads with the link.
-    pub held_by_page: bool,
     /// The link is printed in the block: when it was asked for
-    /// (`--link`), when the QR code is not drawn, or when the key is held
-    /// by the approval page (passlane#116).
+    /// (`--link`) or when the QR code is not drawn (passlane#116).
     pub link_shown: bool,
     /// The QR code of the link, or why it is not drawn.
     pub qr: Qr,
@@ -216,11 +212,6 @@ impl ApprovalBlock {
     where
         Tz::Offset: std::fmt::Display,
     {
-        let approver = if shown.held_by_page {
-            "the approval page"
-        } else {
-            "your phone"
-        };
         let link = shown.link_shown.then(|| shown.link.to_string());
         let qr_note = match &shown.qr {
             Qr::TooNarrow { columns, needed } => Some(format!(
@@ -236,15 +227,13 @@ impl ApprovalBlock {
             (false, _) => Way::Link,
         };
         Self {
-            heading: format!("Approve on {approver}: {}", shown.request.action()),
-            advice: shown
-                .second_approval
-                .then(|| second_approval_advice(shown.held_by_page)),
+            heading: format!("Approve on your phone: {}", shown.request.action()),
+            advice: shown.second_approval.then_some(SECOND_APPROVAL_ADVICE),
             clipboard_notice: (link.is_some() && shown.link_copied)
                 .then_some("Link copied to the clipboard."),
             qr_note,
             link,
-            instruction: instruction(&shown.request.operation, shown.held_by_page, way),
+            instruction: instruction(&shown.request.operation, way),
             expiry: expiry_line(shown.exp, now, zone),
         }
     }
@@ -255,60 +244,40 @@ impl ApprovalBlock {
 enum Way {
     /// The QR code alone (the default).
     Code,
-    /// The QR code and the link (`--link`, an approval-page holder).
+    /// The QR code and the link (`--link`).
     CodeOrLink,
     /// The link alone: the QR code is off or cannot be shown.
     Link,
 }
 
-/// The one sentence that says what to do with the QR code or the link.
-/// Written for the Passlane app; a vault whose key is held by the
-/// approval page names the page instead, where the link is the way in.
-/// Creating the key is the one approval with more to it than approving,
-/// and this is the only place that says so.
-fn instruction(operation: &Operation, held_by_page: bool, way: Way) -> &'static str {
+/// The one sentence that says what to do with the QR code or the link,
+/// written for the Passlane app. Creating the key is the one approval
+/// with more to it than approving, and this is the only place that says
+/// so.
+fn instruction(operation: &Operation, way: Way) -> &'static str {
     let creates_key = *operation == Operation::EnrollKey;
-    match (held_by_page, creates_key, way) {
-        // A page holder's link is always shown, so its block never has
-        // the code alone.
-        (true, false, Way::Code | Way::CodeOrLink) => {
-            "Open the link, or scan the code, and approve on the page. Then paste the response \
-             here."
-        }
-        (true, false, Way::Link) => {
-            "Open the link and approve on the page. Then paste the response here."
-        }
-        (true, true, Way::Code | Way::CodeOrLink) => {
-            "Open the link, or scan the code. The page creates the key and shows a recovery sheet:\n\
-             save or print the sheet, then type its secret back on the page. Paste the response \
-             here."
-        }
-        (true, true, Way::Link) => {
-            "Open the link. The page creates the key and shows a recovery sheet:\n\
-             save or print the sheet, then type its secret back on the page. Paste the response \
-             here."
-        }
-        (false, false, Way::Code) => {
+    match (creates_key, way) {
+        (false, Way::Code) => {
             "Scan the code with the Passlane app and approve, then paste the response here."
         }
-        (false, false, Way::CodeOrLink) => {
+        (false, Way::CodeOrLink) => {
             "Scan the code with the Passlane app, or open the link, and approve. Then paste the \
              response here."
         }
-        (false, false, Way::Link) => {
+        (false, Way::Link) => {
             "Open the link on your phone and approve in the Passlane app, then paste the response \
              here."
         }
-        (false, true, Way::Code) => {
+        (true, Way::Code) => {
             "Scan the code with the Passlane app. It creates the key and shows a recovery sheet:\n\
              save or print the sheet, then scan it back in the app. Paste the response here."
         }
-        (false, true, Way::CodeOrLink) => {
+        (true, Way::CodeOrLink) => {
             "Scan the code with the Passlane app, or open the link. The app creates the key and \
              shows a\nrecovery sheet: save or print the sheet, then scan it back in the app. \
              Paste the response here."
         }
-        (false, true, Way::Link) => {
+        (true, Way::Link) => {
             "Open the link on your phone. The Passlane app creates the key and shows a recovery \
              sheet:\nsave or print the sheet, then scan it back in the app. Paste the response \
              here."
@@ -512,77 +481,44 @@ fn short(rid: &str) -> &str {
 /// wrong string for this prompt — the secret's destination is the phone,
 /// never here. Shown as a note while the prompt stays live; the next
 /// paste can be the response the prompt waits for. Never echoes the
-/// pasted secret: it is key material. Worded for the holder, like the
-/// block above the prompt: a vault whose key is held by the approval
-/// page is sent to the page, not to an app it does not use.
-fn sheet_secret_guidance(held_by_page: bool) -> &'static str {
-    if held_by_page {
-        "That looks like a recovery secret (the 40 characters on the recovery sheet), not an \
-         approval response. It belongs on the approval page: where the page asks for the \
-         sheet's secret back, or when you restore the key from the sheet. Paste the approval \
-         response the page shows after you approve."
-    } else {
-        "That looks like a recovery secret (the 40 characters on the recovery sheet), not an \
-         approval response. It belongs on your phone: where the app asks for the sheet back, or \
-         when you restore the key from the sheet. Paste the approval response the app copies \
-         after you approve."
-    }
-}
+/// pasted secret: it is key material.
+const SHEET_SECRET_GUIDANCE: &str =
+    "That looks like a recovery secret (the 40 characters on the recovery sheet), not an \
+     approval response. It belongs on your phone: where the app asks for the sheet back, or \
+     when you restore the key from the sheet. Paste the approval response the app copies \
+     after you approve.";
 
 /// What to tell the person who pasted a request link at a response
 /// prompt (passlane#92): the natural mixup when both ends of the
 /// ceremony paste long opaque values — this prompt's own command
 /// printed that link a moment ago, and it goes the other way, into the
 /// phone app. Shown as a note while the prompt stays live; the next
-/// paste can be the response the prompt waits for. Worded for the
-/// holder, like [`sheet_secret_guidance`].
-fn request_link_guidance(held_by_page: bool) -> &'static str {
-    if held_by_page {
-        "That looks like the approval link, not an approval response. The link opens the \
-         approval page. Paste the approval response the page shows after you approve (one long \
-         run of letters and digits, not a link)."
-    } else {
-        "That looks like the approval link, not an approval response. The link goes to your \
-         phone. Paste the approval response the app copies after you approve (one long run of \
-         letters and digits, not a link)."
-    }
-}
+/// paste can be the response the prompt waits for.
+const REQUEST_LINK_GUIDANCE: &str =
+    "That looks like the approval link, not an approval response. The link goes to your \
+     phone. Paste the approval response the app copies after you approve (one long run of \
+     letters and digits, not a link).";
 
 /// The second line of a save block (passlane#94): the save after the
 /// open, the moment the double-ask is felt. The save itself is
 /// irreducible (every save rotates the KDF seed), so the line names what
-/// covers both with one approval, in the terms of the holder's own
-/// approval screen: the app has the choice of a time limit, so its users
-/// are told to use it; the approval page answers once only — no such
-/// choice — so its users are pointed at the command that needs no
-/// approver-side UI (naming a choice their screen does not offer would
-/// send them looking for it).
+/// covers both with one approval, in the terms of the app's approval
+/// screen: the choice of a time limit.
 ///
 /// This is the one place a run gives the advice: there is no separate
 /// tip line after an approval.
-fn second_approval_advice(held_by_page: bool) -> &'static str {
-    if held_by_page {
-        "This command needs two approvals: one to open, one to save. A save always asks;\n\
-         to skip the open, run 'passlane unlock --session' first."
-    } else {
-        "This command needs two approvals: one to open, one to save. A save always asks;\n\
-         to skip the open in later commands, choose a time limit when you approve it."
-    }
-}
+const SECOND_APPROVAL_ADVICE: &str =
+    "This command needs two approvals: one to open, one to save. A save always asks;\n\
+     to skip the open in later commands, choose a time limit when you approve it.";
 
 /// The question after an open that was approved once: whether the
 /// commands that follow may open the vault without asking again. It
 /// promises no more than the hold gives: the phone's answer is held, not
 /// the master password, and a save ends the hold (it rotates the seed the
 /// answer is for).
-fn hold_offer(vault_name: &str, held_by_page: bool, minutes: u32) -> String {
-    let approver = if held_by_page {
-        "the approval page"
-    } else {
-        "the phone"
-    };
+fn hold_offer(vault_name: &str, minutes: u32) -> String {
     format!(
-        "Skip {approver} for vault '{vault_name}' for {minutes} minutes, or until the next save?"
+        "Skip the phone for vault '{vault_name}' for {minutes} minutes, or until the next save?"
     )
 }
 
@@ -843,16 +779,14 @@ impl ResponseSource for LinkTransport {
             && !self.session_held.load(std::sync::atomic::Ordering::SeqCst);
 
         // What the person is shown (passlane#116): the QR code for the
-        // app by default; the link when it was asked for (`--link`),
-        // when the code cannot be shown, or when the key is held by the
-        // approval page, where the link is the way in.
-        let held_by_page = self.holder.webauthn.is_some();
+        // app by default; the link when it was asked for (`--link`) or
+        // when the code cannot be shown.
         let qr = self.terminal.qr(&emitted.link);
         let qr_drawn = qr.is_drawn();
-        let plan = display::link_plan(self.options, held_by_page, qr_drawn);
+        let plan = display::link_plan(self.options, qr_drawn);
         // The exact link, on the clipboard the moment it is printed
         // (passlane#93): a person never needs a terminal selection to
-        // get it to the approval page. Only with a link that was asked
+        // pass it on. Only with a link that was asked
         // for, and in interactive runs only — a headless command's link
         // is relayed, not pasted, and its clipboard is not ours to
         // touch. Copied first, so the block can say so under the link.
@@ -863,7 +797,6 @@ impl ResponseSource for LinkTransport {
             rid: &emitted.rid,
             exp: emitted.exp,
             link_on_stdout: !self.interactive,
-            held_by_page,
             link_shown: plan.shown,
             qr,
             link_copied,
@@ -961,7 +894,6 @@ impl LinkTransport {
         }
         let question = hold_offer(
             &request.vault_name,
-            self.holder.webauthn.is_some(),
             crate::session_agent::DEPOSIT_SESSION_SECS / 60,
         );
         if !self.terminal.confirm(&question) {
@@ -1083,13 +1015,11 @@ impl LinkTransport {
                 return Err(ResponseError::Unavailable(CANCELLED.into()));
             };
             if looks_like_sheet_secret(&blob) {
-                self.terminal
-                    .note(sheet_secret_guidance(self.holder.webauthn.is_some()));
+                self.terminal.note(SHEET_SECRET_GUIDANCE);
                 continue;
             }
             if looks_like_request_link(&blob) {
-                self.terminal
-                    .note(request_link_guidance(self.holder.webauthn.is_some()));
+                self.terminal.note(REQUEST_LINK_GUIDANCE);
                 continue;
             }
             break blob;
@@ -1297,11 +1227,7 @@ impl LinkTransport {
         } else {
             "The link is on stdout"
         };
-        let approve = if self.holder.webauthn.is_some() {
-            "open it and approve on the approval page"
-        } else {
-            "open it on your phone and approve"
-        };
+        let approve = "open it on your phone and approve";
         // A request minted inside this command's own write cannot be
         // answered by a re-run — the next run mints a fresh challenge —
         // so only an open (or reveal) tells the owner to re-run; the
@@ -1359,13 +1285,23 @@ fn need(request: &PhoneRequest, emitted: &EmittedRequest) -> String {
     }
 }
 
-/// The pinned approver that holds a vault's key, by the encryption key id
-/// the registry records.
-pub(crate) fn holder_pin(dir: &Path, holder_kid: &str) -> Result<PeerPin, Error> {
+/// The paired phone that holds a vault's key, by the encryption key id
+/// the registry records. A registry entry that names the approval page
+/// is refused with the way back: the page holds no vault key
+/// (passlane#149), so it is never asked for one. `vault` is the vault's
+/// name, for the commands of that message.
+pub(crate) fn holder_pin(dir: &Path, vault: &str, holder_kid: &str) -> Result<PeerPin, Error> {
     let peers = approvals::load_peers_pinned(dir).map_err(|e| Error::new(&e))?;
-    peers
+    let holder = peers
         .iter()
-        .find(|peer| peer.enc_kid().ok().as_deref() == Some(holder_kid))
+        .find(|peer| peer.enc_kid().ok().as_deref() == Some(holder_kid));
+    if let Some(page) = holder.filter(|peer| crate::actions::hwkey::is_approval_page(peer)) {
+        return Err(Error::new(&crate::actions::hwkey::page_holds_no_key(
+            vault,
+            &page.label,
+        )));
+    }
+    holder
         .cloned()
         .ok_or_else(|| {
             let mut message = format!(
@@ -1408,7 +1344,7 @@ pub(crate) fn holder_pin(dir: &Path, holder_kid: &str) -> Result<PeerPin, Error>
 pub(crate) mod tests {
     use super::*;
     use crate::approvals::{
-        load_identity, mock_page, mock_page_answer, mock_page_answer_at, pin_approver,
+        mock_phone, mock_phone_answer, mock_phone_answer_at, pin_approver,
     };
     use passlane_approval::keys::IdentityKeys;
     use passlane_approval::message::Decision;
@@ -1720,32 +1656,28 @@ pub(crate) mod tests {
         }
     }
 
-    type PageKeys = (IdentityKeys, IdentityKeys, p256::ecdsa::SigningKey);
+    /// The keys of the paired phone the rig's vault is held by.
+    type PhoneKeys = IdentityKeys;
 
-    /// The pinned page's signed answer to a shown request.
-    fn page_answer(keys: &PageKeys, shown: &ShownRecord, answer: Option<[u8; 20]>) -> String {
-        page_answer_scoped(keys, shown, answer, passlane_approval::message::Scope::Once)
+    /// The paired phone's signed answer to a shown request.
+    fn phone_answer(keys: &PhoneKeys, shown: &ShownRecord, answer: Option<[u8; 20]>) -> String {
+        phone_answer_scoped(keys, shown, answer, passlane_approval::message::Scope::Once)
     }
 
-    /// The pinned page's signed answer with a granted reuse scope —
+    /// The paired phone's signed answer with a granted reuse scope —
     /// the timed choice of the approval screen's picker (passlane#94).
-    fn page_answer_scoped(
-        keys: &PageKeys,
+    fn phone_answer_scoped(
+        keys: &PhoneKeys,
         shown: &ShownRecord,
         answer: Option<[u8; 20]>,
         scope: passlane_approval::message::Scope,
     ) -> String {
-        let (cli, page, passkey) = keys;
-        mock_page_answer(cli, page, passkey, &shown.rid, Decision::Allow, answer, scope)
-            .to_base64url()
+        mock_phone_answer(keys, &shown.rid, Decision::Allow, answer, scope).to_base64url()
     }
 
-    fn page_denial(keys: &PageKeys, shown: &ShownRecord, reason: &str) -> String {
-        let (cli, page, passkey) = keys;
-        mock_page_answer(
-            cli,
-            page,
-            passkey,
+    fn phone_denial(keys: &PhoneKeys, shown: &ShownRecord, reason: &str) -> String {
+        mock_phone_answer(
+            keys,
             &shown.rid,
             Decision::Deny {
                 reason: Some(reason.into()),
@@ -1756,18 +1688,18 @@ pub(crate) mod tests {
         .to_base64url()
     }
 
-    /// What a test's terminal needs to act as the page or as
-    /// `passlane approve --response`: the page's keys, the approvals
+    /// What a test's terminal needs to act as the phone or as
+    /// `passlane approve --response`: the phone's keys, the approvals
     /// directory, and the session agent's store (when one is running).
     struct Env {
-        keys: Arc<Mutex<PageKeys>>,
+        keys: Arc<Mutex<PhoneKeys>>,
         dir: PathBuf,
         agent: Option<Arc<MemoryStore>>,
     }
 
     type TerminalFactory = Box<dyn FnOnce(Env) -> Arc<ScriptedTerminal>>;
 
-    /// A scratch approvals state with a pinned page and a transport
+    /// A scratch approvals state with a paired phone and a transport
     /// against it.
     struct Rig {
         /// Keeps the scratch directories alive; the field is never read.
@@ -1798,9 +1730,9 @@ pub(crate) mod tests {
             let state = tempfile::tempdir().unwrap();
             let dir = state.path().join("approvals");
             std::fs::create_dir_all(&dir).unwrap();
-            let (pin, page, passkey) = mock_page();
+            let (pin, phone) = mock_phone();
             pin_approver(&dir, pin.clone(), None).unwrap();
-            let keys = Arc::new(Mutex::new((load_identity(&dir).unwrap(), page, passkey)));
+            let keys = Arc::new(Mutex::new(phone));
             let agent = agent_running.then(|| Arc::new(MemoryStore::default()));
             let store: Arc<dyn AnswerStore> = match &agent {
                 Some(agent) => agent.clone(),
@@ -1895,9 +1827,10 @@ pub(crate) mod tests {
     /// a photograph of the sheet's QR yields, pasted bare.
     const SHEET_SECRET: &str = "7241754c592f2bcee9ced8b12e5966d8a967db12";
 
-    /// A terminal that pastes whatever `paste` decides, as the page would.
+    /// A terminal that pastes whatever `paste` decides, as the phone's
+    /// owner would.
     fn pasting(
-        paste: impl Fn(&PageKeys, &ShownRecord) -> Option<String> + Send + Sync + 'static,
+        paste: impl Fn(&PhoneKeys, &ShownRecord) -> Option<String> + Send + Sync + 'static,
     ) -> TerminalFactory {
         Box::new(move |env: Env| {
             Arc::new(ScriptedTerminal::new(
@@ -1909,7 +1842,7 @@ pub(crate) mod tests {
 
     /// A terminal whose person does as told while the command waits.
     fn reacting(
-        react: impl FnOnce(&PageKeys, &Path, &MemoryStore, &ShownRecord) + Send + 'static,
+        react: impl FnOnce(&PhoneKeys, &Path, &MemoryStore, &ShownRecord) + Send + 'static,
     ) -> TerminalFactory {
         Box::new(move |env: Env| {
             let on_show = {
@@ -1955,7 +1888,7 @@ pub(crate) mod tests {
         let rig = Rig::new(
             true,
             false,
-            pasting(|keys, shown| Some(page_answer(keys, shown, Some(ANSWER)))),
+            pasting(|keys, shown| Some(phone_answer(keys, shown, Some(ANSWER)))),
         );
         let answer = rig.ask(Operation::Unlock).unwrap();
         assert_eq!(answer.response.as_slice(), ANSWER);
@@ -1966,7 +1899,7 @@ pub(crate) mod tests {
         assert_eq!(shown.len(), 1);
         assert_eq!(
             shown[0].block.heading,
-            "Approve on the approval page: open vault 'work'"
+            "Approve on your phone: open vault 'work'"
         );
         assert!(shown[0].link.contains("/approve.html#"));
         assert!(
@@ -1986,7 +1919,7 @@ pub(crate) mod tests {
         let rig = Rig::new(
             true,
             false,
-            pasting(|keys, shown| Some(page_denial(keys, shown, "not while I am away"))),
+            pasting(|keys, shown| Some(phone_denial(keys, shown, "not while I am away"))),
         );
         let err = rig.ask(Operation::Unlock).unwrap_err();
         assert_eq!(err, ResponseError::Denied("not while I am away".into()));
@@ -2040,7 +1973,7 @@ pub(crate) mod tests {
                 move |keys, shown| match paste.fetch_add(1, Ordering::SeqCst) {
                     0 => Some(SHEET_SECRET.into()),
                     1 => Some(format!("passlane-vkey:v=1;k={SHEET_SECRET}")),
-                    _ => Some(page_answer(keys, shown, Some(ANSWER))),
+                    _ => Some(phone_answer(keys, shown, Some(ANSWER))),
                 }
             }),
         );
@@ -2058,15 +1991,13 @@ pub(crate) mod tests {
         for note in &notes {
             assert!(note.contains("recovery secret"), "{note}");
             assert!(note.contains("not an approval response"), "{note}");
-            // The rig's holder is the approval page: the guidance
-            // sends the secret there, not to an app.
-            assert_eq!(note, sheet_secret_guidance(true));
-            assert!(note.contains("It belongs on the approval page"), "{note}");
+            // The guidance sends the secret to the phone.
+            assert_eq!(*note, SHEET_SECRET_GUIDANCE);
+            assert!(note.contains("It belongs on your phone"), "{note}");
             assert!(
-                note.contains("Paste the approval response the page shows after you approve"),
+                note.contains("Paste the approval response the app copies after you approve"),
                 "{note}"
             );
-            assert!(!note.contains("phone") && !note.contains("the app "), "{note}");
             assert!(
                 !note.contains(SHEET_SECRET),
                 "the secret is never echoed: {note}"
@@ -2105,7 +2036,7 @@ pub(crate) mod tests {
                             .split_whitespace()
                             .collect::<String>(),
                     ),
-                    _ => Some(page_answer(keys, shown, Some(ANSWER))),
+                    _ => Some(phone_answer(keys, shown, Some(ANSWER))),
                 }
             }),
         );
@@ -2121,16 +2052,15 @@ pub(crate) mod tests {
         assert_eq!(notes.len(), 2, "{notes:?}");
         for note in &notes {
             assert!(note.contains("the approval link, not an approval response"), "{note}");
-            assert_eq!(note, request_link_guidance(true));
-            assert!(note.contains("The link opens the approval page"), "{note}");
+            assert_eq!(*note, REQUEST_LINK_GUIDANCE);
+            assert!(note.contains("The link goes to your phone"), "{note}");
             assert!(
                 note.contains(
-                    "the approval response the page shows after you approve (one long run of \
+                    "the approval response the app copies after you approve (one long run of \
                      letters and digits, not a link)"
                 ),
                 "{note}"
             );
-            assert!(!note.contains("phone") && !note.contains("the app "), "{note}");
         }
         // The refusals spent nothing: one request, consumed by the one
         // real response.
@@ -2246,26 +2176,18 @@ pub(crate) mod tests {
         assert!(looks_like_request_link("  https://example/x.html#a\n"));
     }
 
-    /// The save block's advice is worded for the holder's approval screen
-    /// (passlane#94, review round 3): the app's screen has the choice of
-    /// a time limit, the approval page does not — its users are pointed
-    /// at `unlock --session` instead, so neither is told to use an
-    /// option their screen does not offer.
+    /// The save block's advice is worded for the app's approval screen,
+    /// which has the choice of a time limit (passlane#94).
     #[test]
-    fn the_save_advice_follows_the_holders_approval_screen() {
+    fn the_save_advice_names_the_time_limit() {
         assert_eq!(
-            second_approval_advice(false),
+            SECOND_APPROVAL_ADVICE,
             "This command needs two approvals: one to open, one to save. A save always \
              asks;\nto skip the open in later commands, choose a time limit when you approve it."
         );
-        assert_eq!(
-            second_approval_advice(true),
-            "This command needs two approvals: one to open, one to save. A save always \
-             asks;\nto skip the open, run 'passlane unlock --session' first."
-        );
     }
 
-    /// A request as the block is built from it: an app holder, the link
+    /// A request as the block is built from it: the link
     /// shown and copied, the first approval of the run — each test
     /// changes what it is about.
     fn shown_for<'a>(request: &'a PhoneRequest, link: &'a str) -> Shown<'a> {
@@ -2275,7 +2197,6 @@ pub(crate) mod tests {
             rid: "0123456789abcdef0123456789abcdef",
             exp: 1_800_000_000 + 290,
             link_on_stdout: false,
-            held_by_page: false,
             link_shown: true,
             qr: Qr::Drawn("(QR code)\n".into()),
             link_copied: true,
@@ -2334,16 +2255,13 @@ pub(crate) mod tests {
         assert_eq!(block.advice, None);
         assert_eq!(
             block.instruction,
-            instruction(&Operation::Unlock, false, Way::CodeOrLink),
+            instruction(&Operation::Unlock, Way::CodeOrLink),
             "approving a save is approving an open"
         );
 
         shown.second_approval = true;
         let block = ApprovalBlock::in_time_zone(&shown, 1_800_000_000, &chrono::Utc);
-        assert_eq!(block.advice, Some(second_approval_advice(false)));
-        shown.held_by_page = true;
-        let block = ApprovalBlock::in_time_zone(&shown, 1_800_000_000, &chrono::Utc);
-        assert_eq!(block.advice, Some(second_approval_advice(true)));
+        assert_eq!(block.advice, Some(SECOND_APPROVAL_ADVICE));
     }
 
     /// Creating the key is the one approval with more to it than
@@ -2396,35 +2314,6 @@ pub(crate) mod tests {
         assert_eq!(block.clipboard_notice, None);
     }
 
-    /// A vault whose key is held by the approval page is approved
-    /// there: the block names the page and leads with the link.
-    #[test]
-    fn a_page_holders_block_names_the_page() {
-        let request = request_to(Operation::Unlock);
-        let mut shown = shown_for(&request, LINK);
-        shown.held_by_page = true;
-        let block = ApprovalBlock::in_time_zone(&shown, 1_800_000_000, &chrono::Utc);
-        assert_eq!(
-            block.heading,
-            "Approve on the approval page: open vault 'work'"
-        );
-        assert_eq!(
-            block.instruction,
-            "Open the link, or scan the code, and approve on the page. Then paste the response \
-             here."
-        );
-        let request = request_to(Operation::EnrollKey);
-        let mut shown = shown_for(&request, LINK);
-        shown.held_by_page = true;
-        let block = ApprovalBlock::in_time_zone(&shown, 1_800_000_000, &chrono::Utc);
-        assert_eq!(
-            block.instruction,
-            "Open the link, or scan the code. The page creates the key and shows a recovery \
-             sheet:\nsave or print the sheet, then type its secret back on the page. Paste the \
-             response here."
-        );
-    }
-
     /// A link that could not be copied is still shown, without the
     /// notice.
     #[test]
@@ -2449,29 +2338,18 @@ pub(crate) mod tests {
         assert_eq!(expiry_line(now - 5, now, &chrono::Utc).unwrap(), "Expires 07:59 (0 min).");
     }
 
-    /// The guidance for a wrong paste names the holder the block above
-    /// the prompt named: the app on a phone, or the approval page.
+    /// The guidance for a wrong paste names the phone, as the block
+    /// above the prompt does.
     #[test]
-    fn the_wrong_paste_guidance_follows_the_holder() {
-        let app = sheet_secret_guidance(false);
-        assert!(app.contains("It belongs on your phone: where the app asks"), "{app}");
-        assert!(app.contains("the approval response the app copies"), "{app}");
-        let page = sheet_secret_guidance(true);
-        assert!(page.contains("It belongs on the approval page: where the page asks"), "{page}");
-        assert!(!page.contains("phone") && !page.contains(" app "), "{page}");
-
-        let app = request_link_guidance(false);
-        assert!(app.contains("The link goes to your phone."), "{app}");
-        let page = request_link_guidance(true);
-        assert!(page.contains("The link opens the approval page."), "{page}");
-        assert!(!page.contains("phone") && !page.contains(" app "), "{page}");
-        for text in [
-            sheet_secret_guidance(false),
-            sheet_secret_guidance(true),
-            request_link_guidance(false),
-            request_link_guidance(true),
-        ] {
+    fn the_wrong_paste_guidance_names_the_phone() {
+        let secret = SHEET_SECRET_GUIDANCE;
+        assert!(secret.contains("It belongs on your phone: where the app asks"), "{secret}");
+        assert!(secret.contains("the approval response the app copies"), "{secret}");
+        let link = REQUEST_LINK_GUIDANCE;
+        assert!(link.contains("The link goes to your phone."), "{link}");
+        for text in [secret, link] {
             assert!(text.contains("not an approval response"), "{text}");
+            assert!(!text.contains("approval page"), "{text}");
         }
     }
 
@@ -2486,18 +2364,14 @@ pub(crate) mod tests {
         );
     }
 
-    /// The offer after an open names the vault and the approver, not
-    /// the session agent, and promises only what a hold gives: the
-    /// approver is skipped, for the time or until a save.
+    /// The offer after an open names the vault and the phone, not the
+    /// session agent, and promises only what a hold gives: the phone is
+    /// skipped, for the time or until a save.
     #[test]
-    fn the_hold_offer_asks_about_skipping_the_approver() {
+    fn the_hold_offer_asks_about_skipping_the_phone() {
         assert_eq!(
-            hold_offer("work", false, 60),
+            hold_offer("work", 60),
             "Skip the phone for vault 'work' for 60 minutes, or until the next save?"
-        );
-        assert_eq!(
-            hold_offer("work", true, 60),
-            "Skip the approval page for vault 'work' for 60 minutes, or until the next save?"
         );
     }
 
@@ -2523,20 +2397,15 @@ pub(crate) mod tests {
     // -- passlane#116: when the QR code and the link are shown --
 
     /// What a person at the terminal is shown for an open, with the
-    /// given options, holder and terminal: the request is emitted, the
+    /// given options and terminal: the request is emitted, the
     /// paste is cancelled, and what the terminal was handed is returned
     /// with the links the clipboard got.
     fn shown_at_a_terminal(
         options: DisplayOptions,
-        held_by_page: bool,
         qr: Option<Qr>,
     ) -> (ShownRecord, Vec<String>) {
         let mut rig = Rig::new(true, false, pasting(|_, _| None));
         rig.transport.options = options;
-        if !held_by_page {
-            // The app on a phone: a pin without the page's passkey.
-            rig.transport.holder.webauthn = None;
-        }
         if let Some(qr) = qr {
             *rig.terminal.qr.lock().unwrap() = qr;
         }
@@ -2555,7 +2424,7 @@ pub(crate) mod tests {
     /// link anywhere in the block, the clipboard untouched.
     #[test]
     fn by_default_the_block_is_the_qr_code_without_the_link() {
-        let (shown, copied) = shown_at_a_terminal(DisplayOptions::default(), false, None);
+        let (shown, copied) = shown_at_a_terminal(DisplayOptions::default(), None);
         assert!(shown.qr_drawn);
         assert_eq!(
             shown.block.heading,
@@ -2587,7 +2456,7 @@ pub(crate) mod tests {
             link: true,
             no_qr: false,
         };
-        let (shown, copied) = shown_at_a_terminal(options, false, None);
+        let (shown, copied) = shown_at_a_terminal(options, None);
         assert!(shown.qr_drawn);
         assert_eq!(shown.block.link.as_deref(), Some(shown.link.as_str()));
         assert_eq!(
@@ -2615,7 +2484,7 @@ pub(crate) mod tests {
             link: false,
             no_qr: true,
         };
-        let (shown, copied) = shown_at_a_terminal(options, false, Some(Qr::Off));
+        let (shown, copied) = shown_at_a_terminal(options, Some(Qr::Off));
         assert!(!shown.qr_drawn);
         assert_eq!(shown.block.link.as_deref(), Some(shown.link.as_str()));
         assert_eq!(shown.block.qr_note, None);
@@ -2635,7 +2504,7 @@ pub(crate) mod tests {
             link: true,
             no_qr: true,
         };
-        let (shown, copied) = shown_at_a_terminal(options, false, Some(Qr::Off));
+        let (shown, copied) = shown_at_a_terminal(options, Some(Qr::Off));
         assert!(!shown.qr_drawn);
         assert_eq!(shown.block.link.as_deref(), Some(shown.link.as_str()));
         assert_eq!(
@@ -2645,41 +2514,11 @@ pub(crate) mod tests {
         assert_eq!(copied, vec![shown.link.clone()]);
     }
 
-    /// A vault whose key is held by the approval page can only be
-    /// approved there: its link is shown and copied without `--link`.
-    #[test]
-    fn a_page_holder_gets_the_link_without_being_asked() {
-        let (shown, copied) = shown_at_a_terminal(DisplayOptions::default(), true, None);
-        assert!(shown.qr_drawn);
-        assert_eq!(
-            shown.block.heading,
-            "Approve on the approval page: open vault 'work'"
-        );
-        assert_eq!(shown.block.link.as_deref(), Some(shown.link.as_str()));
-        assert_eq!(
-            shown.block.clipboard_notice,
-            Some("Link copied to the clipboard.")
-        );
-        assert_eq!(copied, vec![shown.link.clone()]);
-
-        // Without the QR code the page's block is the link alone.
-        let options = DisplayOptions {
-            link: false,
-            no_qr: true,
-        };
-        let (shown, copied) = shown_at_a_terminal(options, true, Some(Qr::Off));
-        assert_eq!(
-            shown.block.instruction,
-            "Open the link and approve on the page. Then paste the response here."
-        );
-        assert_eq!(copied, vec![shown.link.clone()]);
-    }
-
     /// A terminal narrower than the QR code: no code, one line saying
     /// why, then the link — and no copy.
     #[test]
     fn a_narrow_terminal_gets_one_line_and_the_link() {
-        let (shown, copied) = shown_at_a_terminal(DisplayOptions::default(), false, Some(NARROW));
+        let (shown, copied) = shown_at_a_terminal(DisplayOptions::default(), Some(NARROW));
         assert!(!shown.qr_drawn);
         assert_eq!(
             shown.block.qr_note.as_deref(),
@@ -2697,7 +2536,7 @@ pub(crate) mod tests {
             link: true,
             no_qr: false,
         };
-        let (shown, copied) = shown_at_a_terminal(options, false, Some(NARROW));
+        let (shown, copied) = shown_at_a_terminal(options, Some(NARROW));
         assert!(shown.block.qr_note.is_some());
         assert_eq!(copied, vec![shown.link.clone()]);
     }
@@ -2708,7 +2547,7 @@ pub(crate) mod tests {
     #[test]
     fn a_redirected_stderr_gets_the_link_and_no_qr_code() {
         let (shown, copied) =
-            shown_at_a_terminal(DisplayOptions::default(), false, Some(Qr::Unseen));
+            shown_at_a_terminal(DisplayOptions::default(), Some(Qr::Unseen));
         assert!(!shown.qr_drawn);
         assert!(
             !shown.link_on_stdout,
@@ -2762,7 +2601,6 @@ pub(crate) mod tests {
     fn a_link_that_fits_no_qr_code_is_shown() {
         let (shown, copied) = shown_at_a_terminal(
             DisplayOptions::default(),
-            false,
             Some(Qr::Failed(
                 "could not encode the QR code: data too long".into(),
             )),
@@ -2779,24 +2617,21 @@ pub(crate) mod tests {
     #[test]
     fn the_create_key_instruction_follows_the_way_in() {
         let create = Operation::EnrollKey;
-        assert!(instruction(&create, false, Way::Code).starts_with("Scan the code with"));
+        assert!(instruction(&create, Way::Code).starts_with("Scan the code with"));
         assert_eq!(
-            instruction(&create, false, Way::Link),
+            instruction(&create, Way::Link),
             "Open the link on your phone. The Passlane app creates the key and shows a recovery \
              sheet:\nsave or print the sheet, then scan it back in the app. Paste the response \
              here."
         );
-        assert_eq!(
-            instruction(&create, true, Way::Link),
-            "Open the link. The page creates the key and shows a recovery sheet:\n\
-             save or print the sheet, then type its secret back on the page. Paste the response \
-             here."
-        );
-        // Only a block with the code talks about scanning it.
-        for held_by_page in [false, true] {
-            for operation in [Operation::Unlock, Operation::EnrollKey] {
-                let text = instruction(&operation, held_by_page, Way::Link);
-                assert!(!text.contains("the code"), "{text}");
+        // Only a block with the code talks about scanning it, and no
+        // block sends the person to the approval page.
+        for operation in [Operation::Unlock, Operation::EnrollKey] {
+            let text = instruction(&operation, Way::Link);
+            assert!(!text.contains("the code"), "{text}");
+            for way in [Way::Code, Way::CodeOrLink, Way::Link] {
+                let text = instruction(&operation, way);
+                assert!(!text.contains("page"), "{text}");
             }
         }
     }
@@ -2808,12 +2643,16 @@ pub(crate) mod tests {
         // The clipboard copy fires where the paste-prompt does: with the
         // link the command just printed, byte-identical — the desk
         // ceremony's paste path, no terminal selection involved. The
-        // rig's holder is the approval page, whose link is always shown.
-        let rig = Rig::new(
+        // link is copied where it was asked for with `--link`.
+        let mut rig = Rig::new(
             true,
             false,
-            pasting(|keys, shown| Some(page_answer(keys, shown, Some(ANSWER)))),
+            pasting(|keys, shown| Some(phone_answer(keys, shown, Some(ANSWER)))),
         );
+        rig.transport.options = DisplayOptions {
+            link: true,
+            no_qr: false,
+        };
         rig.ask(Operation::Unlock).unwrap();
         let shown = rig.terminal().shown();
         let copied = rig.terminal().copied_links();
@@ -2852,7 +2691,7 @@ pub(crate) mod tests {
         );
 
         let rig = Rig::new(true, false, pasting(|keys, shown| {
-            Some(page_answer(keys, shown, Some(ANSWER)))
+            Some(phone_answer(keys, shown, Some(ANSWER)))
         }));
         rig.ask(Operation::Unlock).unwrap();
         let unlock = &rig.pending()[0];
@@ -2879,7 +2718,7 @@ pub(crate) mod tests {
             true,
             true,
             pasting(|keys, shown| {
-                Some(page_answer_scoped(
+                Some(phone_answer_scoped(
                     keys,
                     shown,
                     Some(ANSWER),
@@ -2920,7 +2759,7 @@ pub(crate) mod tests {
             true,
             false, // no agent, none startable: nothing could hold it
             pasting(|keys, shown| {
-                Some(page_answer_scoped(
+                Some(phone_answer_scoped(
                     keys,
                     shown,
                     Some(ANSWER),
@@ -3068,14 +2907,14 @@ pub(crate) mod tests {
         let state = tempfile::tempdir().unwrap();
         let dir = state.path().join("approvals");
         std::fs::create_dir_all(&dir).unwrap();
-        let (pin, page, passkey) = mock_page();
+        let (pin, phone) = mock_phone();
         pin_approver(&dir, pin.clone(), None).unwrap();
-        let keys = Arc::new(Mutex::new((load_identity(&dir).unwrap(), page, passkey)));
+        let keys = Arc::new(Mutex::new(phone));
         let keys_for_paste = keys.clone();
         let terminal = Arc::new(ScriptedTerminal::new(
             None,
             Box::new(move |shown| {
-                Some(page_answer_scoped(
+                Some(phone_answer_scoped(
                     &keys_for_paste.lock().unwrap(),
                     shown,
                     Some(ANSWER),
@@ -3214,14 +3053,14 @@ pub(crate) mod tests {
             let state = tempfile::tempdir().unwrap();
             let dir = state.path().join("approvals");
             std::fs::create_dir_all(&dir).unwrap();
-            let (pin, page, passkey) = mock_page();
+            let (pin, phone) = mock_phone();
             pin_approver(&dir, pin.clone(), None).unwrap();
-            let keys = Arc::new(Mutex::new((load_identity(&dir).unwrap(), page, passkey)));
+            let keys = Arc::new(Mutex::new(phone));
             let keys_for_paste = keys.clone();
             let terminal = Arc::new(ScriptedTerminal::new(
                 None,
                 Box::new(move |shown| {
-                    Some(page_answer_scoped(
+                    Some(phone_answer_scoped(
                         &keys_for_paste.lock().unwrap(),
                         shown,
                         Some(ANSWER),
@@ -3273,7 +3112,7 @@ pub(crate) mod tests {
         let rig = Rig::new(
             true,
             false,
-            pasting(|keys, shown| Some(page_answer(keys, shown, Some(ANSWER)))),
+            pasting(|keys, shown| Some(phone_answer(keys, shown, Some(ANSWER)))),
         );
         rig.ask(Operation::Unlock).unwrap();
         rig.ask(Operation::Save).unwrap();
@@ -3290,7 +3129,7 @@ pub(crate) mod tests {
         assert_eq!(rig.terminal().confirmations(), 1, "the offer was made");
         assert_eq!(
             rig.terminal().questions(),
-            ["Skip the approval page for vault 'work' for 60 minutes, or until the next save?"]
+            ["Skip the phone for vault 'work' for 60 minutes, or until the next save?"]
         );
         let notes = rig.terminal().notes();
         assert!(notes.is_empty(), "{notes:?}");
@@ -3344,7 +3183,7 @@ pub(crate) mod tests {
         let rig = Rig::new(
             true,
             false,
-            pasting(|keys, shown| Some(page_answer(keys, shown, Some(ANSWER)))),
+            pasting(|keys, shown| Some(phone_answer(keys, shown, Some(ANSWER)))),
         );
         rig.ask(Operation::Unlock).unwrap();
         rig.ask(Operation::Save).unwrap();
@@ -3352,11 +3191,9 @@ pub(crate) mod tests {
         assert_eq!(shown[0].block.advice, None, "the open is the first approval");
         assert_eq!(
             shown[1].block.heading,
-            "Approve on the approval page: save vault 'work'"
+            "Approve on your phone: save vault 'work'"
         );
-        // The rig's holder is the approval page, which has no choice of
-        // a time limit to point at.
-        assert_eq!(shown[1].block.advice, Some(second_approval_advice(true)));
+        assert_eq!(shown[1].block.advice, Some(SECOND_APPROVAL_ADVICE));
         let notes = rig.terminal().notes();
         assert!(notes.is_empty(), "the advice is in the block: {notes:?}");
     }
@@ -3393,7 +3230,7 @@ pub(crate) mod tests {
                     .as_ref()
                     .expect("agent")
                     .deposit("work", &"5a".repeat(32), ANSWER);
-                pasting(|keys, shown| Some(page_answer(keys, shown, Some(ANSWER))))(env)
+                pasting(|keys, shown| Some(phone_answer(keys, shown, Some(ANSWER))))(env)
             }),
         );
         // The unlock is served by the session: no request at all.
@@ -3424,7 +3261,7 @@ pub(crate) mod tests {
                     .as_ref()
                     .expect("agent")
                     .deposit_timed("work", &"5a".repeat(32), ANSWER);
-                pasting(|keys, shown| Some(page_answer(keys, shown, Some(ANSWER))))(env)
+                pasting(|keys, shown| Some(phone_answer(keys, shown, Some(ANSWER))))(env)
             }),
         );
         // The unlock is served by the still-live session: no request,
@@ -3522,7 +3359,7 @@ pub(crate) mod tests {
         // command's approval is not spent — with both request ids in the
         // message so the mixup explains itself.
         let pasted: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let keys_slot: Arc<Mutex<Option<Arc<Mutex<PageKeys>>>>> = Arc::new(Mutex::new(None));
+        let keys_slot: Arc<Mutex<Option<Arc<Mutex<PhoneKeys>>>>> = Arc::new(Mutex::new(None));
         let rig = Rig::new(true, false, {
             let pasted = pasted.clone();
             let keys_slot = keys_slot.clone();
@@ -3540,7 +3377,7 @@ pub(crate) mod tests {
         let _ = rig.ask(Operation::Unlock).unwrap_err();
         let shown = rig.terminal().shown();
         let keys = keys_slot.lock().unwrap().clone().unwrap();
-        let blob = page_answer(&keys.lock().unwrap(), &shown[0], Some(ANSWER));
+        let blob = phone_answer(&keys.lock().unwrap(), &shown[0], Some(ANSWER));
         *pasted.lock().unwrap() = Some(blob.clone());
         let err = rig.ask(Operation::Save).unwrap_err();
         let ResponseError::Unavailable(message) = &err else {
@@ -3608,7 +3445,7 @@ pub(crate) mod tests {
                 let mut slot = spent.lock().unwrap();
                 if slot.is_none() {
                     // Command one's own response, remembered verbatim.
-                    *slot = Some(page_answer(keys, shown, Some(ANSWER)));
+                    *slot = Some(phone_answer(keys, shown, Some(ANSWER)));
                 }
                 slot.clone()
             })
@@ -3652,13 +3489,10 @@ pub(crate) mod tests {
         let rig = Rig::new(
             true,
             false,
-            pasting(|keys: &PageKeys, shown| {
-                let (cli, page, passkey) = keys;
+            pasting(|keys: &PhoneKeys, shown| {
                 Some(
-                    mock_page_answer_at(
-                        cli,
-                        page,
-                        passkey,
+                    mock_phone_answer_at(
+                        keys,
                         &shown.rid,
                         Decision::Allow,
                         Some(ANSWER),
@@ -3703,14 +3537,13 @@ pub(crate) mod tests {
         );
         assert!(message.contains("re-run this command"), "{message}");
         // The whole guidance, once (design section 10.9), in the words
-        // of the approval block: the rig's holder is the approval page,
-        // and its terminal draws the QR code.
+        // of the approval block; the rig's terminal draws the QR code.
         let rid = &pending[0].rid[..8];
         assert_eq!(
             message,
             &format!(
                 "Vault 'work' needs its phone-held key to open (request {rid}…). The link is \
-                 on stdout and in the QR code above: open it and approve on the approval page, \
+                 on stdout and in the QR code above: open it on your phone and approve, \
                  then give the response to 'passlane approve' (paste it at its prompt, or pipe it in) and re-run this command."
             )
         );
@@ -3806,7 +3639,7 @@ pub(crate) mod tests {
             false,
             true,
             reacting(|keys, dir, agent, shown| {
-                let blob = page_answer(keys, shown, Some(ANSWER));
+                let blob = phone_answer(keys, shown, Some(ANSWER));
                 let verified =
                     approvals::verify_response(dir, &blob, Disposition::Grant, &crate::approvals::TestKeys, &|handoff| {
                         assert_eq!(handoff.kind, RequestKind::Save);
@@ -3839,7 +3672,7 @@ pub(crate) mod tests {
         assert!(
             notes[0].starts_with(&format!(
                 "Vault 'work' needs its phone-held key to save (request {rid}…). The link is \
-                 on stdout and in the QR code above: open it and approve on the approval page, \
+                 on stdout and in the QR code above: open it on your phone and approve, \
                  then give the response to 'passlane approve' (paste it at its prompt, or pipe it in). This command waits for it \
                  until "
             )),
@@ -3863,7 +3696,7 @@ pub(crate) mod tests {
             false,
             true,
             reacting(|keys, dir, agent, shown| {
-                let blob = page_answer(keys, shown, Some(ANSWER));
+                let blob = phone_answer(keys, shown, Some(ANSWER));
                 approvals::verify_response(dir, &blob, Disposition::Grant, &crate::approvals::TestKeys, &|handoff| {
                     assert_eq!(handoff.kind, RequestKind::EnrollKey);
                     agent.deposit("work", handoff.challenge.unwrap(), ANSWER);
@@ -3937,7 +3770,7 @@ pub(crate) mod tests {
             false,
             true,
             reacting(|keys, dir, _agent, shown| {
-                approvals::approve_response(dir, &page_denial(keys, shown, "no")).unwrap();
+                approvals::approve_response(dir, &phone_denial(keys, shown, "no")).unwrap();
             }),
         );
         let started = Instant::now();
@@ -4007,7 +3840,7 @@ pub(crate) mod tests {
                 // While the command waits at its prompt: nothing was
                 // handed to the agent, nothing is in the pending store.
                 assert!(!crate::approvals::TestKeys::holds(&shown.rid));
-                Some(page_answer(keys, shown, Some(ANSWER)))
+                Some(phone_answer(keys, shown, Some(ANSWER)))
             }),
         );
         let answer = rig.ask(Operation::Unlock).unwrap();
@@ -4029,7 +3862,7 @@ pub(crate) mod tests {
         let state = tempfile::tempdir().unwrap();
         let dir = state.path().join("approvals");
         std::fs::create_dir_all(&dir).unwrap();
-        let (pin, _page, _passkey) = mock_page();
+        let (pin, _phone) = mock_phone();
         pin_approver(&dir, pin.clone(), None).unwrap();
         let transport = LinkTransport {
             dir,
@@ -4158,7 +3991,7 @@ pub(crate) mod tests {
         let rig = Rig::new(
             true,
             false,
-            pasting(|keys, shown| Some(page_answer(keys, shown, Some(ANSWER)))),
+            pasting(|keys, shown| Some(phone_answer(keys, shown, Some(ANSWER)))),
         );
         rig.ask(Operation::EnrollKey).unwrap();
         let events = rig.log_lines();
@@ -4177,7 +4010,7 @@ pub(crate) mod tests {
         let rig = Rig::new(
             true,
             false,
-            pasting(|keys, shown| Some(page_denial(keys, shown, "no"))),
+            pasting(|keys, shown| Some(phone_denial(keys, shown, "no"))),
         );
         rig.ask(Operation::Unlock).unwrap_err();
         let events = rig.log_lines();
@@ -4189,7 +4022,7 @@ pub(crate) mod tests {
     fn holding(hold: bool) -> TerminalFactory {
         Box::new(move |env: Env| {
             let terminal =
-                pasting(move |keys, shown| Some(page_answer(keys, shown, Some(ANSWER))))(env);
+                pasting(move |keys, shown| Some(phone_answer(keys, shown, Some(ANSWER))))(env);
             *terminal.confirm_answers.lock().unwrap() = vec![hold].into();
             terminal
         })
@@ -4279,14 +4112,14 @@ pub(crate) mod tests {
         let state = tempfile::tempdir().unwrap();
         let dir = state.path().join("approvals");
         std::fs::create_dir_all(&dir).unwrap();
-        let (pin, page, passkey) = mock_page();
+        let (pin, phone) = mock_phone();
         pin_approver(&dir, pin.clone(), None).unwrap();
-        let keys = Arc::new(Mutex::new((load_identity(&dir).unwrap(), page, passkey)));
+        let keys = Arc::new(Mutex::new(phone));
         let keys_for_paste = keys.clone();
         let terminal = ScriptedTerminal::new(
             None,
             Box::new(move |shown| {
-                Some(page_answer(
+                Some(phone_answer(
                     &keys_for_paste.lock().unwrap(),
                     shown,
                     Some(ANSWER),
@@ -4361,16 +4194,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_holder_that_is_the_approval_page_is_not_asked() {
+        // A registry entry from before the page stopped holding keys:
+        // nothing is sent to the page, and the message is the way back.
+        let state = tempfile::tempdir().unwrap();
+        let (pin, _page, _passkey) = crate::approvals::mock_page();
+        let kid = pin.enc_kid().unwrap();
+        pin_approver(state.path(), pin, None).unwrap();
+        let err = holder_pin(state.path(), "work", &kid).unwrap_err();
+        assert_eq!(
+            err.message,
+            crate::actions::hwkey::page_holds_no_key("work", "approval-page")
+        );
+        assert!(
+            err.message.contains("'passlane --vault work hwkey remove --secret'"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains("'passlane --vault work hwkey add --phone'"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
     fn holder_pin_is_found_by_key_id() {
         let state = tempfile::tempdir().unwrap();
-        let (pin, _page, _passkey) = mock_page();
+        let (pin, _phone) = mock_phone();
         let kid = pin.enc_kid().unwrap();
         pin_approver(state.path(), pin.clone(), None).unwrap();
-        assert_eq!(holder_pin(state.path(), &kid).unwrap(), pin);
+        assert_eq!(holder_pin(state.path(), "work", &kid).unwrap(), pin);
 
-        let err = holder_pin(state.path(), "0000000000000000").unwrap_err();
+        let err = holder_pin(state.path(), "work", "0000000000000000").unwrap_err();
         assert!(err.message.contains("no longer pinned"), "{}", err.message);
-        assert!(err.message.contains("'approval-page' ("), "{}", err.message);
+        assert!(err.message.contains("'iPhone' ("), "{}", err.message);
         assert!(
             err.message.contains("'passlane hwkey remove --secret'"),
             "{}",
@@ -4378,7 +4236,7 @@ pub(crate) mod tests {
         );
 
         let empty = tempfile::tempdir().unwrap();
-        let err = holder_pin(empty.path(), "0000000000000000").unwrap_err();
+        let err = holder_pin(empty.path(), "work", "0000000000000000").unwrap_err();
         assert!(
             err.message.contains("'passlane approvals pair'"),
             "{}",

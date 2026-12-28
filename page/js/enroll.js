@@ -23,6 +23,7 @@ import {
   putApprover,
 } from "./keystore.js";
 import { concat, fromHex, sha256, toBase64Url, toHex } from "./lib.js";
+import { showRemovedKeysNotice } from "./retired-keys.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -190,6 +191,10 @@ function requireSecureContext() {
 }
 
 async function main() {
+  // Vault keys an earlier version of this page stored in this browser
+  // are deleted on load, with a notice that names their vaults —
+  // before an enrollment can write its record over one of them.
+  await showRemovedKeysNotice();
   try {
     const parsed = parseEnrollFragment(location.hash);
     $("link-ok").hidden = false;

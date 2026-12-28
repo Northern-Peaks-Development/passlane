@@ -1496,6 +1496,63 @@ pub(crate) fn mock_page() -> (PeerPin, IdentityKeys, p256::ecdsa::SigningKey) {
     (pin, page, passkey)
 }
 
+/// A mocked phone running the Passlane app: one identity that decrypts
+/// and signs. Returns the pin to trust it with and the keys to act it
+/// with.
+#[cfg(test)]
+pub(crate) fn mock_phone() -> (PeerPin, IdentityKeys) {
+    let app = IdentityKeys::generate(&mut OsRng).unwrap();
+    let pin = PeerPin::new(
+        "iPhone",
+        PublicKey::from_bytes(&app.encryption_public()).unwrap(),
+        PublicKey::from_bytes(&app.verifying_key().to_sec1_bytes()).unwrap(),
+        now_secs(),
+    );
+    (pin, app)
+}
+
+/// The mocked phone's answer to a request, sealed the way the app seals
+/// it: to the request's one-time response key, signed with the app's
+/// identity. An Allow of an open or a save carries the 20-byte
+/// HMAC-SHA1 `answer`.
+#[cfg(test)]
+pub(crate) fn mock_phone_answer(
+    app: &IdentityKeys,
+    request_rid: &str,
+    decision: Decision,
+    answer: Option<[u8; 20]>,
+    scope: Scope,
+) -> Envelope {
+    mock_phone_answer_at(app, request_rid, decision, answer, scope, now_secs())
+}
+
+/// [`mock_phone_answer`] sealed at an explicit time: the decision time
+/// the response header's authenticated `ts` carries.
+#[cfg(test)]
+pub(crate) fn mock_phone_answer_at(
+    app: &IdentityKeys,
+    request_rid: &str,
+    decision: Decision,
+    answer: Option<[u8; 20]>,
+    scope: Scope,
+    decision_at: u64,
+) -> Envelope {
+    passlane_approval::envelope::seal_response(
+        &mut OsRng,
+        app,
+        &test_response_key(request_rid),
+        Body::ApprovalResponse {
+            decision,
+            scope,
+            response: answer.map(|bytes| passlane_approval::message::SecretHex::from_bytes(&bytes)),
+        },
+        request_rid,
+        decision_at,
+        &Policy::default(),
+    )
+    .unwrap()
+}
+
 /// The public half of the response key of a request the tests emitted
 /// (or fabricated): what its approver seals to.
 #[cfg(test)]

@@ -342,7 +342,7 @@ impl HwKeyAction {
             Some(phone_key) => format!(
                 "Phone-held key enrolled for vault '{}': {}",
                 name,
-                crate::actions::approvals::describe_holder(phone_key, peers)
+                crate::actions::approvals::describe_holder(&name, phone_key, peers)
             ),
             None => format!("No phone-held key enrolled for vault '{}'.", name),
         });
@@ -366,77 +366,87 @@ impl HwKeyAction {
     }
 }
 
-/// Who holds a vault's key, in the words the messages use for it.
+/// Who holds a vault's key, in the words the messages use for it: the
+/// Passlane app on a paired phone. The approval page approves reveals
+/// and holds no vault key (passlane#149).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Holder {
     /// The name it was paired under.
     pub label: String,
-    /// The approval page holds the key, not the app on a phone.
-    pub page: bool,
 }
 
 impl Holder {
     pub(crate) fn of(pin: &passlane_approval::keys::PeerPin) -> Self {
         Self {
             label: pin.label.clone(),
-            page: pin.webauthn.is_some(),
         }
     }
 
-    /// `your phone 'iPhone'`, or `the approval page 'approval-page'`.
+    /// `your phone 'iPhone'`.
     pub(crate) fn phrase(&self) -> String {
-        if self.page {
-            format!("the approval page '{}'", self.label)
-        } else {
-            format!("your phone '{}'", self.label)
-        }
+        format!("your phone '{}'", self.label)
     }
 
     /// The half line under the factor answer that names the holder
     /// (design section 6): the only thing said between the answer and the
     /// approval block.
     pub(crate) fn using_line(&self) -> String {
-        if self.page {
-            format!("Using the approval page '{}'.", self.label)
-        } else {
-            format!("Using your phone '{}'.", self.label)
-        }
+        format!("Using your phone '{}'.", self.label)
     }
 }
 
-/// What to keep for the day the holder is lost, and the command that
+/// Whether a pin is the approval page (enrolled with `approvals enroll`)
+/// and not the Passlane app on a phone.
+pub(crate) fn is_approval_page(pin: &passlane_approval::keys::PeerPin) -> bool {
+    pin.webauthn.is_some()
+}
+
+/// The paired phones among the pins: the only holders of a vault's key.
+fn phones(peers: Vec<passlane_approval::keys::PeerPin>) -> Vec<passlane_approval::keys::PeerPin> {
+    peers
+        .into_iter()
+        .filter(|peer| !is_approval_page(peer))
+        .collect()
+}
+
+/// Why the approval page named with `--approver` is not given a key.
+fn page_is_no_holder(label: &str) -> String {
+    format!(
+        "'{label}' is the approval page, which approves reveals and holds no vault key. A \
+         vault's key is held by the Passlane app: pair it with 'passlane approvals pair', then \
+         run this command again."
+    )
+}
+
+/// What opening says about a vault whose registry entry names the
+/// approval page as the holder of its key. `label` is the page's pin.
+/// The two commands name the vault, so they act on it whichever vault
+/// is the active one.
+pub(crate) fn page_holds_no_key(vault: &str, label: &str) -> String {
+    format!(
+        "This vault's key was held by the approval page '{label}', and the approval page no \
+         longer holds keys. Remove the factor with the recovery sheet ('passlane --vault {vault} \
+         hwkey remove --secret'), then run 'passlane --vault {vault} hwkey add --phone' to keep \
+         the key in the Passlane app."
+    )
+}
+
+/// What to keep for the day the phone is lost, and the command that
 /// uses it. `recover` is that command for the vault in question.
-pub(crate) fn recovery_sheet_warning(page: bool, recover: &str) -> String {
-    if page {
-        format!(
-            "Keep the recovery sheet offline. Without the approval page it is the only way into \
-             this\n  vault ('{recover}')."
-        )
-    } else {
-        format!(
-            "Keep the recovery sheet offline. Without your phone it is the only way into this \
-             vault\n  ('{recover}')."
-        )
-    }
+pub(crate) fn recovery_sheet_warning(recover: &str) -> String {
+    format!(
+        "Keep the recovery sheet offline. Without your phone it is the only way into this \
+         vault\n  ('{recover}')."
+    )
 }
 
-/// The advice an enrollment ends with, in the terms of the holder's own
-/// approval screen: the app has the choice of a time limit; the approval
-/// page answers once only, so its users get the command that needs no
-/// such choice. It promises what a time limit gives and no more: a save
-/// rotates the seed, so it always asks. `unlock_session` is `passlane
-/// unlock --session` for the vault in question.
-pub(crate) fn time_limit_tip(page: bool, unlock_session: &str) -> String {
-    if page {
-        format!(
-            "Tip: a save always asks. To skip the open in later commands, run\n  \
-             '{unlock_session}' first."
-        )
-    } else {
-        "Tip: a save always asks. To skip the open in later commands, choose a time limit when \
-         you\n  approve it."
-            .to_string()
-    }
+/// The advice an enrollment ends with, in the terms of the app's
+/// approval screen, which has the choice of a time limit. It promises
+/// what a time limit gives and no more: a save rotates the seed, so it
+/// always asks.
+pub(crate) fn time_limit_tip() -> &'static str {
+    "Tip: a save always asks. To skip the open in later commands, choose a time limit when \
+     you\n  approve it."
 }
 
 /// The one statement `hwkey add --phone` ends with (design section 6):
@@ -462,12 +472,12 @@ fn enrolled_statement(vault: &str, holder: &Holder, active: bool, styled: bool) 
         ),
         style::paint(
             Role::Warning,
-            &recovery_sheet_warning(holder.page, &command("hwkey remove --secret")),
+            &recovery_sheet_warning(&command("hwkey remove --secret")),
             styled,
         ),
         style::paint(
             Role::Dim,
-            &time_limit_tip(holder.page, &command("unlock --session")),
+            time_limit_tip(),
             styled,
         ),
     ]
@@ -516,9 +526,9 @@ fn record_factor_to(
 pub(crate) fn choose_registered_holder(
     peers: Vec<passlane_approval::keys::PeerPin>,
 ) -> Result<passlane_approval::keys::PeerPin, Error> {
-    match peers.as_slice() {
+    match phones(peers).as_slice() {
         [] => Err(Error::new(
-            "No approver is pinned on this machine, so the phone that holds this vault's key \
+            "No phone is paired on this machine, so the phone that holds this vault's key \
              cannot be asked to verify it. The phone answers only the CLI it was paired with: \
              register the vault on the machine where it was enrolled, or bring that machine's \
              approval state over — approval_peers.json AND the approval identity, this CLI's \
@@ -534,7 +544,7 @@ pub(crate) fn choose_registered_holder(
         }
         many => {
             let labels: Vec<&str> = many.iter().map(|peer| peer.label.as_str()).collect();
-            let choice = inquire::Select::new(which_holder(many), labels.clone())
+            let choice = inquire::Select::new(WHICH_PHONE, labels.clone())
                 .with_help_message("The one this vault's key was created on.")
                 .prompt()
                 .map_err(|_| Error::new("registration aborted: no device was chosen"))?;
@@ -558,15 +568,15 @@ pub(crate) enum HolderChoice {
     Among(Vec<passlane_approval::keys::PeerPin>),
 }
 
-/// The pinned approver that will hold the vault's key: the one named by
-/// `--approver`, else the only one pinned, else the person's choice — and
-/// when nothing is pinned at all, the **app pairing** ceremony runs first
-/// (passlane#84). The page path stays explicit: a user without the app
-/// runs `passlane approvals enroll` beforehand, and this command then
-/// finds that pin here.
+/// The paired phone that will hold the vault's key: the one named by
+/// `--approver`, else the only one paired, else the person's choice — and
+/// when no phone is paired, the **app pairing** ceremony runs first
+/// (passlane#84). An enrolled approval page is not a holder
+/// (passlane#149): it is not offered, it is refused by name, and with
+/// only the page enrolled the pairing runs as with nothing paired.
 ///
 /// A terminal is needed only where a prompt cannot be avoided: pairing,
-/// or choosing between several pinned approvers. With one pinned (or
+/// or choosing between several paired phones. With one paired (or
 /// `--approver`), everything else — the holder's answers and, through
 /// the session agent, even the password — can arrive without a terminal,
 /// so enrollment works over SSH or from an agent platform too.
@@ -593,17 +603,25 @@ pub(crate) fn resolve_holder(approver: Option<&str>) -> Result<HolderChoice, Err
 
 fn holder_choice(
     approver: Option<&str>,
-    mut peers: Vec<passlane_approval::keys::PeerPin>,
+    peers: Vec<passlane_approval::keys::PeerPin>,
     at_a_terminal: bool,
 ) -> Result<HolderChoice, Error> {
+    // The approval page is refused by name before anything else is said.
+    if let Some(label) = approver
+        && peers
+            .iter()
+            .any(|peer| peer.label == label && is_approval_page(peer))
+    {
+        return Err(Error::new(&page_is_no_holder(label)));
+    }
+    let mut peers = phones(peers);
     if approver.is_none() && peers.len() != 1 && !at_a_terminal {
         return Err(Error::new(&match peers.as_slice() {
-            [] => "nothing is pinned yet, and pairing needs an interactive terminal: run \
-                   'passlane approvals pair' at a terminal — or 'passlane approvals enroll' \
-                   for the approval-page path — then re-run this command"
+            [] => "no phone is paired yet, and pairing needs an interactive terminal: run \
+                   'passlane approvals pair' at a terminal, then re-run this command"
                 .to_string(),
             many => format!(
-                "several approvers are pinned ({}), and choosing needs an interactive \
+                "several phones are paired ({}), and choosing needs an interactive \
                  terminal: name one with --approver <label>",
                 many.iter()
                     .map(|peer| peer.label.as_str())
@@ -621,13 +639,13 @@ fn holder_choice(
             .ok_or_else(|| {
                 let known: Vec<&str> = peers.iter().map(|peer| peer.label.as_str()).collect();
                 Error::new(&format!(
-                    "No pinned approver labeled '{label}'. {}",
+                    "No paired phone is named '{label}'. {}",
                     if known.is_empty() {
-                        "Nothing is pinned yet; run this without --approver to pair the app \
-                         first (or 'passlane approvals enroll' for the approval page)."
+                        "No phone is paired yet; run this without --approver to pair the \
+                         Passlane app first."
                             .to_string()
                     } else {
-                        format!("Pinned approvers: {}.", known.join(", "))
+                        format!("Paired phones: {}.", known.join(", "))
                     }
                 ))
             });
@@ -639,21 +657,12 @@ fn holder_choice(
     })
 }
 
-/// The question when several holders are paired: `Which phone?`, unless
-/// one of them is the approval page, which is not a phone.
-fn which_holder(paired: &[passlane_approval::keys::PeerPin]) -> &'static str {
-    if paired.iter().any(|peer| peer.webauthn.is_some()) {
-        "Which phone or approval page?"
-    } else {
-        "Which phone?"
-    }
-}
+/// The question when several phones are paired.
+const WHICH_PHONE: &str = "Which phone?";
 
 /// What is said before the pairing a first enrollment starts with.
 const PAIR_FIRST: &str = "No phone is paired yet, so pair first: the Passlane app you pair now \
-                          will hold the key for this vault. (No app? Cancel here, run 'passlane \
-                          approvals enroll' to use the approval page, then run this command \
-                          again.)";
+                          will hold the key for this vault.";
 
 /// What is said when `--label` was given but nothing is paired, because a
 /// holder already is — unless one already has that name.
@@ -696,7 +705,7 @@ pub(crate) fn settle_holder(
                 eprintln!("{note}");
             }
             let labels: Vec<&str> = many.iter().map(|peer| peer.label.as_str()).collect();
-            let choice = inquire::Select::new(which_holder(&many), labels.clone())
+            let choice = inquire::Select::new(WHICH_PHONE, labels.clone())
                 .with_help_message("The one that will hold the key for this vault.")
                 .prompt()
                 .map_err(|_| Error::new("enrollment aborted: no device was chosen"))?;
@@ -1128,7 +1137,6 @@ mod tests {
         // nothing about the holder's date or the session agent.
         let phone = Holder {
             label: "iPhone".into(),
-            page: false,
         };
         assert_eq!(
             enrolled_statement("work", &phone, true, false),
@@ -1147,7 +1155,6 @@ mod tests {
         // another vault.
         let phone = Holder {
             label: "iPhone".into(),
-            page: false,
         };
         let text = enrolled_statement("work", &phone, false, false);
         assert!(
@@ -1160,41 +1167,16 @@ mod tests {
     fn the_closing_statement_promises_no_more_than_a_time_limit_gives() {
         // A save rotates the seed, so it always asks: the tip must not
         // say that commands "do not ask again" during a time limit.
-        for page in [false, true] {
-            let tip = time_limit_tip(page, "passlane unlock --session");
-            assert!(tip.starts_with("Tip: a save always asks."), "{tip}");
-            assert!(tip.contains("To skip the open in later commands"), "{tip}");
-            assert!(!tip.contains("do not ask again"), "{tip}");
-        }
-    }
-
-    #[test]
-    fn a_key_held_by_the_approval_page_is_not_called_a_phone() {
-        // The page has no choice of a time limit, so its users are given
-        // the command instead — as in the save block.
-        let page = Holder {
-            label: "approval-page".into(),
-            page: true,
-        };
-        assert_eq!(
-            page.using_line(),
-            "Using the approval page 'approval-page'."
-        );
-        assert_eq!(
-            enrolled_statement("work", &page, false, false),
-            "Vault 'work' now needs the approval page 'approval-page' to open and save.\n\
-             ! Keep the recovery sheet offline. Without the approval page it is the only way into this\n\
-             \x20 vault ('passlane --vault work hwkey remove --secret').\n\
-             Tip: a save always asks. To skip the open in later commands, run\n\
-             \x20 'passlane --vault work unlock --session' first."
-        );
+        let tip = time_limit_tip();
+        assert!(tip.starts_with("Tip: a save always asks."), "{tip}");
+        assert!(tip.contains("To skip the open in later commands"), "{tip}");
+        assert!(!tip.contains("do not ask again"), "{tip}");
     }
 
     #[test]
     fn the_closing_statement_is_the_same_text_with_and_without_colour() {
         let phone = Holder {
             label: "iPhone".into(),
-            page: false,
         };
         let plain = enrolled_statement("work", &phone, true, false);
         let styled = enrolled_statement("work", &phone, true, true);
@@ -1210,12 +1192,118 @@ mod tests {
     fn the_holder_is_named_in_half_a_line() {
         let one = pin("iPhone");
         assert_eq!(Holder::of(&one).using_line(), "Using your phone 'iPhone'.");
-        let mut page = pin("approval-page");
+    }
+
+    /// A pin as `approvals enroll` writes it for the approval page.
+    fn page_pin(label: &str) -> passlane_approval::keys::PeerPin {
+        let mut page = pin(label);
         page.webauthn = Some(passlane_approval::keys::WebauthnPin {
             rp_id: "page.test".into(),
             origin: "https://page.test".into(),
         });
-        assert!(Holder::of(&page).page);
+        page
+    }
+
+    #[test]
+    fn the_approval_page_is_not_offered_as_a_holder() {
+        // One phone and the page: the phone is the holder, with no
+        // question, at a terminal or not.
+        for terminal in [true, false] {
+            match holder_choice(None, vec![page_pin("approval-page"), pin("iPhone")], terminal)
+                .unwrap()
+            {
+                HolderChoice::Known(one) => assert_eq!(one.label, "iPhone"),
+                other => panic!("the only phone is the holder: {other:?}"),
+            }
+        }
+        // Several phones and the page: the question lists the phones.
+        match holder_choice(
+            None,
+            vec![pin("a"), page_pin("approval-page"), pin("b")],
+            true,
+        )
+        .unwrap()
+        {
+            HolderChoice::Among(many) => {
+                let labels: Vec<&str> = many.iter().map(|peer| peer.label.as_str()).collect();
+                assert_eq!(labels, ["a", "b"]);
+            }
+            other => panic!("the phones are the choice: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn with_only_the_approval_page_enrolled_the_phone_pairing_starts() {
+        // As when nothing is paired: at a terminal the pairing runs,
+        // without one the command says what to run first.
+        assert!(matches!(
+            holder_choice(None, vec![page_pin("approval-page")], true).unwrap(),
+            HolderChoice::Pair
+        ));
+        let none = holder_choice(None, vec![page_pin("approval-page")], false)
+            .unwrap_err()
+            .message;
+        assert!(none.starts_with("no phone is paired yet"), "{none}");
+        assert!(
+            none.contains("'passlane approvals pair' at a terminal"),
+            "{none}"
+        );
+        assert!(!none.contains("approvals enroll"), "{none}");
+    }
+
+    #[test]
+    fn the_approval_page_named_with_approver_is_refused() {
+        // With and without a phone beside it, at a terminal or not.
+        for peers in [
+            vec![page_pin("approval-page")],
+            vec![pin("iPhone"), page_pin("approval-page")],
+        ] {
+            for terminal in [true, false] {
+                let err = holder_choice(Some("approval-page"), peers.clone(), terminal)
+                    .unwrap_err()
+                    .message;
+                assert_eq!(
+                    err,
+                    "'approval-page' is the approval page, which approves reveals and holds no \
+                     vault key. A vault's key is held by the Passlane app: pair it with \
+                     'passlane approvals pair', then run this command again."
+                );
+            }
+        }
+        // A name nothing has lists the phones only.
+        let unknown = holder_choice(
+            Some("c"),
+            vec![pin("iPhone"), page_pin("approval-page")],
+            true,
+        )
+        .unwrap_err()
+        .message;
+        assert_eq!(
+            unknown,
+            "No paired phone is named 'c'. Paired phones: iPhone."
+        );
+    }
+
+    #[test]
+    fn a_registered_vault_s_holder_is_a_phone() {
+        // Adding an existing vault: the page is not the holder asked for.
+        let one = choose_registered_holder(vec![page_pin("approval-page"), pin("iPhone")]).unwrap();
+        assert_eq!(one.label, "iPhone");
+        let err = choose_registered_holder(vec![page_pin("approval-page")])
+            .unwrap_err()
+            .message;
+        assert!(err.starts_with("No phone is paired on this machine"), "{err}");
+    }
+
+    #[test]
+    fn a_vault_whose_holder_is_the_approval_page_is_told_the_way_back() {
+        assert_eq!(
+            page_holds_no_key("work", "approval-page"),
+            "This vault's key was held by the approval page 'approval-page', and the approval \
+             page no longer holds keys. Remove the factor with the recovery sheet ('passlane \
+             --vault work hwkey remove --secret'), then run 'passlane --vault work hwkey add \
+             --phone' to keep the key in the Passlane app."
+        );
     }
 
     #[test]
@@ -1271,22 +1359,8 @@ mod tests {
             .unwrap_err()
             .message;
         assert!(
-            unknown.contains("No pinned approver labeled 'c'"),
+            unknown.contains("No paired phone is named 'c'"),
             "{unknown}"
-        );
-    }
-
-    #[test]
-    fn the_question_among_several_holders_does_not_call_the_page_a_phone() {
-        let mut page = pin("approval-page");
-        page.webauthn = Some(passlane_approval::keys::WebauthnPin {
-            rp_id: "page.test".into(),
-            origin: "https://page.test".into(),
-        });
-        assert_eq!(which_holder(&[pin("a"), pin("b")]), "Which phone?");
-        assert_eq!(
-            which_holder(&[pin("a"), page]),
-            "Which phone or approval page?"
         );
     }
 
@@ -1298,6 +1372,7 @@ mod tests {
         );
         assert!(!PAIR_FIRST.contains("pinned"), "{PAIR_FIRST}");
         assert!(!PAIR_FIRST.contains("approver"), "{PAIR_FIRST}");
+        assert!(!PAIR_FIRST.contains("approval page"), "{PAIR_FIRST}");
     }
 
     #[test]
@@ -1393,7 +1468,7 @@ mod tests {
         let err = choose_registered_holder(vec![]).unwrap_err();
         assert!(
             err.message
-                .contains("No approver is pinned on this machine"),
+                .contains("No phone is paired on this machine"),
             "{}",
             err.message
         );

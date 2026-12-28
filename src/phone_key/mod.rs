@@ -353,6 +353,7 @@ pub(crate) fn transport_source(config: &VaultConfig) -> Result<Arc<dyn ResponseS
     let dir = crate::approvals::state_dir();
     let holder = crate::phone_key::transport::holder_pin(
         &dir,
+        &config.name,
         &config
             .phone_key
             .as_ref()
