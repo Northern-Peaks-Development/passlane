@@ -118,7 +118,7 @@ impl OsKeychain {
 impl SecretStore for OsKeychain {
     fn get(&self, account: &str) -> Result<Option<Zeroizing<String>>, String> {
         let entry = self.entry(account)?;
-        let read = move || match entry.get_password() {
+        let read = move || match crate::keychain::store_call(|| entry.get_password()) {
             Ok(secret) => Ok(Some(Zeroizing::new(secret))),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(e.to_string()),
@@ -138,13 +138,13 @@ impl SecretStore for OsKeychain {
     }
 
     fn set(&self, account: &str, secret: &str) -> Result<(), String> {
-        self.entry(account)?
-            .set_password(secret)
-            .map_err(|e| e.to_string())
+        let entry = self.entry(account)?;
+        crate::keychain::store_call(|| entry.set_password(secret)).map_err(|e| e.to_string())
     }
 
     fn delete(&self, account: &str) -> Result<(), String> {
-        match self.entry(account)?.delete_credential() {
+        let entry = self.entry(account)?;
+        match crate::keychain::store_call(|| entry.delete_credential()) {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(e.to_string()),
         }
