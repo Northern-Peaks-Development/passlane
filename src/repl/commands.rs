@@ -19,6 +19,7 @@ pub enum ReplCommand {
     },
     Gen,
     Import {
+        item_type: ItemType,
         file_path: Option<String>,
     },
     Export {
@@ -124,8 +125,22 @@ pub fn parse_input(line: &str) -> ReplCommand {
         }
         "gen" => ReplCommand::Gen,
         "import" => {
-            let file_path = rest.first().map(|s| s.to_string());
-            ReplCommand::Import { file_path }
+            // import [otp] <file>: a first word that names the TOTP type,
+            // followed by a file, imports TOTP entries. Alone it is the
+            // file's name, as it always was.
+            let is_totp =
+                rest.len() > 1 && parse_item_type(&rest[0].to_lowercase()) == Some(ItemType::Totp);
+            if is_totp {
+                ReplCommand::Import {
+                    item_type: ItemType::Totp,
+                    file_path: Some(rest[1].to_string()),
+                }
+            } else {
+                ReplCommand::Import {
+                    item_type: ItemType::Credential,
+                    file_path: rest.first().map(|s| s.to_string()),
+                }
+            }
         }
         "export" => {
             // export [type] <file>
@@ -392,7 +407,11 @@ mod tests {
     #[test]
     fn test_import_with_path() {
         match parse_input("import /path/to/file.csv") {
-            ReplCommand::Import { file_path } => {
+            ReplCommand::Import {
+                item_type,
+                file_path,
+            } => {
+                assert_eq!(item_type, ItemType::Credential);
                 assert_eq!(file_path, Some("/path/to/file.csv".to_string()));
             }
             _ => panic!("Expected Import command"),
@@ -400,9 +419,39 @@ mod tests {
     }
 
     #[test]
+    fn test_import_otp_with_path() {
+        for input in ["import otp codes.csv", "import TOTP codes.csv"] {
+            match parse_input(input) {
+                ReplCommand::Import {
+                    item_type,
+                    file_path,
+                } => {
+                    assert_eq!(item_type, ItemType::Totp);
+                    assert_eq!(file_path, Some("codes.csv".to_string()));
+                }
+                _ => panic!("Expected Import command"),
+            }
+        }
+        // One word is a file name, whatever it is; other types are not
+        // imported and stay a file name too.
+        for (input, file) in [("import otp", "otp"), ("import cards cards.csv", "cards")] {
+            match parse_input(input) {
+                ReplCommand::Import {
+                    item_type,
+                    file_path,
+                } => {
+                    assert_eq!(item_type, ItemType::Credential);
+                    assert_eq!(file_path, Some(file.to_string()));
+                }
+                _ => panic!("Expected Import command"),
+            }
+        }
+    }
+
+    #[test]
     fn test_import_without_path() {
         match parse_input("import") {
-            ReplCommand::Import { file_path } => {
+            ReplCommand::Import { file_path, .. } => {
                 assert_eq!(file_path, None);
             }
             _ => panic!("Expected Import command"),

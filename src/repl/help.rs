@@ -15,7 +15,7 @@ Available commands:
   edit [type] [pattern]   Edit an existing entry
   delete [type] [pattern] Delete an entry
   gen                     Generate a random password
-  import <file>           Import credentials from a CSV file
+  import [otp] <file>     Import credentials (or TOTP entries) from a CSV file
   export [type] <file>    Export entries to a CSV file
   unlock                  Store the active vault's master password in keychain
   lock                    Remove the active vault's master password from keychain
@@ -86,12 +86,15 @@ gen — Generate a random password
         ),
         "import" => println!(
             r#"
-import <file> — Import credentials from a CSV file
+import [otp] <file> — Import credentials, or TOTP entries, from a CSV file
 
-  import /path/to/file.csv
+  import /path/to/file.csv      Import credentials
+  import otp codes.csv          Import TOTP entries
 
-  The CSV file should have columns: username, password, title
-  (older exports with a 'service' column are also accepted)"#
+  A credentials file should have columns: username, password, title
+  (older exports with a 'service' column are also accepted)
+  A TOTP file should have columns: label, secret
+  (issuer, algorithm, period, digits and website are optional)"#
         ),
         "export" => println!(
             r#"
@@ -99,7 +102,8 @@ export [type] <file> — Export entries to a CSV file
 
   export output.csv             Export all credentials
   export cards cards.csv        Export payment cards
-  export notes notes.csv        Export secure notes"#
+  export notes notes.csv        Export secure notes
+  export otp codes.csv          Export TOTP entries, with their secrets"#
         ),
         "lock" => println!(
             r#"

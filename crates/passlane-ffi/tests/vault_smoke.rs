@@ -172,6 +172,7 @@ fn a_plain_vault_opens_and_searches() {
             username: Some("user@example.com".to_string()),
             url: Some("https://github.com".to_string()),
             item_type: ItemType::Credential,
+            website: None,
         }
     );
 
@@ -383,4 +384,82 @@ fn the_scaffolding_exports_the_documented_ffi_symbols() {
         passlane_ffi::uniffi_passlane_ffi_fn_method_secretbytes_as_bytes as *const (),
     ];
     assert!(symbols.iter().all(|s| !s.is_null()));
+}
+
+/// passlane#172: a TOTP entry's summary carries its website, so the app
+/// can offer a code on its own site.
+#[test]
+fn a_totp_summary_carries_its_website() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault_path = dir.path().join("websites.kdbx");
+    let vault_path = vault_path.to_str().unwrap().to_string();
+    let totp = |label: &str, issuer: &str| {
+        Totp::new(
+            None,
+            &format!("otpauth://totp/{label}?secret={OTP_SECRET}&issuer={issuer}&digits=6"),
+            label,
+            issuer,
+            OTP_SECRET,
+            "SHA1",
+            30,
+            6,
+            None,
+        )
+    };
+    let mut vault = KeepassVault::new(&vault_path, PASSWORD, None, None).unwrap();
+    vault
+        .save_totps(&[
+            // The entry's URL field, as stored.
+            totp("Stored:alice", "Stored").with_website(Some("https://stored.example/login")),
+            // No URL field: an issuer that is a host name.
+            totp("issuer-account", "Issuer.Example"),
+            // No URL field: the label's part before the colon is one.
+            totp("label.example:alice@gmail.com", "Label"),
+            // A name and an account: no website.
+            totp("Plain:alice@gmail.com", "Plain"),
+        ])
+        .unwrap();
+    drop(vault);
+
+    let vault = PasslaneVault::open(vault_path, PASSWORD.to_string(), None, None).unwrap();
+    let website_of = |query: &str| {
+        let found = vault.search(query.to_string(), ItemType::Totp).unwrap();
+        assert_eq!(found.len(), 1, "one TOTP entry matches {query:?}");
+        let summary = found.into_iter().next().unwrap();
+        assert_eq!(summary.item_type, ItemType::Totp);
+        // The credential fields stay empty for a TOTP entry.
+        assert_eq!(summary.url, None);
+        assert_eq!(summary.username, None);
+        summary.website
+    };
+    assert_eq!(
+        website_of("Stored:alice").as_deref(),
+        Some("https://stored.example/login")
+    );
+    assert_eq!(
+        website_of("issuer-account").as_deref(),
+        Some("issuer.example")
+    );
+    assert_eq!(
+        website_of("label.example:alice").as_deref(),
+        Some("label.example")
+    );
+    assert_eq!(website_of("Plain:alice"), None);
+    // The website is searched too.
+    assert_eq!(website_of("stored.example/login").is_some(), true);
+    // A TOTP entry with a website is no credential.
+    assert!(
+        vault
+            .search(String::new(), ItemType::Credential)
+            .unwrap()
+            .is_empty()
+    );
+    // The other kinds carry no website.
+    let fixture = Fixture::plain("no-website");
+    let other = fixture.open();
+    for kind in [ItemType::Credential, ItemType::Note, ItemType::Payment] {
+        for summary in other.search(String::new(), kind).unwrap() {
+            assert_eq!(summary.website, None);
+        }
+    }
 }

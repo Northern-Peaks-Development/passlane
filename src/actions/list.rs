@@ -199,6 +199,10 @@ struct ListedTotp {
     id: String,
     label: String,
     issuer: String,
+    /// The website the codes are for (`Totp::website`); absent when the
+    /// entry names none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    website: Option<String>,
     secret: Option<String>,
     algorithm: String,
     period: u64,
@@ -213,6 +217,7 @@ impl ListedTotp {
             id: entry.id().to_string(),
             label: entry.label().to_string(),
             issuer: entry.issuer().to_string(),
+            website: entry.website(),
             secret: (!withheld).then(|| entry.secret().to_string()),
             algorithm: entry.algorithm().to_string(),
             period: entry.period(),
@@ -765,6 +770,9 @@ impl ListAction {
             lines.push(String::new());
             lines.push(format!("Label: {}", entry.label()));
             lines.push(format!("Issuer: {}", entry.issuer()));
+            if let Some(website) = entry.website() {
+                lines.push(format!("Website: {}", website));
+            }
             if verbose {
                 match withheld_reason(entry.agent_policy()) {
                     None => lines.push(format!("Secret: {}", entry.secret())),
@@ -1117,6 +1125,63 @@ mod tests {
         assert!(result.contains("Issuer: GitHub"));
         assert!(!result.contains("Secret:"));
         assert!(!result.contains("JBSWY3DPEHPK3PXP"));
+    }
+
+    #[test]
+    fn test_format_totp_plain_shows_the_website_where_a_credential_shows_its_url() {
+        let totp = |issuer: &str| {
+            Totp::new(
+                None,
+                "otpauth://totp/test",
+                "user@test.com",
+                issuer,
+                "JBSWY3DPEHPK3PXP",
+                "SHA1",
+                30,
+                6,
+                None,
+            )
+        };
+        let stored = totp("GitHub").with_website(Some("https://github.com/login"));
+        for verbose in [false, true] {
+            let result = ListAction::format_totp_plain(std::slice::from_ref(&stored), verbose);
+            assert!(
+                result.contains("Issuer: GitHub\nWebsite: https://github.com/login\n"),
+                "{result}"
+            );
+        }
+        // Without a stored website, an issuer that is a host name gives it.
+        let result = ListAction::format_totp_plain(&[totp("GitLab.com")], false);
+        assert!(result.contains("Website: gitlab.com"), "{result}");
+        // No website: no line.
+        let result = ListAction::format_totp_plain(&[totp("GitHub")], true);
+        assert!(!result.contains("Website"), "{result}");
+    }
+
+    #[test]
+    fn test_listed_totp_json_carries_the_website() {
+        let totp = Totp::new(
+            None,
+            "otpauth://totp/t?secret=JBSWY3DPEHPK3PXP",
+            "l",
+            "GitHub",
+            "JBSWY3DPEHPK3PXP",
+            "SHA1",
+            30,
+            6,
+            None,
+        );
+        let without: serde_json::Value =
+            serde_json::to_value(ListedTotp::from_entry(&totp, true)).unwrap();
+        assert!(without.get("website").is_none());
+        let with: serde_json::Value = serde_json::to_value(ListedTotp::from_entry(
+            &totp.with_website(Some("https://github.com")),
+            true,
+        ))
+        .unwrap();
+        // Metadata: present even when the secret is withheld.
+        assert_eq!(with["website"], "https://github.com");
+        assert!(with["secret"].is_null());
     }
 
     #[test]

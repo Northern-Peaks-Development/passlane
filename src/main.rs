@@ -165,7 +165,10 @@ pub fn cli() -> Command {
         )
         .subcommand(
             Command::new("csv")
-                .about("Imports credentials from a CSV file.")
+                .about("Imports credentials, or with -o one time password (OTP) entries, from a CSV file.")
+                .arg(arg!(
+                    -o --otp "Import one time password (OTP) entries. Columns: label and secret; optionally issuer, algorithm, period, digits and website."
+                ).action(ArgAction::SetTrue))
                 .arg(arg!(<FILE_PATH> "The the CSV file to import."))
         )
         .subcommand(
@@ -357,7 +360,7 @@ pub fn cli() -> Command {
                     -n --notes "Export secure notes."
                 ).action(ArgAction::SetTrue))
                 .arg(arg!(
-                    -o --otp "Shows one time passwords (OTPs)"
+                    -o --otp "Export one time password (OTP) entries, with their secrets."
                 ).action(ArgAction::SetTrue))
                 .arg(arg!(<file_path> "The the CSV file to export to."))
         )
