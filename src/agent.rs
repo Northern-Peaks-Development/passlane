@@ -126,8 +126,9 @@ struct ApprovalEvent<'a> {
     ts: String,
     /// `request`, `decision`, `blocked`, `grant` (a reveal served from
     /// the approval `passlane approve` took), `session` (a reveal served
-    /// from a live agent session) or `session_granted` (the owner chose
-    /// "Approve for this session").
+    /// from a live agent session), `session_granted` (the owner chose
+    /// "Approve for this session") or `key_removed` (`hwkey remove` took
+    /// a vault's second factor off).
     event: &'a str,
     /// Correlates a `decision` with its `request`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -157,6 +158,12 @@ struct ApprovalEvent<'a> {
     /// unix seconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     session_until: Option<u64>,
+    /// On `key_removed`: what opened the vault for the removal —
+    /// `hardware-key` (the key, touched), `phone-key` (the phone's
+    /// approval of the removal) or `recovery_secret` (the backed-up
+    /// secret, typed).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    by: Option<&'a str>,
 }
 
 /// How a request ended, as a `decision` line of the approval log says
@@ -271,6 +278,7 @@ impl ApprovalLog {
             request: logged(&approval_request_body(vault, entry, field)),
             decision: None,
             session_until: None,
+            by: None,
         });
     }
 
@@ -312,6 +320,7 @@ impl ApprovalLog {
             request: None,
             decision: Some(if approved { "approved" } else { "denied" }),
             session_until: None,
+            by: None,
         });
     }
 
@@ -333,6 +342,7 @@ impl ApprovalLog {
             request: logged(request),
             decision: None,
             session_until: None,
+            by: None,
         });
     }
 
@@ -354,6 +364,7 @@ impl ApprovalLog {
             request: None,
             decision: Some(decision.as_str()),
             session_until: None,
+            by: None,
         });
     }
 
@@ -385,6 +396,7 @@ impl ApprovalLog {
             request: None,
             decision: None,
             session_until: None,
+            by: None,
         });
     }
 
@@ -413,6 +425,7 @@ impl ApprovalLog {
             request: None,
             decision: Some("approved"),
             session_until: Some(until),
+            by: None,
         });
     }
 
@@ -439,6 +452,31 @@ impl ApprovalLog {
             request: None,
             decision: Some("approved"),
             session_until: None,
+            by: None,
+        });
+    }
+
+    /// Record that a vault's second factor was removed (`hwkey remove`):
+    /// written once the vault is saved without it. `factor` is the kind
+    /// that was enrolled (`hardware-key` or `phone-key`), `by` what
+    /// opened the vault for the removal. A phone's approval of a removal
+    /// has its `request` and `decision` lines as well; this line says
+    /// the key is off the vault.
+    pub fn log_key_removed(&self, vault: &str, factor: &str, by: &str) {
+        self.append(&ApprovalEvent {
+            ts: Utc::now().to_rfc3339(),
+            event: "key_removed",
+            id: None,
+            vault,
+            entry: "",
+            entry_id: None,
+            field: "remove_key",
+            policy: factor,
+            requester: requester(),
+            request: None,
+            decision: None,
+            session_until: None,
+            by: Some(by),
         });
     }
 
@@ -457,6 +495,7 @@ impl ApprovalLog {
             request: None,
             decision: None,
             session_until: None,
+            by: None,
         });
     }
 
@@ -1637,6 +1676,26 @@ mod tests {
             assert_eq!(events[0]["policy"], "phone-key");
             assert_eq!(events[0]["decision"], word);
         }
+    }
+
+    #[test]
+    fn a_removed_key_is_an_event_of_its_own() {
+        let (log, _dir) = log_in_tempdir();
+        log.log_key_removed("work", "hardware-key", "recovery_secret");
+        let events = lines(&log);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["event"], "key_removed");
+        assert_eq!(events[0]["vault"], "work");
+        assert_eq!(events[0]["field"], "remove_key");
+        assert_eq!(events[0]["policy"], "hardware-key");
+        assert_eq!(events[0]["by"], "recovery_secret");
+        assert!(events[0].get("decision").is_none());
+        assert!(events[0].get("id").is_none());
+
+        // No other event carries `by`.
+        let (log, _dir) = log_in_tempdir();
+        log.log_blocked("work", "Stripe test key", "password");
+        assert!(lines(&log)[0].get("by").is_none());
     }
 
     #[test]

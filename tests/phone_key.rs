@@ -1541,7 +1541,17 @@ fn removing_the_phone_key_is_approved_as_a_removal() {
             )
         })
         .collect();
-    assert_eq!(removal_lines, ["request ", "decision approved"]);
+    assert_eq!(
+        removal_lines,
+        ["request ", "decision approved", "key_removed "]
+    );
+    let removed = world
+        .log_events()
+        .into_iter()
+        .find(|e| e["event"] == "key_removed")
+        .expect("the removal is logged");
+    assert_eq!(removed["policy"], "phone-key");
+    assert_eq!(removed["by"], "phone-key");
 }
 
 #[test]

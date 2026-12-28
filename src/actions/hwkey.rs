@@ -7,13 +7,10 @@ use passlane_core::challenge::ChallengeFactor;
 use passlane_core::hwkey::HwKeyConfig;
 use passlane_core::vault::keepass_vault::KeepassVault;
 
-use crate::actions::{
-    Action, ChallengeKey, at_a_terminal, hardware_key_needs_a_terminal, unlock_keepass,
-};
+use crate::actions::{Action, ChallengeKey, at_a_terminal, unlock_keepass};
 use crate::hwkey;
 use crate::phone_key::ResponseSource;
 use crate::phone_key::transport::LinkTransport;
-use crate::session_agent::{SessionFactors, session_factors};
 use crate::ui::style::{self, Role, Stream};
 use crate::vault_registry::{self, PhoneKeyConfig, VaultConfig};
 use passlane_core::vault::entities::Error;
@@ -109,6 +106,16 @@ fn removal_question(vault: &str, enrolled: &Enrolled) -> String {
 /// afterwards.
 const REMOVAL_HELP: &str = "The vault then opens with the master password (and keyfile) alone.";
 
+/// What ends the removal of a hardware key that was started without a
+/// terminal, whatever a live session holds for the vault.
+fn hardware_key_removal_needs_a_terminal(vault: &str) -> String {
+    format!(
+        "Removing the hardware key from vault '{vault}' is confirmed at a terminal, and the key \
+         is touched for it. Nothing was changed: run 'passlane --vault {vault} hwkey remove' in \
+         an interactive terminal with the key connected."
+    )
+}
+
 fn confirm_removal(vault: &str, enrolled: &Enrolled) -> bool {
     use crate::ui::cancel::OrCancel;
     inquire::Confirm::new(&removal_question(vault, enrolled))
@@ -116,6 +123,54 @@ fn confirm_removal(vault: &str, enrolled: &Enrolled) -> bool {
         .with_help_message(REMOVAL_HELP)
         .prompt()
         .or_cancel()
+}
+
+/// The second half of a removal, once the vault is open: forget the
+/// enrollment, save the vault without the factor, and write the removal
+/// to the log. `record` writes the registry; `by_secret` says that the
+/// backed-up secret opened the vault, not the enrolled factor itself.
+fn strip_factor(
+    vault: &mut KeepassVault,
+    vault_name: &str,
+    enrolled: &Enrolled,
+    by_secret: bool,
+    record: &dyn Fn(Option<&Enrolled>) -> Result<(), Error>,
+    log: &crate::agent::ApprovalLog,
+) -> Result<(), Error> {
+    // Delete the config before touching the vault: if deletion fails,
+    // abort with the vault still protected by the factor, rather than
+    // stripping the factor first and leaving passlane demanding a factor
+    // the vault no longer requires.
+    record(None)?;
+    // A save without the factor needs no challenge.
+    if let Err(e) = vault.update_challenge_factor(None) {
+        // The vault on disk still requires the factor; put the config
+        // back so passlane keeps using it.
+        if let Err(restore_err) = record(Some(enrolled)) {
+            return Err(Error::new(&format!(
+                "Removing the second factor from the vault failed: {}. Restoring the \
+                 enrollment also failed: {}. The vault still needs the factor — for a \
+                 hardware key, re-add it to vault '{}' in {}; for a phone-held key, the \
+                 device's key and the recovery sheet still open it.",
+                e,
+                restore_err,
+                vault_name,
+                vault_registry::registry_file_display(),
+            )));
+        }
+        return Err(e);
+    }
+    // The removal is in the log as itself, whichever way it was done.
+    log.log_key_removed(
+        vault_name,
+        enrolled.log_name(),
+        if by_secret {
+            "recovery_secret"
+        } else {
+            enrolled.log_name()
+        },
+    );
+    Ok(())
 }
 
 /// Which challenge-response factor a vault is enrolled with.
@@ -126,6 +181,14 @@ enum Enrolled {
 }
 
 impl Enrolled {
+    /// What the approval log calls this kind of factor.
+    fn log_name(&self) -> &'static str {
+        match self {
+            Enrolled::Hwkey(_) => "hardware-key",
+            Enrolled::Phone(_) => "phone-key",
+        }
+    }
+
     /// What to tell someone who tries to add a second factor.
     fn already_enrolled(&self, vault: &str) -> Error {
         let what = match self {
@@ -273,9 +336,11 @@ impl HwKeyAction {
             )));
         };
         // How the vault opens for the removal: recovery types its secret
-        // in (a prompt, so a terminal); the enrolled factor otherwise —
-        // a hardware key on its device, a phone-held key by its holder's
-        // approval of the removal itself.
+        // in; the enrolled factor otherwise — a hardware key touched on
+        // its device, a phone-held key by its holder's approval of the
+        // removal itself. Every way is refused without a terminal and
+        // confirmed at one, and none uses what a live session holds for
+        // the factor: that opens the vault for other commands.
         let mut recovery_key = None;
         let key = match (&enrolled, secret) {
             (Enrolled::Phone(_), true) | (Enrolled::Hwkey(_), true) => {
@@ -293,30 +358,26 @@ impl HwKeyAction {
                     recovery_key.insert(hwkey::recovery_key_from_prompt()?),
                 ))
             }
-            (Enrolled::Hwkey(hwkey_config), false) => match session_factors(&config.name)? {
-                // A live session holds the vault's key factor: the key
-                // itself is not needed, and no touch is asked for.
-                SessionFactors::WithKeyFactor => ChallengeKey::Enrolled,
-                held => {
-                    // Without the key factor held, the enrolled key has to
-                    // be touched.
-                    if !at_a_terminal() {
-                        return Err(hardware_key_needs_a_terminal(
-                            &config,
-                            held == SessionFactors::PasswordOnly,
-                        ));
-                    }
-                    ChallengeKey::Given(Some(recovery_key.insert(ChallengeFactor::yubikey(
-                        hwkey_config.slot,
-                        hwkey_config.serial,
-                    )?)))
+            // A hardware key is taken off with the key itself: confirmed
+            // here first, at a terminal, then touched.
+            (Enrolled::Hwkey(hwkey_config), false) => {
+                if !at_a_terminal() {
+                    return Err(Error::new(&hardware_key_removal_needs_a_terminal(
+                        &config.name,
+                    )));
                 }
-            },
+                if !confirm_removal(&config.name, &enrolled) {
+                    return Ok(REMOVAL_ABORTED.to_string());
+                }
+                ChallengeKey::Given(Some(recovery_key.insert(ChallengeFactor::yubikey(
+                    hwkey_config.slot,
+                    hwkey_config.serial,
+                )?)))
+            }
             // A phone-held key is taken off by a removal the holder
             // approves as one: confirmed here first, at a terminal, then
             // asked of the phone as "remove the key" and answered there
-            // for this command alone. A live session's held answer opens
-            // the vault for other commands and is not used for this one.
+            // for this command alone.
             (Enrolled::Phone(_), false) => {
                 // The holder first: a vault whose holder cannot be asked
                 // at all is told the way back, wherever this runs.
@@ -347,29 +408,14 @@ impl HwKeyAction {
                 ));
             }
         };
-        // Delete the config before touching the vault: if deletion
-        // fails, abort with the vault still protected by the factor,
-        // rather than stripping the factor first and leaving passlane
-        // demanding a factor the vault no longer requires.
-        record_factor(&config.name, None)?;
-        // A save without the factor needs no challenge.
-        if let Err(e) = vault.update_challenge_factor(None) {
-            // The vault on disk still requires the factor; put the config
-            // back so passlane keeps using it.
-            if let Err(restore_err) = record_factor(&config.name, Some(&enrolled)) {
-                return Err(Error::new(&format!(
-                    "Removing the second factor from the vault failed: {}. Restoring the \
-                     enrollment also failed: {}. The vault still needs the factor — for a \
-                     hardware key, re-add it to vault '{}' in {}; for a phone-held key, the \
-                     device's key and the recovery sheet still open it.",
-                    e,
-                    restore_err,
-                    config.name,
-                    vault_registry::registry_file_display(),
-                )));
-            }
-            return Err(e);
-        }
+        strip_factor(
+            &mut vault,
+            &config.name,
+            &enrolled,
+            secret,
+            &|factor| record_factor(&config.name, factor),
+            &crate::agent::ApprovalLog::default_path(),
+        )?;
 
         Ok(removed_statement(&config.name, &enrolled))
     }
@@ -989,9 +1035,8 @@ mod tests {
         assert!(KeepassVault::open("master-pw", &config.path, None, None).is_ok());
     }
 
-    /// The strip-and-forget half of [`HwKeyAction::run_remove`], with the
-    /// registry writes injected: record(None) before the re-save, and the
-    /// enrollment put back when the re-save fails.
+    /// [`strip_factor`] on a vault opened with `challenge_response`, with
+    /// the registry writes injected and the log in a scratch directory.
     fn remove_factor(
         config: &VaultConfig,
         password: &str,
@@ -999,25 +1044,128 @@ mod tests {
         enrolled: Enrolled,
         record: &dyn Fn(Option<&Enrolled>) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        let logs = tempfile::tempdir().unwrap();
+        remove_factor_logging(
+            config,
+            password,
+            challenge_response,
+            enrolled,
+            false,
+            record,
+            &logs.path().join("approvals.log"),
+        )
+    }
+
+    fn remove_factor_logging(
+        config: &VaultConfig,
+        password: &str,
+        challenge_response: &ChallengeFactor,
+        enrolled: Enrolled,
+        by_secret: bool,
+        record: &dyn Fn(Option<&Enrolled>) -> Result<(), Error>,
+        log: &std::path::Path,
+    ) -> Result<(), Error> {
         let mut vault = KeepassVault::open_with_challenge_factor(
             password,
             &config.path,
             None,
             Some(challenge_response),
         )?;
-        record(None)?;
-        // A save without the factor needs no challenge.
-        if let Err(e) = vault.update_challenge_response(None) {
-            if let Err(restore_err) = record(Some(&enrolled)) {
-                return Err(Error::new(&format!(
-                    "Removing the second factor from the vault failed: {}. Restoring the \
-                     enrollment also failed: {}.",
-                    e, restore_err
-                )));
-            }
-            return Err(e);
-        }
-        Ok(())
+        strip_factor(
+            &mut vault,
+            &config.name,
+            &enrolled,
+            by_secret,
+            record,
+            &crate::agent::ApprovalLog::at(log),
+        )
+    }
+
+    fn logged(log: &std::path::Path) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    /// A vault enrolled with a hardware key, and the factor that answers
+    /// for the key: a secret-backed one, which computes what the key's
+    /// slot computes. (Touching a device is not something a test does.)
+    fn hardware_key_vault(dir: &std::path::Path) -> (VaultConfig, ChallengeFactor, Enrolled) {
+        let (mut config, _) = plain_vault(dir);
+        let key =
+            ChallengeFactor::from_secret_hex("0102030405060708090a0b0c0d0e0f1011121314").unwrap();
+        let hwkey = HwKeyConfig {
+            slot: 1,
+            serial: None,
+        };
+        KeepassVault::open("master-pw", &config.path, None, None)
+            .unwrap()
+            .update_challenge_factor(Some(key.clone()))
+            .unwrap();
+        config.hwkey = Some(hwkey.clone());
+        (config, key, Enrolled::Hwkey(hwkey))
+    }
+
+    /// The removal of a hardware key, from the open the key answers to
+    /// the end: the registry forgets the key, the vault is saved without
+    /// it, and the log says that the key itself removed it.
+    #[test]
+    fn removing_a_hardware_key_strips_the_factor_forgets_it_and_logs_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, key, enrolled) = hardware_key_vault(dir.path());
+        assert!(KeepassVault::open("master-pw", &config.path, None, None).is_err());
+        let log = dir.path().join("approvals.log");
+        let recorded = std::cell::RefCell::new(Vec::new());
+
+        remove_factor_logging(
+            &config,
+            "master-pw",
+            &key,
+            enrolled,
+            false,
+            &|factor| {
+                recorded.borrow_mut().push(factor.is_some());
+                Ok(())
+            },
+            &log,
+        )
+        .unwrap();
+
+        // The registry was told once, to forget the key.
+        assert_eq!(*recorded.borrow(), [false]);
+        KeepassVault::open("master-pw", &config.path, None, None)
+            .expect("the vault opens with the master password alone");
+        let events = logged(&log);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["event"], "key_removed");
+        assert_eq!(events[0]["vault"], config.name.as_str());
+        assert_eq!(events[0]["policy"], "hardware-key");
+        assert_eq!(events[0]["by"], "hardware-key");
+    }
+
+    /// A removal that did not happen is not in the log, and the registry
+    /// keeps the key.
+    #[test]
+    fn a_hardware_key_removal_the_registry_refuses_logs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, key, enrolled) = hardware_key_vault(dir.path());
+        let log = dir.path().join("approvals.log");
+
+        let err = remove_factor_logging(
+            &config,
+            "master-pw",
+            &key,
+            enrolled,
+            true,
+            &|_| Err(Error::new("registry is read-only")),
+            &log,
+        )
+        .unwrap_err();
+        assert_eq!(err.message, "registry is read-only");
+        assert!(KeepassVault::open("master-pw", &config.path, None, None).is_err());
+        assert!(logged(&log).is_empty());
     }
 
     /// The acceptance criterion for a lost phone: the secret on the
@@ -1217,6 +1365,32 @@ mod tests {
             "Remove the hardware key from vault 'work'?"
         );
         assert!(!removed_statement("work", &hwkey).contains("Passlane app"));
+    }
+
+    #[test]
+    fn a_hardware_key_removal_without_a_terminal_says_where_to_run_it() {
+        let said = hardware_key_removal_needs_a_terminal("work");
+        assert!(said.starts_with("Removing the hardware key from vault 'work'"));
+        assert!(said.contains("Nothing was changed"), "{said}");
+        assert!(
+            said.contains("'passlane --vault work hwkey remove' in an interactive terminal"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn the_log_names_the_kind_of_factor() {
+        let hwkey = Enrolled::Hwkey(HwKeyConfig {
+            slot: 1,
+            serial: None,
+        });
+        assert_eq!(hwkey.log_name(), "hardware-key");
+        let phone = Enrolled::Phone(PhoneKeyConfig {
+            holder_kid: KID.to_string(),
+            vault_uid: None,
+            enrolled_at: 0,
+        });
+        assert_eq!(phone.log_name(), "phone-key");
     }
 
     #[test]
