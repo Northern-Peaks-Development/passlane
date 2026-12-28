@@ -333,6 +333,9 @@ The phone is also the **default second factor when creating a vault**: `passlane
 ceremony during setup. Registering an existing phone-protected vault (e.g. from another machine)
 records the factor, so unlocks ask the phone instead of failing with a wrong-password error.
 
+`passlane hwkey remove` takes the key off the vault again: it is confirmed at a terminal and approved on the phone as a
+removal, each time, whatever approval is already held.
+
 The device shows a recovery sheet during enrollment and the key is not enrolled until its secret has been read back
 from a copy of that sheet — losing the device without the sheet loses the vault. The sheet secret also recovers a lost
 device (`passlane hwkey remove --secret`) and can be programmed into a YubiKey as a physical fallback. See

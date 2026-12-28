@@ -102,7 +102,7 @@ associated data; and its decision time must fall in the request's window
 **Where the private half lives** is the requester's choice, under one rule:
 
 > The response key of a request that is answered with a challenge response
-> (`unlock`, `save`, `enroll_key`) MUST NOT be written to persistent
+> (`unlock`, `save`, `enroll_key`, `remove_key`) MUST NOT be written to persistent
 > storage.
 
 The reference CLI follows it this way, and refuses to emit a request it
@@ -112,6 +112,7 @@ could not follow it for:
 |---|---|---|
 | `unlock`, `save`, `enroll_key` at a terminal | pasted at the prompt of the command that asked | in that command's memory; nothing else can redeem the response |
 | `unlock`, `save`, `enroll_key` without a terminal | through `passlane approve`, another process | in the session agent's memory (`passlane-agent`), where `passlane approve` reads it and erases it once the response is redeemed; with no agent the request is not made |
+| `remove_key` | pasted at the prompt of the command that asked; without a terminal the request is not made | in that command's memory |
 | `reveal` | through `passlane approve`, another process | in the pending-request record (an owner-only file) — its response is a decision and carries no secret |
 
 What remains, stated plainly:
@@ -337,8 +338,8 @@ vector. Existing pairs may re-approve over relays.
 
 The static approval page is an approver without the app. It approves
 reveals (`operation` `reveal`): its answer is a decision and carries no
-`response`. It holds no vault key and does not answer `unlock`, `save` or
-`enroll_key` (§7); those are the app's. The page is a static page plus
+`response`. It holds no vault key and does not answer `unlock`, `save`,
+`enroll_key` or `remove_key` (§7); those are the app's. The page is a static page plus
 **two** keys it manages, because a WebAuthn passkey can *sign* but cannot *decrypt*:
 its private key never leaves the authenticator, so it cannot perform the
 ECDH that HPKE needs. The page therefore enrolls:
@@ -419,13 +420,52 @@ response is redeemed or can no longer be. Sessions
 (`Scope::Timed`, passlane#54) let one approval serve until expiry while the
 vault's challenge is unchanged (it rotates on save).
 
-Three operations carry a challenge and are answered with a response:
+Four operations carry a challenge and are answered with a response:
 
 | `operation`  | Challenge                                   | When                                   |
 |--------------|---------------------------------------------|----------------------------------------|
 | `unlock`     | the file's KDF seed                         | every vault open                       |
 | `save`       | the new KDF seed                            | every save: the seed rotates each time |
 | `enroll_key` | the KDF seed the enrollment's write uses    | enrollment only: create the key        |
+| `remove_key` | the file's KDF seed                         | removal only: take the key off the vault |
+
+**Removal** is asked for by name. The command that takes the phone-held
+key off a vault opens the vault with the answer to a `remove_key` request
+and saves it without the key; that save needs no challenge:
+
+```text
+remove: approval_request{ RemoveKey, scope = once, challenge = the file's KDF seed }
+      [the approver shows a removal, not an open]
+      <─ approval_response{ response = HMAC(secret, challenge) }
+open with the response, save without the key
+```
+
+- A `remove_key` request MUST have the scope `once` and MUST carry a
+  challenge; a request of another shape is malformed, and a responder
+  refuses it when the body is validated.
+- A requester MUST obtain the answer from a new `remove_key` request each
+  time. It MUST NOT open the vault for a removal with an answer it holds
+  from an `unlock` approval, and it MUST NOT keep the answer of a
+  `remove_key` request for a later command.
+- A responder MUST show a `remove_key` request as a removal of the key,
+  apart from an open or a save, and MUST record it as one. It answers with
+  the key it holds and keeps the key: whether the approver then deletes
+  its copy is the owner's choice.
+- `remove_key` was added inside version 2: `unlock`, `save`, `enroll_key`
+  and `reveal` are unchanged, and builds from before and after it open
+  and save together. Only a removal needs both sides to know it. A
+  requester built before it never sends one, and removes nothing by
+  another approval in its place.
+
+**An operation the approver does not know.** An approver that reads an
+approval request whose `operation.kind` it does not know MUST answer
+nothing, and says that it is the side to update: the request comes from a
+newer requester. The reference crate refuses such a body with
+`UnknownOperation` (the FFI's `UnsupportedOperation`), carrying the name
+when it is shaped like one. A requester MUST NOT answer that refusal by
+asking for another operation instead. Builds from before this rule (the
+ones that predate `remove_key`) refuse the request too, with their
+parser's error for the unknown name.
 
 **Enrollment** is a single round (passlane#89): the re-key write itself
 issues the create-key request, so the one approval's answer is also the

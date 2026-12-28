@@ -283,7 +283,7 @@ pub(crate) fn describe_request(record: &PendingRequest) -> String {
             "{} with its phone-held key",
             crate::phone_key::action_name(record.kind, &record.vault)
         ),
-        RequestKind::EnrollKey => format!(
+        RequestKind::EnrollKey | RequestKind::RemoveKey => format!(
             "{} (a phone-held key)",
             crate::phone_key::action_name(record.kind, &record.vault)
         ),

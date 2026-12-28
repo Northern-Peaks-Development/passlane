@@ -38,8 +38,9 @@ Expires 08:13 (15 min).
 ```
 
 That block — a heading that says what the approval is for, the QR code,
-one instruction and the expiry — is the same for the three approvals a
-phone-held key gives: **open**, **save** and **create the key**. The
+one instruction and the expiry — is the same for the approvals a
+phone-held key gives: **open**, **save**, **create the key** and
+**remove the key**. The
 block goes to stderr; without a terminal on
 stdin the link is printed on stdout instead, with the request id, for an
 agent to relay.
@@ -487,9 +488,58 @@ approve what is perceptibly one action, twice. The recorded decision:
   match: with an agent, one run and one approval; without one, an
   interactive terminal.
 
+## Removing the key
+
+`passlane hwkey remove` takes the key off the vault. It is confirmed at
+the terminal and approved on the phone **as a removal**: the request's
+operation is `remove_key`, and the Passlane app shows "Remove the key
+from vault …", apart from an open or a save.
+
+```text
+$ passlane --vault work hwkey remove
+? Remove the phone-held key from vault 'work'? (y/N) y
+[The vault then opens with the master password (and keyfile) alone.]
+
+Approve on your phone: remove the key from vault 'work'
+<QR code>
+Scan the code with the Passlane app and approve, then paste the response here.
+Expires 21:53 (5 min).
+> Paste the approval response (empty to cancel) [input is not shown]:
+Received 628 characters.
+Second factor removed from vault 'work'. It now opens with the master password (and keyfile) only.
+The recovery sheet and the device's key no longer open this vault. The Passlane app still holds its
+copy of the key: remove it there too (Phone Key).
+```
+
+- **It runs at a terminal.** Without one the command makes no request
+  and says so: `Removing the phone-held key from vault 'work' is
+  confirmed and approved at a terminal. No request was made: …`. The
+  confirmation's default is No, and `Aborted. Nothing was changed.`
+  ends a removal that was not confirmed, before the phone is asked.
+- **The phone is asked every time.** An approval to open the vault that
+  the session agent holds (`unlock --session`, a timed approval, an
+  approval given through `passlane approve`) opens the vault for other
+  commands; it does not remove the key. The removal's request is
+  single-use, and its answer is used by this command and kept nowhere:
+  no "keep the vault open" offer follows it, and `passlane approve`
+  refuses a removal's response.
+- **Denied on the phone**, the command ends with `The approval was
+  denied: <reason>` and the vault keeps its key.
+- **The approval log** has the removal under its own name: the `request`
+  and `decision` lines carry `"field":"remove_key"`.
+- The app keeps its copy of the key until it is removed there; it opens
+  nothing once the vault is saved without it.
+- A phone with a version of the app from before this operation answers
+  the request with nothing: it says `The request could not be verified:
+  …` with its parser's reason, an unknown `remove_key`. (From this
+  version on, an app that meets an operation it does not know says so
+  and says to update the app.) passlane asks for nothing else in the
+  removal's place. Update the app, or remove the key with the recovery sheet (below).
+
 ## Recovery
 
-- **The sheet**: `passlane hwkey remove --secret` prompts for the
+- **The sheet**: `passlane hwkey remove --secret` asks `Remove the
+  phone-held key from vault '…'?` (the default is No), then prompts for the
   secret printed on it (or a backed-up YubiKey slot secret — same
   thing), opens the vault, and strips the factor. The prompt accepts
   the secret bare or as the `passlane-vkey:…` payload a scan of the

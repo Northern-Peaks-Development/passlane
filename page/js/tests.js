@@ -863,7 +863,7 @@ test("a link in another protocol version says which side to update", async () =>
 // -- what the page answers (passlane#149) ---------------------------------------
 
 test("approve page: a request for a vault's key gets the fixed message", () => {
-  for (const kind of ["unlock", "save", "enroll_key"]) {
+  for (const kind of ["unlock", "save", "enroll_key", "remove_key"]) {
     if (!isKeyOperation({ kind })) throw new Error(kind);
     // Such a request is never described as something to decide.
     let threw = false;

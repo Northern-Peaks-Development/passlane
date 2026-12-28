@@ -15,6 +15,7 @@ fn any_operation() -> impl Strategy<Value = Operation> {
         Just(Operation::Unlock),
         Just(Operation::Save),
         Just(Operation::EnrollKey),
+        Just(Operation::RemoveKey),
     ]
 }
 
@@ -39,14 +40,19 @@ fn any_request_body() -> impl Strategy<Value = Body> {
         any::<u64>(),
     )
         .prop_map(
-            |(vault_id, vault_name, operation, requester, scope, key_seed)| Body::ApprovalRequest {
-                vault_id,
-                vault_name,
-                operation,
-                requester,
-                scope,
-                challenge: None,
-                response_key: response_key(key_seed).public_hex(),
+            |(vault_id, vault_name, operation, requester, scope, key_seed)| {
+                // A removal is single-use and names its challenge; any
+                // other shape is refused when the body is validated.
+                let removal = operation == Operation::RemoveKey;
+                Body::ApprovalRequest {
+                    vault_id,
+                    vault_name,
+                    operation,
+                    requester,
+                    scope: if removal { Scope::Once } else { scope },
+                    challenge: removal.then(|| SecretHex::from_bytes(&[0x5a; 32])),
+                    response_key: response_key(key_seed).public_hex(),
+                }
             },
         )
 }

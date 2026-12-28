@@ -103,6 +103,15 @@ pub enum Error {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
+    /// An approval request asks for an operation this build does not
+    /// know: it comes from a newer build of the requester. Nothing of
+    /// it is answered; the side that read it is the one to update.
+    #[error(
+        "the request asks for an operation this version does not know ('{0}'): it comes from a \
+         newer version of the requester, and nothing was answered"
+    )]
+    UnknownOperation(String),
+
     /// JSON (de)serialization failed.
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),

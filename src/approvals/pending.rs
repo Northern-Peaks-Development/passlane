@@ -51,6 +51,9 @@ pub enum RequestKind {
     Save,
     /// Create a phone-held key for the vault and prove it.
     EnrollKey,
+    /// Take the phone-held key off the vault: the challenge-response
+    /// that opens it for the save without the key.
+    RemoveKey,
 }
 
 impl RequestKind {
@@ -61,6 +64,7 @@ impl RequestKind {
             Operation::Unlock => Self::Unlock,
             Operation::Save => Self::Save,
             Operation::EnrollKey => Self::EnrollKey,
+            Operation::RemoveKey => Self::RemoveKey,
         }
     }
 
@@ -76,6 +80,7 @@ impl RequestKind {
             Self::Unlock => "unlock",
             Self::Save => "save",
             Self::EnrollKey => "enroll_key",
+            Self::RemoveKey => "remove_key",
         }
     }
 }
@@ -785,6 +790,7 @@ mod tests {
             (Operation::Unlock, RequestKind::Unlock, "unlock"),
             (Operation::Save, RequestKind::Save, "save"),
             (Operation::EnrollKey, RequestKind::EnrollKey, "enroll_key"),
+            (Operation::RemoveKey, RequestKind::RemoveKey, "remove_key"),
         ] {
             assert_eq!(RequestKind::from_operation(&operation), kind);
             assert_eq!(kind.label(), label);

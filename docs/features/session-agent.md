@@ -215,8 +215,12 @@ expect no answer to any prompt, so the chain never blocks on one:
   session instead;
 - `hwkey add` and `hwkey remove --secret` are refused outright — the first
   needs the new key touched to save, the second the secret typed in — and
-  `hwkey remove` only when no live session holds the vault's key factor
-  (with one, the key is removed with no key present at all);
+  `hwkey remove` of a hardware key only when no live session holds the
+  vault's key factor (with one, the key is removed with no key present at
+  all). `hwkey remove` of a phone-held key is always refused without a
+  terminal, whatever a session holds: the phone approves the removal
+  itself, at a terminal (docs/features/phone-held-key.md, "Removing the
+  key");
 - a request to the agent is given a few seconds too: a daemon that accepts
   connections and never answers them is reported as wedged instead of
   holding every command for good. (Subscribed event streams are not

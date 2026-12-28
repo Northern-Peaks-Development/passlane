@@ -18,6 +18,12 @@ use crate::error::{Error, Result};
 /// response is sealed to it. Envelopes of any other version are refused
 /// when they are parsed — nothing is answered, and nothing is opened, in
 /// an older form.
+///
+/// The `remove_key` operation ([`Operation::RemoveKey`]) was added inside
+/// version 2: the envelope and every other message are unchanged. An
+/// approver built before it does not know the operation's name and
+/// refuses the request when it parses the body (SPEC §7), so nothing is
+/// answered.
 pub const VERSION: u8 = 2;
 
 /// Which kind of message an envelope carries (mirrors the wire byte).
@@ -114,6 +120,58 @@ pub enum Operation {
     /// key has been scanned back, so the answer doubles as the scan-back
     /// confirmation the CLI waits for before it re-keys the vault.
     EnrollKey,
+    /// Take the phone-held key off the vault: the answer to the request's
+    /// challenge opens the vault for the save that writes it without the
+    /// key (SPEC §7).
+    ///
+    /// A removal is asked for by name, so that the approver shows it as
+    /// one. Its scope is always [`Scope::Once`], and its answer is used by
+    /// the command that asked and is never held for another.
+    RemoveKey,
+}
+
+impl Operation {
+    /// The wire names of the operations this build knows (SPEC §3).
+    pub const KINDS: [&'static str; 5] = ["reveal", "unlock", "save", "enroll_key", "remove_key"];
+}
+
+/// Why a body that did not parse is refused, when the reason is that it
+/// is an approval request for an operation this build does not know:
+/// [`Error::UnknownOperation`] with the operation's name. `None` for
+/// every other body, which keeps the parser's own error.
+///
+/// An operation added inside a protocol version reaches a build from
+/// before it this way (SPEC §7): the build refuses the request and can
+/// say that it is the one to update. The name is taken from the request
+/// only when it has the shape of one (lower-case letters and
+/// underscores, at most 32); anything else is reported as `?`.
+pub(crate) fn unknown_operation(plaintext: &[u8]) -> Option<Error> {
+    #[derive(serde::Deserialize)]
+    struct Kind<'a> {
+        kind: std::borrow::Cow<'a, str>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Peek<'a> {
+        #[serde(rename = "type")]
+        message_type: std::borrow::Cow<'a, str>,
+        #[serde(borrow)]
+        operation: Kind<'a>,
+    }
+    let peek: Peek<'_> = serde_json::from_slice(plaintext).ok()?;
+    if peek.message_type != "approval_request"
+        || Operation::KINDS.contains(&peek.operation.kind.as_ref())
+    {
+        return None;
+    }
+    let kind = &peek.operation.kind;
+    let named = !kind.is_empty()
+        && kind.len() <= 32
+        && kind.chars().all(|c| c.is_ascii_lowercase() || c == '_');
+    Some(Error::UnknownOperation(if named {
+        kind.to_string()
+    } else {
+        "?".to_string()
+    }))
 }
 
 /// How long an approval may be reused by the session agent.
@@ -303,7 +361,7 @@ pub enum Body {
         scope: Scope,
         /// The vault's 32-byte KDF seed as lower-case hex (64 characters)
         /// when the operation needs a challenge-response to proceed
-        /// (`Unlock`, `Save`, `EnrollKey`).
+        /// (`Unlock`, `Save`, `EnrollKey`, `RemoveKey`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         challenge: Option<SecretHex>,
         /// The request's one-time response key: a P-256 public key, hex
@@ -318,8 +376,8 @@ pub enum Body {
         decision: Decision,
         /// The scope actually granted (may be narrower than requested).
         scope: Scope,
-        /// The 20-byte HMAC-SHA1 response (hex) for an `Unlock`, `Save` or
-        /// `EnrollKey` approval.
+        /// The 20-byte HMAC-SHA1 response (hex) for an `Unlock`, `Save`,
+        /// `EnrollKey` or `RemoveKey` approval.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         response: Option<SecretHex>,
     },
@@ -352,10 +410,28 @@ impl Body {
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::ApprovalRequest {
+                operation,
+                scope,
                 challenge,
                 response_key,
                 ..
             } => {
+                // A removal is one use of one answer (SPEC §7): a request
+                // for it that offers reuse, or that names no challenge,
+                // is not a removal request.
+                if *operation == Operation::RemoveKey {
+                    if *scope != Scope::Once {
+                        return Err(Error::Malformed(
+                            "a remove_key request is single-use: its scope must be once"
+                                .to_string(),
+                        ));
+                    }
+                    if challenge.is_none() {
+                        return Err(Error::Malformed(
+                            "a remove_key request must carry a challenge".to_string(),
+                        ));
+                    }
+                }
                 check_hex_len(
                     "challenge",
                     challenge.as_ref().map(|c| c.as_hex()),
@@ -595,12 +671,96 @@ mod tests {
         assert_eq!(tag(&Operation::Unlock), "unlock");
         assert_eq!(tag(&Operation::Save), "save");
         assert_eq!(tag(&Operation::EnrollKey), "enroll_key");
+        assert_eq!(tag(&Operation::RemoveKey), "remove_key");
         // ...and an unknown tag is refused rather than defaulted.
         let unknown: std::result::Result<Operation, _> =
             serde_json::from_value(serde_json::json!({
                 "kind": "enrol_key"
             }));
         assert!(unknown.is_err());
+    }
+
+    fn removal_request(scope: Scope, challenge: Option<SecretHex>) -> Body {
+        Body::ApprovalRequest {
+            vault_id: "default".into(),
+            vault_name: "default".into(),
+            operation: Operation::RemoveKey,
+            requester: "anssi@macbook".into(),
+            scope,
+            challenge,
+            response_key: crate::keys::ResponseKey::from_bytes(&[0x42; 32])
+                .unwrap()
+                .public_hex(),
+        }
+    }
+
+    #[test]
+    fn a_request_for_an_unknown_operation_is_told_apart_from_a_broken_one() {
+        // Every operation this build serializes is one it lists.
+        for operation in [
+            Operation::Reveal {
+                entry: "e".into(),
+                field: "f".into(),
+            },
+            Operation::Unlock,
+            Operation::Save,
+            Operation::EnrollKey,
+            Operation::RemoveKey,
+        ] {
+            let kind = serde_json::to_value(&operation).unwrap()["kind"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert!(Operation::KINDS.contains(&kind.as_str()), "{kind}");
+        }
+
+        // A request as a later build would send it: this build cannot
+        // parse it, and says that the operation is what it does not know.
+        let mut request = serde_json::to_value(sample_request()).unwrap();
+        request["operation"] = serde_json::json!({ "kind": "rotate_key" });
+        let bytes = serde_json::to_vec(&request).unwrap();
+        assert!(serde_json::from_slice::<Body>(&bytes).is_err());
+        assert!(matches!(
+            unknown_operation(&bytes),
+            Some(Error::UnknownOperation(kind)) if kind == "rotate_key"
+        ));
+
+        // A name that is not shaped like one is not repeated.
+        request["operation"] = serde_json::json!({ "kind": "Update NOW at evil.example" });
+        let bytes = serde_json::to_vec(&request).unwrap();
+        assert!(matches!(
+            unknown_operation(&bytes),
+            Some(Error::UnknownOperation(kind)) if kind == "?"
+        ));
+
+        // Anything else keeps the parser's error: a known operation in a
+        // body broken elsewhere, another message type, no JSON at all.
+        let whole = serde_json::to_vec(&sample_request()).unwrap();
+        assert!(unknown_operation(&whole).is_none());
+        let response = serde_json::json!({
+            "type": "approval_response", "operation": { "kind": "rotate_key" }
+        });
+        assert!(unknown_operation(&serde_json::to_vec(&response).unwrap()).is_none());
+        assert!(unknown_operation(b"not json").is_none());
+    }
+
+    #[test]
+    fn a_removal_request_is_single_use_and_carries_a_challenge() {
+        let challenge = || Some(SecretHex::from_bytes(&[0xab; 32]));
+        let good = removal_request(Scope::Once, challenge());
+        assert!(good.validate().is_ok());
+        // It survives the wire as itself.
+        let json = serde_json::to_string(&good).unwrap();
+        assert!(
+            json.contains(r#""operation":{"kind":"remove_key"}"#),
+            "{json}"
+        );
+        assert_eq!(serde_json::from_str::<Body>(&json).unwrap(), good);
+
+        let timed = removal_request(Scope::Timed { seconds: 300 }, challenge());
+        assert!(matches!(timed.validate(), Err(Error::Malformed(m)) if m.contains("once")));
+        let bare = removal_request(Scope::Once, None);
+        assert!(matches!(bare.validate(), Err(Error::Malformed(m)) if m.contains("challenge")));
     }
 
     #[test]

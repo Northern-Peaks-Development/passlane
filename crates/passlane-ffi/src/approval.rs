@@ -127,6 +127,11 @@ pub enum ApprovalError {
     /// older side has to be updated (the computer's passlane when `got`
     /// is lower, this app when it is higher).
     UnsupportedVersion { got: u8, supported: u8 },
+    /// The request asks for an operation this build does not know
+    /// (`kind` is its wire name, or `?`): it comes from a newer passlane
+    /// on the computer. Nothing was answered; this app is the side to
+    /// update.
+    UnsupportedOperation { kind: String },
 }
 
 impl From<error::Error> for ApprovalError {
@@ -149,6 +154,7 @@ impl From<error::Error> for ApprovalError {
                 got,
                 supported: message::VERSION,
             },
+            error::Error::UnknownOperation(kind) => Self::UnsupportedOperation { kind },
             error::Error::ResponseKeyRequired => Self::Malformed {
                 message: e.to_string(),
             },
@@ -201,6 +207,12 @@ impl std::fmt::Display for ApprovalError {
             | Self::Pairing { message }
             | Self::Webauthn { message }
             | Self::Io { message } => write!(f, "{message}"),
+            Self::UnsupportedOperation { kind } => write!(
+                f,
+                "This request asks for something this version of the app does not know \
+                 ('{kind}'). It comes from a newer version of passlane on the computer: \
+                 update this app and ask again. Nothing was answered."
+            ),
             Self::UnsupportedVersion { got, supported } if got < supported => write!(
                 f,
                 "This request comes from an older version of passlane (protocol {got}; this \
@@ -376,6 +388,10 @@ pub enum ApprovalOperation {
     /// answer the request's challenge with it (the enrollment ceremony;
     /// the answer doubles as the recovery-sheet scan-back confirmation).
     EnrollKey,
+    /// Take the phone-held key off the vault. The approver shows it as a
+    /// removal, apart from an open or a save, and records it as one; the
+    /// request is single-use and always carries a challenge.
+    RemoveKey,
 }
 
 impl From<&Operation> for ApprovalOperation {
@@ -388,6 +404,7 @@ impl From<&Operation> for ApprovalOperation {
             Operation::Unlock => Self::Unlock,
             Operation::Save => Self::Save,
             Operation::EnrollKey => Self::EnrollKey,
+            Operation::RemoveKey => Self::RemoveKey,
         }
     }
 }
@@ -399,6 +416,7 @@ impl From<ApprovalOperation> for Operation {
             ApprovalOperation::Unlock => Self::Unlock,
             ApprovalOperation::Save => Self::Save,
             ApprovalOperation::EnrollKey => Self::EnrollKey,
+            ApprovalOperation::RemoveKey => Self::RemoveKey,
         }
     }
 }
@@ -697,7 +715,8 @@ impl OpenedApprovalRequest {
     }
 
     /// The request's 32-byte challenge when the operation carries one
-    /// (`Unlock`, `Save`, `EnrollKey`), as a zeroized [`SecretBytes`];
+    /// (`Unlock`, `Save`, `EnrollKey`, `RemoveKey`), as a zeroized
+    /// [`SecretBytes`];
     /// `None` for `Reveal` requests. Feed it to
     /// [`approval_answer_challenge`] with the held phone-key secret.
     pub fn challenge(&self) -> Option<Arc<SecretBytes>> {
@@ -1261,6 +1280,19 @@ mod tests {
         assert!(text.contains("Nothing was answered"), "{text}");
         let newer = ApprovalError::from(error::Error::Version(message::VERSION + 1)).to_string();
         assert!(newer.contains("Update this app"), "{newer}");
+    }
+
+    #[test]
+    fn an_unknown_operation_says_which_side_to_update() {
+        let refused = ApprovalError::from(error::Error::UnknownOperation("rotate_key".into()));
+        assert!(matches!(
+            refused,
+            ApprovalError::UnsupportedOperation { ref kind } if kind == "rotate_key"
+        ));
+        let said = refused.to_string();
+        assert!(said.contains("'rotate_key'"), "{said}");
+        assert!(said.contains("update this app"), "{said}");
+        assert!(said.contains("Nothing was answered"), "{said}");
     }
 
     #[test]

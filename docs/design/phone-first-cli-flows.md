@@ -44,7 +44,7 @@ One term per thing, used in every message of these flows.
 | **phone-held key** (in names and headings), **the key on your phone** (in sentences) | the vault's second factor on the phone | virtual key, challenge-response factor |
 | **approve**, **approval** | one answer from the phone | request, `request 1e64b0eb…` |
 | **approval response** | the text pasted back into the terminal | blob, response blob |
-| **open**, **save**, **create the key for** | the three things an approval is for | opening / unlock, saving, creating / enrolling / enroll the phone-held key for |
+| **open**, **save**, **create the key for**, **remove the key from** | the four things an approval is for | opening / unlock, saving, creating / enrolling / enroll the phone-held key for |
 | **the approval page**, which **approves reveals** and **holds no vault key** | the web page of `approvals enroll` | a phone, a holder, "phone or approval page" |
 | **this computer**, with its name and **key id** (`This computer: ada on mbp (key id 2383a4c0)`) | the computer as the phone lists it | requester, CLI identity |
 | **recovery sheet** | the printed or saved copy of the key | backed-up HMAC-SHA1 secret, slot secret |
@@ -68,7 +68,9 @@ does not rename.
 
 ## 3. The approval block
 
-One layout for the three approvals a vault's phone-held key gives: open, save and create the key.
+One layout for the approvals a vault's phone-held key gives: open, save and create the key — and, since
+the removal became an approval of its own, remove the key (`Approve on your phone: remove the key from
+vault 'work'`, after the confirmation `Remove the phone-held key from vault 'work'?`).
 It is printed by one function today (`RealTerminal::show` in `src/phone_key/transport.rs`), and
 stays that way.
 
