@@ -412,11 +412,7 @@ impl<'a> Candidates<'a> {
         }
         for (source, error) in &self.failures {
             if *source == PasswordSource::Keychain {
-                eprintln!(
-                    "Warning: the master password stored for vault '{}' could not be used \
-                     ({}); asking for it instead.",
-                    self.config.name, error.message
-                );
+                eprintln!("{}", stored_password_warning(self.config, self.key, error));
             }
         }
         Ok(Some(Candidate {
@@ -462,6 +458,67 @@ impl<'a> Candidates<'a> {
             error.message,
             tried.join("; ")
         ))
+    }
+}
+
+/// The warning before the password prompt when the keychain's password did
+/// not do: it could not be read, or the vault did not open with it. The
+/// second case gets the note of [`missing_factor_note`].
+fn stored_password_warning(config: &VaultConfig, key: ChallengeKey, error: &Error) -> String {
+    let note = missing_factor_note(config, key, error)
+        .map(|note| format!(" {note}"))
+        .unwrap_or_default();
+    format!(
+        "Warning: the master password stored for vault '{}' could not be used ({}); asking for \
+         it instead.{note}",
+        config.name, error.message
+    )
+}
+
+/// What to add when the vault refused its key (passlane#146). A KeePass
+/// file reports one failure for a wrong master password and for a missing
+/// keyfile or challenge-response factor, so the password may be right and
+/// a factor the registry does not record may be missing: a keyfile, a
+/// hardware key, a phone-held key that was set up on another computer.
+/// `None` for any other failure, when the registry records both kinds of
+/// factor, and for a key the command chose itself — the hardware-key
+/// commands have their own guidance for that (see
+/// `hwkey::recovery_open_failure`).
+fn missing_factor_note(config: &VaultConfig, key: ChallengeKey, error: &Error) -> Option<String> {
+    if !matches!(key, ChallengeKey::Enrolled)
+        || !passlane_core::vault::keepass_vault::is_key_refusal(error)
+    {
+        return None;
+    }
+    let mut unrecorded = Vec::new();
+    if config.keyfile.is_none() {
+        unrecorded.push("a keyfile");
+    }
+    if config.hwkey.is_none() && config.phone_key.is_none() {
+        unrecorded.push("a hardware key");
+        unrecorded.push("a phone-held key that was set up on another computer");
+    }
+    let (last, rest) = unrecorded.split_last()?;
+    let factors = if rest.is_empty() {
+        (*last).to_string()
+    } else {
+        format!("{} or {last}", rest.join(", "))
+    };
+    Some(format!(
+        "The password may still be right: a KeePass file does not say which part of its key was \
+         refused, and vault '{}' may need a second factor that is not recorded for it on this \
+         computer ({factors}).",
+        config.name
+    ))
+}
+
+/// The error that ends the chain when the last source's factors did not
+/// open the vault: the failure itself, with the note of
+/// [`missing_factor_note`] when the vault refused its key.
+fn last_failure(config: &VaultConfig, key: ChallengeKey, error: Error) -> Error {
+    match missing_factor_note(config, key, &error) {
+        Some(note) => Error::new(&format!("{}. {note}", error.message)),
+        None => error,
     }
 }
 
@@ -527,8 +584,8 @@ fn unlock_with<T>(
         let source = candidate.source;
         let factors = candidate.into_factors(config, sources, key)?;
         (sources.announce)(source);
-        // Whether an approval is left pending describes one open: this one.
-        crate::phone_key::take_approval_left_pending();
+        // Whether the approval step failed describes one open: this one.
+        crate::phone_key::take_approval_unanswered();
         match open(&factors) {
             Ok(vault) => {
                 return Ok(Unlocked {
@@ -537,13 +594,16 @@ fn unlock_with<T>(
                     factors,
                 });
             }
-            // Without a terminal, a phone-held key does not answer inside
-            // the command: the request is out, and the error says where
-            // the link is and what to do with it. These factors were not
-            // shown to be wrong, and the next source's would only ask the
-            // phone again, so the chain ends here and that guidance is
-            // the whole error, said once (passlane#120).
-            Err(error) if crate::phone_key::take_approval_left_pending() => {
+            // The phone-held key's approval step ended without an answer:
+            // a response that was refused (it answers another request, it
+            // did not verify), a denied or expired request, a cancelled
+            // paste — or, without a terminal, a request that is out, with
+            // the error saying where the link is and what to do with it.
+            // This source's master password was not shown to be wrong,
+            // and the next source's would only ask the phone again, so
+            // the chain ends here and the approval step's own message is
+            // the whole error, said once (passlane#120, passlane#146).
+            Err(error) if crate::phone_key::take_approval_unanswered() => {
                 return Err(error);
             }
             Err(error) => {
@@ -562,7 +622,7 @@ fn unlock_with<T>(
     Err(candidates
         .failures
         .pop()
-        .map(|(_, error)| error)
+        .map(|(_, error)| last_failure(config, key, error))
         .unwrap_or_else(|| Error::new(&format!("Vault '{}' could not be opened.", config.name))))
 }
 
@@ -1186,42 +1246,68 @@ mod tests {
         }
     }
 
-    /// A phone that cannot answer inside this command: the request is
-    /// out and the refusal is the guidance for it, as the link transport
-    /// gives it without a terminal. Counts how often it was asked.
-    struct ApprovalElsewhere {
+    /// A phone-held key whose approval step ends without an answer, the
+    /// way the link transport ends it: with `refusal`. Counts how often
+    /// it was asked.
+    struct NoAnswer {
         asked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        pending: bool,
+        refusal: crate::phone_key::ResponseError,
     }
 
-    impl crate::phone_key::ResponseSource for ApprovalElsewhere {
+    impl crate::phone_key::ResponseSource for NoAnswer {
         fn respond(
             &self,
             _: &crate::phone_key::PhoneRequest,
         ) -> Result<crate::phone_key::Answer, crate::phone_key::ResponseError> {
             self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if self.pending {
-                crate::phone_key::note_approval_left_pending();
-            }
-            Err(crate::phone_key::ResponseError::Unavailable(
-                "Approve on your phone, then re-run this command.".into(),
-            ))
+            Err(self.refusal.clone())
         }
     }
 
-    fn approval_elsewhere(
+    fn approval_refused(
         asked: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        pending: bool,
+        refusal: crate::phone_key::ResponseError,
     ) -> impl Fn(&VaultConfig) -> Result<ChallengeFactor, Error> {
         let asked = asked.clone();
         move |config| {
             crate::phone_key::open_key(
                 config,
-                std::sync::Arc::new(ApprovalElsewhere {
+                std::sync::Arc::new(NoAnswer {
                     asked: asked.clone(),
-                    pending,
+                    refusal: refusal.clone(),
                 }),
             )
+        }
+    }
+
+    /// The link transport's refusal without a terminal: the request is
+    /// out, and the guidance for it is the error.
+    fn approval_elsewhere(
+        asked: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> impl Fn(&VaultConfig) -> Result<ChallengeFactor, Error> {
+        approval_refused(
+            asked,
+            crate::phone_key::ResponseError::Unavailable(
+                "Approve on your phone, then re-run this command.".into(),
+            ),
+        )
+    }
+
+    /// A phone that answers every challenge with 20 bytes that are not
+    /// the vault's: the approval step succeeds and the vault refuses its
+    /// key, as it does for a wrong master password.
+    struct WrongAnswer;
+
+    impl crate::phone_key::ResponseSource for WrongAnswer {
+        fn respond(
+            &self,
+            _: &crate::phone_key::PhoneRequest,
+        ) -> Result<crate::phone_key::Answer, crate::phone_key::ResponseError> {
+            Ok(crate::phone_key::Answer {
+                response: zeroize::Zeroizing::new(vec![7; crate::phone_key::ANSWER_LEN]),
+                origin: crate::phone_key::AnswerOrigin::LinkTransport,
+                grant: crate::phone_key::AnswerGrant::Once,
+            })
         }
     }
 
@@ -1240,7 +1326,7 @@ mod tests {
             session: &session_with(false),
             hardware_key: &|_| panic!("a phone-gated vault has no device"),
             phone_answer: &no_phone_answer(),
-            phone_transport: &approval_elsewhere(&asked, true),
+            phone_transport: &approval_elsewhere(&asked),
             prompt: &no_prompt(),
             announce: &nothing_announced(),
         };
@@ -1255,31 +1341,307 @@ mod tests {
             "the keychain's password does not ask the phone a second time"
         );
         assert!(
-            !crate::phone_key::take_approval_left_pending(),
+            !crate::phone_key::take_approval_unanswered(),
             "the chain read the mark"
         );
     }
 
-    /// The control: a phone that refuses for another reason leaves the
-    /// chain as it was — the next source has its turn, and the error
-    /// that ends the chain says what was tried.
+    /// Every way the approval step ends without an answer, in the words
+    /// the link transport ends it with.
+    fn refusals() -> Vec<(crate::phone_key::ResponseError, &'static str)> {
+        use crate::phone_key::ResponseError::{Denied, Unavailable};
+        vec![
+            (
+                Unavailable(
+                    "That approval response answers request c5ecffce… (already approved and \
+                     used); this prompt waits for request da0c18b4… (open vault 'chain-test'). \
+                     It was not used, and nothing was spent. Run the command again."
+                        .into(),
+                ),
+                "That approval response answers request c5ecffce… (already approved and used); \
+                 this prompt waits for request da0c18b4… (open vault 'chain-test'). It was not \
+                 used, and nothing was spent. Run the command again.",
+            ),
+            (
+                Unavailable("The approval response was not accepted: malformed envelope".into()),
+                "The approval response was not accepted: malformed envelope",
+            ),
+            (Denied("not now".into()), "The approval was denied: not now"),
+            (
+                Unavailable(
+                    "The approval for open vault 'chain-test' expired at 08:03. Run the command \
+                     again."
+                        .into(),
+                ),
+                "The approval for open vault 'chain-test' expired at 08:03. Run the command again.",
+            ),
+            (
+                Unavailable("The approval was cancelled: nothing was pasted.".into()),
+                "The approval was cancelled: nothing was pasted.",
+            ),
+        ]
+    }
+
+    /// passlane#146: at a terminal, with the master password in the
+    /// keychain, an approval step that ends without an answer ends the
+    /// command with its own message. The stored password is not blamed
+    /// and not asked for again (the prompt panics), and the phone is
+    /// asked once.
     #[test]
-    fn a_phone_refusal_that_leaves_nothing_pending_does_not_end_the_chain() {
+    fn a_failed_approval_ends_the_chain_for_a_keychain_candidate() {
+        let _guard = use_vault_as(false, true);
+        for (refusal, message) in refusals() {
+            let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let sources = UnlockSources {
+                interactive: true,
+                keychain: &stored(PASSWORD),
+                session: &no_session(),
+                hardware_key: &|_| panic!("a phone-gated vault has no device"),
+                phone_answer: &no_phone_answer(),
+                phone_transport: &approval_refused(&asked, refusal),
+                prompt: &|_| panic!("the stored password was not shown to be wrong"),
+                announce: &nothing_announced(),
+            };
+            let error = unlock_error(&sources, "the approval step gave no answer");
+            assert_eq!(error.message, message);
+            assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    /// The same for a session agent's candidate: neither the keychain nor
+    /// the prompt gets a turn, and the phone is asked once.
+    #[test]
+    fn a_failed_approval_ends_the_chain_for_an_agent_candidate() {
+        let _guard = use_vault_as(false, true);
+        for interactive in [true, false] {
+            for (refusal, message) in refusals() {
+                let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let sources = UnlockSources {
+                    interactive,
+                    keychain: &|_| panic!("the session's password was not shown to be wrong"),
+                    session: &session_with(false),
+                    hardware_key: &|_| panic!("a phone-gated vault has no device"),
+                    phone_answer: &no_phone_answer(),
+                    phone_transport: &approval_refused(&asked, refusal),
+                    prompt: &no_prompt(),
+                    announce: &nothing_announced(),
+                };
+                let error = unlock_error(&sources, "the approval step gave no answer");
+                assert_eq!(error.message, message);
+                assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+            }
+        }
+    }
+
+    /// And for the typed password: the refusal is the whole error, with no
+    /// note about a factor that may be missing.
+    #[test]
+    fn a_failed_approval_ends_the_chain_for_a_typed_password() {
         let _guard = use_vault_as(false, true);
         let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let sources = UnlockSources {
-            interactive: false,
-            keychain: &stored(PASSWORD),
-            session: &session_with(false),
+            interactive: true,
+            keychain: &|_| PasswordLookup::Absent,
+            session: &no_session(),
             hardware_key: &|_| panic!("a phone-gated vault has no device"),
             phone_answer: &no_phone_answer(),
-            phone_transport: &approval_elsewhere(&asked, false),
-            prompt: &no_prompt(),
+            phone_transport: &approval_refused(
+                &asked,
+                crate::phone_key::ResponseError::Denied("not now".into()),
+            ),
+            prompt: &|_| PASSWORD.to_string(),
             announce: &nothing_announced(),
         };
-        let error = unlock_error(&sources, "nobody approved");
-        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
-        assert!(error.message.contains("Also tried: "), "{}", error.message);
+        let error = unlock_error(&sources, "the approval was denied");
+        assert_eq!(error.message, "The approval was denied: not now");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// The control: an approval that was answered, on a vault that then
+    /// refuses its key, is no failure of the approval step. A wrong stored
+    /// password still falls through to the prompt, and the phone is asked
+    /// again for the typed one.
+    #[test]
+    fn a_wrong_stored_password_of_a_phone_gated_vault_still_falls_through_to_the_prompt() {
+        let _guard = use_vault_as(false, true);
+        let prompted = Cell::new(0);
+        let sources = UnlockSources {
+            interactive: true,
+            keychain: &stored("changed-elsewhere"),
+            session: &no_session(),
+            hardware_key: &|_| panic!("a phone-gated vault has no device"),
+            phone_answer: &no_phone_answer(),
+            phone_transport: &phone_transport(),
+            prompt: &|_| {
+                prompted.set(prompted.get() + 1);
+                PASSWORD.to_string()
+            },
+            announce: &nothing_announced(),
+        };
+        let unlocked = unlock_test(&sources).expect("the owner's password opens the vault");
+        assert_eq!(unlocked.source, PasswordSource::Prompt);
+        assert_eq!(prompted.get(), 1);
+    }
+
+    /// A phone whose answer is not the vault's: the vault refuses its key,
+    /// which the chain cannot tell from a wrong password — every source
+    /// has its turn, as before.
+    #[test]
+    fn an_answer_the_vault_refuses_does_not_end_the_chain() {
+        let _guard = use_vault_as(false, true);
+        let prompted = Cell::new(0);
+        let sources = UnlockSources {
+            interactive: true,
+            keychain: &stored(PASSWORD),
+            session: &no_session(),
+            hardware_key: &|_| panic!("a phone-gated vault has no device"),
+            phone_answer: &no_phone_answer(),
+            phone_transport: &|config| {
+                crate::phone_key::open_key(config, std::sync::Arc::new(WrongAnswer))
+            },
+            prompt: &|_| {
+                prompted.set(prompted.get() + 1);
+                PASSWORD.to_string()
+            },
+            announce: &nothing_announced(),
+        };
+        let error = unlock_error(&sources, "the phone's answer is not the vault's");
+        assert_eq!(prompted.get(), 1);
+        // Both factors of this vault are known to the registry except a
+        // keyfile, so that is the one the error can point at.
+        assert_eq!(
+            error.message,
+            "Incorrect key. The password may still be right: a KeePass file does not say which \
+             part of its key was refused, and vault 'chain-test' may need a second factor that \
+             is not recorded for it on this computer (a keyfile)."
+        );
+    }
+
+    fn config_with(keyfile: bool, hwkey: bool, phone: bool) -> VaultConfig {
+        VaultConfig {
+            name: "work".to_string(),
+            path: "/nowhere/work.kdbx".to_string(),
+            keyfile: keyfile.then(|| "/nowhere/work.key".to_string()),
+            hwkey: hwkey.then_some(HwKeyConfig {
+                slot: 1,
+                serial: None,
+            }),
+            phone_key: phone.then_some(crate::vault_registry::PhoneKeyConfig {
+                holder_kid: "0123456789abcdef".to_string(),
+                vault_uid: None,
+                enrolled_at: 1,
+            }),
+        }
+    }
+
+    fn key_refusal() -> Error {
+        Error::new(&keepass_ng::DatabaseKeyError::IncorrectKey.to_string())
+    }
+
+    /// passlane#146: a vault that refuses its key may be missing a factor
+    /// the registry does not record, and the note names those — only
+    /// those, and only for a key refusal with the enrolled key.
+    #[test]
+    fn a_key_refusal_names_the_factors_the_registry_does_not_record() {
+        let note = |config: &VaultConfig| {
+            missing_factor_note(config, ChallengeKey::Enrolled, &key_refusal())
+        };
+        assert_eq!(
+            note(&config_with(false, false, false)).unwrap(),
+            "The password may still be right: a KeePass file does not say which part of its key \
+             was refused, and vault 'work' may need a second factor that is not recorded for it \
+             on this computer (a keyfile, a hardware key or a phone-held key that was set up on \
+             another computer)."
+        );
+        let with_keyfile = note(&config_with(true, false, false)).unwrap();
+        assert!(
+            with_keyfile.ends_with(
+                "(a hardware key or a phone-held key that was set up on another computer)."
+            ),
+            "{with_keyfile}"
+        );
+        for (hwkey, phone) in [(true, false), (false, true)] {
+            let keyed = note(&config_with(false, hwkey, phone)).unwrap();
+            assert!(keyed.ends_with("on this computer (a keyfile)."), "{keyed}");
+            assert_eq!(note(&config_with(true, hwkey, phone)), None);
+        }
+
+        let plain = config_with(false, false, false);
+        // Not for a failure that is no key refusal, …
+        assert_eq!(
+            missing_factor_note(
+                &plain,
+                ChallengeKey::Enrolled,
+                &Error::new("the keychain did not answer")
+            ),
+            None
+        );
+        // … and not for a key the command chose: `hwkey remove --secret`
+        // tells a refused recovery secret by the bare key refusal.
+        assert_eq!(
+            missing_factor_note(&plain, ChallengeKey::Given(None), &key_refusal()),
+            None
+        );
+        let unchanged = last_failure(&plain, ChallengeKey::Given(None), key_refusal());
+        assert!(passlane_core::vault::keepass_vault::is_key_refusal(
+            &unchanged
+        ));
+    }
+
+    #[test]
+    fn the_stored_password_warning_says_why_and_what_may_be_missing() {
+        let plain = config_with(false, false, false);
+        assert_eq!(
+            stored_password_warning(
+                &plain,
+                ChallengeKey::Enrolled,
+                &Error::new("the keychain did not answer")
+            ),
+            "Warning: the master password stored for vault 'work' could not be used (the \
+             keychain did not answer); asking for it instead."
+        );
+        assert_eq!(
+            stored_password_warning(&plain, ChallengeKey::Enrolled, &key_refusal()),
+            "Warning: the master password stored for vault 'work' could not be used (Incorrect \
+             key); asking for it instead. The password may still be right: a KeePass file does \
+             not say which part of its key was refused, and vault 'work' may need a second \
+             factor that is not recorded for it on this computer (a keyfile, a hardware key or \
+             a phone-held key that was set up on another computer)."
+        );
+    }
+
+    /// The chain's last failure carries the note: a password that was
+    /// typed and refused is the final error of a vault that may be
+    /// missing a factor.
+    #[test]
+    fn a_refused_typed_password_ends_with_the_note_about_a_missing_factor() {
+        let _guard = use_vault(false);
+        let sources = UnlockSources {
+            interactive: true,
+            keychain: &stored("changed-elsewhere"),
+            session: &no_session(),
+            phone_answer: &no_phone_answer(),
+            phone_transport: &phone_transport(),
+            hardware_key: &|_| panic!("no hardware key is enrolled"),
+            prompt: &|_| "mistyped".to_string(),
+            announce: &nothing_announced(),
+        };
+        let error = unlock_error(&sources, "neither password is the vault's");
+        assert!(
+            error.message.starts_with(
+                "Incorrect key. The password may still be right: a KeePass file does not say"
+            ),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.ends_with(
+                "(a keyfile, a hardware key or a phone-held key that was set up on another \
+                 computer)."
+            ),
+            "{}",
+            error.message
+        );
     }
 
     #[test]

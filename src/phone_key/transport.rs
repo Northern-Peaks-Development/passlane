@@ -813,10 +813,10 @@ impl ResponseSource for LinkTransport {
             custody,
         )
         .map_err(|e| match e {
+            // An open that ends here is the command's own error: as
+            // with every refusal, the unlock chain does not ask again
+            // with its next source.
             approvals::EmitError::KeyNotHeld(why) => {
-                // An open that ends here is the command's own error: the
-                // unlock chain must not ask again with its next source.
-                super::note_approval_left_pending();
                 ResponseError::Unavailable(nowhere_to_answer(request, &why))
             }
             approvals::EmitError::Failed(e) => ResponseError::Unavailable(format!(
@@ -911,16 +911,13 @@ impl ResponseSource for LinkTransport {
                 }
                 // An open exits and is run again once the approval is
                 // in. The guidance is the command's error, and its only
-                // copy: the unlock chain is told that an approval is
-                // pending, so it ends there instead of wrapping this in
-                // a warning about the factors it tried and asking the
-                // phone again with the next source's (passlane#120).
-                _ => {
-                    super::note_approval_left_pending();
-                    Err(ResponseError::Unavailable(
-                        self.relay_guidance(request, &emitted, qr_drawn),
-                    ))
-                }
+                // copy: a refusal ends the unlock chain, which neither
+                // wraps this in a warning about the factors it tried nor
+                // asks the phone again with the next source's
+                // (passlane#120).
+                _ => Err(ResponseError::Unavailable(
+                    self.relay_guidance(request, &emitted, qr_drawn),
+                )),
             }
         };
 
@@ -1261,7 +1258,7 @@ impl LinkTransport {
                 && record.state == RequestState::Denied
             {
                 return Err(ResponseError::Denied(
-                    "the approver denied the request".into(),
+                    "the reason, if one was given, is in the output of 'passlane approve'".into(),
                 ));
             }
             // The request's response key is in the agent's memory and
@@ -3721,10 +3718,6 @@ pub(crate) mod tests {
         // it — the agent's memory — and in no file.
         assert!(crate::approvals::TestKeys::holds(&pending[0].rid));
         assert!(pending[0].response_key.is_none());
-        // The chain is told that this refusal is a pending approval, not
-        // factors that failed. Reading it clears it.
-        assert!(crate::phone_key::take_approval_left_pending());
-        assert!(!crate::phone_key::take_approval_left_pending());
         // Nothing else is said: no instruction to paste at a prompt that
         // is not there, no second copy as a note.
         assert!(
@@ -3799,7 +3792,6 @@ pub(crate) mod tests {
                 )),
                 "{qr:?}"
             );
-            assert!(crate::phone_key::take_approval_left_pending(), "{qr:?}");
             assert!(rig.terminal().notes().is_empty(), "{qr:?}");
             assert_eq!(rig.terminal().shown()[0].qr_drawn, qr.is_drawn());
         }
@@ -3854,7 +3846,6 @@ pub(crate) mod tests {
             "{notes:?}"
         );
         assert!(!notes[0].contains("re-run"), "{notes:?}");
-        assert!(!crate::phone_key::take_approval_left_pending());
         // The approval left the request granted (the depositor's doing).
         assert!(matches!(
             rig.pending()[0].state,
@@ -3994,9 +3985,6 @@ pub(crate) mod tests {
                      the agent runs, or run it in an interactive terminal."
                 )
             );
-            // The unlock chain is told that the command ends here: it
-            // must not go on to its next source and ask again.
-            assert!(crate::phone_key::take_approval_left_pending());
             assert!(rig.terminal().notes().is_empty(), "the error is the only copy");
             assert!(rig.terminal().shown().is_empty(), "no link, no QR code");
             assert!(rig.pending().is_empty(), "nothing is pending");

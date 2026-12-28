@@ -873,7 +873,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            err.message.contains("refused by the approver: no"),
+            err.message.contains("The approval was denied: no"),
             "{}",
             err.message
         );

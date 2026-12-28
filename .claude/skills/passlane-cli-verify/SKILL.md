@@ -246,6 +246,16 @@ SIM="$PWD/target/debug/examples/sim-app"; AG="$PWD/target/debug/passlane-agent" 
   vault is added, `Vault '<name>' now needs your phone 'simulator' to open and save.`
   after `hwkey add --phone`, `The approval was cancelled: nothing was pasted.` after an
   empty paste.
+- **An approval that fails ends the command** (exit code 1, one approval block, no
+  password prompt after it): `That approval response answers request …` for a response
+  to an earlier request (keep the response of a successful run and paste it again),
+  `The approval response was not accepted: …` for anything that is no response,
+  `The approval was denied: denied on the simulator` after `--deny`. To check it for a
+  master password that was not typed, start the scratch agent, run `unlock --session`,
+  then a command that saves (the held answer ends at the save): the next `list` prints
+  `Unlocking vault via the session agent...` and its own approval block.
+- A vault whose registry entry lacks a factor the file needs (delete `phone_key` from the
+  scratch `vaults.json`) ends with `Incorrect key. The password may still be right: …`.
 
 ## Gotchas
 
