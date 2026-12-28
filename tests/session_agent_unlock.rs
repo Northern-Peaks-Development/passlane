@@ -15,7 +15,8 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use passlane_agent::client::AgentClient;
@@ -588,9 +589,10 @@ fn hardware_key_commands_never_wait_unattended() {
     fixture.add_vault("plain", false);
     fixture.add_vault("keyed", true);
     // Enrolling needs the new key touched to save; recovery needs the
-    // secret typed in; an ordinary removal needs the enrolled key. None of
-    // that happens for a command without a terminal, and each is refused
-    // before anything is resolved, asked or touched.
+    // secret typed in; an ordinary removal needs a confirmation and the
+    // enrolled key. None of that happens for a command without a
+    // terminal, and each is refused before anything is resolved, asked or
+    // touched.
     for args in [
         vec!["--vault", "plain", "hwkey", "add", "--slot", "1"],
         vec!["--vault", "keyed", "hwkey", "remove", "--secret"],
@@ -599,7 +601,7 @@ fn hardware_key_commands_never_wait_unattended() {
         let (output, elapsed) = fixture.passlane(&args);
         let stderr = stderr_of(&output);
         assert!(!output.status.success(), "{args:?}");
-        assert!(stderr.contains("from a terminal"), "{args:?}: {stderr}");
+        assert!(stderr.contains("terminal"), "{args:?}: {stderr}");
         assert!(
             elapsed < Duration::from_secs(10),
             "{args:?} failed fast: {elapsed:?}"
@@ -607,36 +609,300 @@ fn hardware_key_commands_never_wait_unattended() {
     }
 }
 
+/// A command running at a terminal of its own (a pty), driven the way a
+/// person drives it: wait for what it shows, answer, wait again.
+struct AtTerminal {
+    child: Child,
+    master: std::fs::File,
+    screen: Arc<Mutex<Vec<u8>>>,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AtTerminal {
+    fn start(mut command: Command) -> Self {
+        use std::os::fd::{FromRawFd, OwnedFd};
+
+        let (master, slave) = {
+            let (mut master, mut slave) = (0, 0);
+            let size = libc::winsize {
+                ws_row: 40,
+                ws_col: 100,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            // SAFETY: openpty fills in the two descriptors, which are
+            // owned from here on; the size is read, never written.
+            let opened = unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &size as *const _ as *mut _,
+                )
+            };
+            assert_eq!(opened, 0, "a pseudo-terminal is available");
+            unsafe {
+                (
+                    std::fs::File::from_raw_fd(master),
+                    OwnedFd::from_raw_fd(slave),
+                )
+            }
+        };
+        let end = |fd: &OwnedFd| Stdio::from(fd.try_clone().expect("the terminal's descriptor"));
+        let child = command
+            .stdin(end(&slave))
+            .stdout(end(&slave))
+            .stderr(end(&slave))
+            .spawn()
+            .expect("the passlane binary starts");
+        // Only the command holds the terminal's other side now, so the
+        // reader ends when the command does.
+        drop(command);
+        drop(slave);
+
+        let screen = Arc::new(Mutex::new(Vec::new()));
+        let reader = {
+            let screen = screen.clone();
+            let mut master = master.try_clone().expect("the terminal's descriptor");
+            std::thread::spawn(move || {
+                let mut buffer = [0u8; 4096];
+                while let Ok(read) = master.read(&mut buffer) {
+                    if read == 0 {
+                        break;
+                    }
+                    screen.lock().unwrap().extend_from_slice(&buffer[..read]);
+                }
+            })
+        };
+        Self {
+            child,
+            master,
+            screen,
+            reader: Some(reader),
+        }
+    }
+
+    fn shown(&self) -> String {
+        String::from_utf8_lossy(&self.screen.lock().unwrap()).to_string()
+    }
+
+    /// Wait until the command has written `text`.
+    fn wait_for(&mut self, text: &str) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !self.shown().contains(text) {
+            assert!(
+                Instant::now() < deadline && self.child.try_wait().unwrap().is_none(),
+                "'{text}' never appeared: {}",
+                self.shown()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Type `text` and Enter.
+    fn enter(&mut self, text: &str) {
+        use std::io::Write as _;
+        self.master.write_all(text.as_bytes()).unwrap();
+        self.master.write_all(b"\r").unwrap();
+    }
+
+    /// Wait for the command to end: whether it succeeded, and everything
+    /// it wrote. A command that is still running after a minute is
+    /// waiting for something nobody here gives it (a key's touch, say).
+    fn finish(mut self) -> (bool, String) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = self.child.try_wait().expect("wait for passlane") {
+                break status;
+            }
+            if Instant::now() > deadline {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                panic!("the command did not finish within 60s: {}", self.shown());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+        (status.success(), self.shown())
+    }
+}
+
+const REMOVAL_QUESTION: &str = "Remove the hardware key from vault 'keyed'?";
+
+impl Fixture {
+    /// `passlane --vault keyed hwkey remove` at a terminal, with the
+    /// agent reachable as for any command of this file.
+    fn remove_at_a_terminal(&self, args: &[&str]) -> AtTerminal {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_passlane"));
+        command
+            .args(["--vault", "keyed", "hwkey", "remove"])
+            .args(args)
+            .env("HOME", self.home.path())
+            .env("PASSLANE_APPROVAL_IDENTITY_STORE", "file")
+            .env("TMPDIR", self.foreign_tmp.path())
+            .env("PASSLANE_AGENT_SOCK", &self.socket)
+            .env("NO_COLOR", "1")
+            .env_remove("PASSLANE_VAULT")
+            .env_remove("PASSLANE_APPROVAL_LOG");
+        AtTerminal::start(command)
+    }
+
+    /// Whether vault `keyed` still needs its key: the master password
+    /// alone does not open it, and the registry records the key.
+    fn still_needs_the_key(&self) -> bool {
+        let vault = self.home.path().join("keyed.kdbx");
+        let registry =
+            std::fs::read_to_string(self.home.path().join(".passlane").join("vaults.json"))
+                .unwrap();
+        KeepassVault::open(PASSWORD, vault.to_str().unwrap(), None, None).is_err()
+            && registry.contains("hwkey")
+    }
+
+    /// The `key_removed` lines of the scratch home's log.
+    fn removals_logged(&self) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(self.home.path().join(".passlane").join("approvals.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|event| event["event"] == "key_removed")
+            .collect()
+    }
+}
+
 #[test]
-fn a_session_holding_the_key_factor_lets_the_key_be_removed_unattended() {
+fn a_session_holding_the_key_factor_does_not_remove_the_key_unattended() {
     let fixture = Fixture::start();
     fixture.add_vault("keyed", true);
     fixture.create_unlock_session("keyed", true);
 
-    // The session opens the vault with no key present, and the save that
-    // drops the factor needs no challenge.
-    let (output, elapsed) = fixture.passlane(&["--vault", "keyed", "hwkey", "remove"]);
-    assert!(
-        output.status.success(),
-        "rc={:?} stderr={:?}",
-        output.status,
-        stderr_of(&output)
-    );
-    assert!(
-        !stderr_of(&output).contains("Touch"),
-        "{:?}",
-        stderr_of(&output)
-    );
-    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+    // The session opens the vault for the commands it was given for.
+    let (output, _) = show_entry(&fixture, "keyed");
+    assert_eq!(stdout_of(&output), SHOWN);
 
-    // The vault itself no longer requires the factor, and the registry
-    // no longer records one.
+    // It does not remove the key: without a terminal the removal is
+    // refused before anything is opened, with or without the secret.
+    for args in [
+        vec!["--vault", "keyed", "hwkey", "remove"],
+        vec!["--vault", "keyed", "hwkey", "remove", "--secret"],
+    ] {
+        let (output, elapsed) = fixture.passlane(&args);
+        let stderr = stderr_of(&output);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(stderr.contains("terminal"), "{args:?}: {stderr}");
+        assert!(!stderr.contains("Touch"), "{args:?}: {stderr}");
+        assert!(elapsed < Duration::from_secs(10), "{args:?}: {elapsed:?}");
+    }
+    let (output, _) = fixture.passlane(&["--vault", "keyed", "hwkey", "remove"]);
+    let stderr = stderr_of(&output);
+    assert!(
+        stderr.contains("Removing the hardware key from vault 'keyed' is confirmed at a terminal"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Nothing was changed"), "{stderr}");
+    assert!(
+        stderr.contains("'passlane --vault keyed hwkey remove' in an interactive terminal"),
+        "{stderr}"
+    );
+
+    assert!(fixture.still_needs_the_key());
+    assert!(fixture.removals_logged().is_empty());
+    // The session is as it was.
+    let (output, _) = show_entry(&fixture, "keyed");
+    assert_eq!(stdout_of(&output), SHOWN);
+}
+
+#[test]
+fn a_removal_at_a_terminal_is_confirmed_and_never_uses_the_factor_a_session_holds() {
+    let fixture = Fixture::start();
+    fixture.add_vault("keyed", true);
+    fixture.create_unlock_session("keyed", true);
+
+    // Not confirmed (No is the default): nothing changes.
+    let mut declined = fixture.remove_at_a_terminal(&[]);
+    declined.wait_for(REMOVAL_QUESTION);
+    declined.enter("");
+    let (success, screen) = declined.finish();
+    assert!(success, "{screen}");
+    assert!(screen.contains("Aborted. Nothing was changed."), "{screen}");
+    assert!(fixture.still_needs_the_key());
+
+    // Confirmed: the key itself is asked for. The session holds the
+    // vault's key factor and would open the vault; it is not used, so
+    // with no such key connected the removal fails and nothing changes.
+    let mut confirmed = fixture.remove_at_a_terminal(&[]);
+    confirmed.wait_for(REMOVAL_QUESTION);
+    confirmed.enter("y");
+    let (success, screen) = confirmed.finish();
+    assert!(!success, "{screen}");
+    assert!(!screen.contains("Second factor removed"), "{screen}");
+    assert!(fixture.still_needs_the_key());
+    assert!(fixture.removals_logged().is_empty());
+
+    // The session still opens the vault for other commands.
+    let (output, _) = show_entry(&fixture, "keyed");
+    assert_eq!(stdout_of(&output), SHOWN);
+}
+
+#[test]
+fn a_removal_by_the_backed_up_secret_is_confirmed_typed_and_logged() {
+    let fixture = Fixture::start();
+    fixture.add_vault("keyed", true);
+    // The session holds the factor too; the secret is typed all the same.
+    fixture.create_unlock_session("keyed", true);
+
+    // Not confirmed: the secret is not asked for.
+    let mut declined = fixture.remove_at_a_terminal(&["--secret"]);
+    declined.wait_for(REMOVAL_QUESTION);
+    declined.enter("n");
+    let (success, screen) = declined.finish();
+    assert!(success, "{screen}");
+    assert!(screen.contains("Aborted. Nothing was changed."), "{screen}");
+    assert!(!screen.contains("Enter the backed-up"), "{screen}");
+    assert!(fixture.still_needs_the_key());
+
+    // A wrong secret does not open the vault, whatever the session holds.
+    let mut wrong = fixture.remove_at_a_terminal(&["--secret"]);
+    wrong.wait_for(REMOVAL_QUESTION);
+    wrong.enter("y");
+    wrong.wait_for("Enter the backed-up");
+    wrong.enter("ffffffffffffffffffffffffffffffffffffffff");
+    // The session's password did not open the vault with that secret, so
+    // the chain goes on to the prompt; the right password changes nothing.
+    wrong.wait_for("Master password of vault 'keyed':");
+    wrong.enter(PASSWORD);
+    let (success, screen) = wrong.finish();
+    assert!(!success, "{screen}");
+    assert!(fixture.still_needs_the_key());
+    assert!(fixture.removals_logged().is_empty());
+
+    let mut removal = fixture.remove_at_a_terminal(&["--secret"]);
+    removal.wait_for(REMOVAL_QUESTION);
+    removal.enter("y");
+    removal.wait_for("Enter the backed-up");
+    removal.enter(SLOT_SECRET);
+    let (success, screen) = removal.finish();
+    assert!(success, "{screen}");
+    assert!(
+        screen.contains("Second factor removed from vault 'keyed'."),
+        "{screen}"
+    );
+    assert!(!fixture.still_needs_the_key());
     let vault = fixture.home.path().join("keyed.kdbx");
     KeepassVault::open(PASSWORD, vault.to_str().unwrap(), None, None)
         .expect("the vault opens with the master password alone");
-    let registry =
-        std::fs::read_to_string(fixture.home.path().join(".passlane").join("vaults.json")).unwrap();
-    assert!(!registry.contains("hwkey"), "{registry}");
+
+    // The log has the removal as itself: what was enrolled, and what
+    // opened the vault for it.
+    let logged = fixture.removals_logged();
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert_eq!(logged[0]["vault"], "keyed");
+    assert_eq!(logged[0]["field"], "remove_key");
+    assert_eq!(logged[0]["policy"], "hardware-key");
+    assert_eq!(logged[0]["by"], "recovery_secret");
 }
 
 #[test]
@@ -669,7 +935,7 @@ fn a_password_only_session_does_not_let_the_key_be_removed_unattended() {
     let stderr = stderr_of(&output);
     assert!(!output.status.success());
     assert!(stderr.contains("hardware key"), "{stderr}");
-    assert!(stderr.contains("from a terminal"), "{stderr}");
+    assert!(stderr.contains("in an interactive terminal"), "{stderr}");
     // Nothing changed: the vault still requires the factor.
     let vault = fixture.home.path().join("keyed.kdbx");
     assert!(KeepassVault::open(PASSWORD, vault.to_str().unwrap(), None, None).is_err());

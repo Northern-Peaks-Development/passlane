@@ -306,6 +306,13 @@ timely decision; replays are refused exactly once.
   expiry as `session_until`.
 - `session_granted` — the owner chose *Approve for this session* and a
   covering session was created in the agent.
+- `key_removed` — `passlane hwkey remove` took a vault's second factor
+  off, written once the vault is saved without it. `policy` is the kind
+  of factor that was enrolled (`hardware-key` or `phone-key`), `by` is
+  what opened the vault for the removal (`hardware-key`: the key,
+  touched; `phone-key`: the phone's approval of the removal;
+  `recovery_secret`: the backed-up secret, typed), `field` is
+  `remove_key`, and there is no entry.
 
 The log location can be overridden with `PASSLANE_APPROVAL_LOG` (used by
 tests and scripted verification; hiding the log only suppresses audit

@@ -7,13 +7,10 @@ use passlane_core::challenge::ChallengeFactor;
 use passlane_core::hwkey::HwKeyConfig;
 use passlane_core::vault::keepass_vault::KeepassVault;
 
-use crate::actions::{
-    Action, ChallengeKey, at_a_terminal, hardware_key_needs_a_terminal, unlock_keepass,
-};
+use crate::actions::{Action, ChallengeKey, at_a_terminal, unlock_keepass};
 use crate::hwkey;
 use crate::phone_key::ResponseSource;
 use crate::phone_key::transport::LinkTransport;
-use crate::session_agent::{SessionFactors, session_factors};
 use crate::ui::style::{self, Role, Stream};
 use crate::vault_registry::{self, PhoneKeyConfig, VaultConfig};
 use passlane_core::vault::entities::Error;
@@ -109,6 +106,16 @@ fn removal_question(vault: &str, enrolled: &Enrolled) -> String {
 /// afterwards.
 const REMOVAL_HELP: &str = "The vault then opens with the master password (and keyfile) alone.";
 
+/// What ends the removal of a hardware key that was started without a
+/// terminal, whatever a live session holds for the vault.
+fn hardware_key_removal_needs_a_terminal(vault: &str) -> String {
+    format!(
+        "Removing the hardware key from vault '{vault}' is confirmed at a terminal, and the key \
+         is touched for it. Nothing was changed: run 'passlane --vault {vault} hwkey remove' in \
+         an interactive terminal with the key connected."
+    )
+}
+
 fn confirm_removal(vault: &str, enrolled: &Enrolled) -> bool {
     use crate::ui::cancel::OrCancel;
     inquire::Confirm::new(&removal_question(vault, enrolled))
@@ -126,6 +133,14 @@ enum Enrolled {
 }
 
 impl Enrolled {
+    /// What the approval log calls this kind of factor.
+    fn log_name(&self) -> &'static str {
+        match self {
+            Enrolled::Hwkey(_) => "hardware-key",
+            Enrolled::Phone(_) => "phone-key",
+        }
+    }
+
     /// What to tell someone who tries to add a second factor.
     fn already_enrolled(&self, vault: &str) -> Error {
         let what = match self {
@@ -273,9 +288,11 @@ impl HwKeyAction {
             )));
         };
         // How the vault opens for the removal: recovery types its secret
-        // in (a prompt, so a terminal); the enrolled factor otherwise —
-        // a hardware key on its device, a phone-held key by its holder's
-        // approval of the removal itself.
+        // in; the enrolled factor otherwise — a hardware key touched on
+        // its device, a phone-held key by its holder's approval of the
+        // removal itself. Every way is refused without a terminal and
+        // confirmed at one, and none uses what a live session holds for
+        // the factor: that opens the vault for other commands.
         let mut recovery_key = None;
         let key = match (&enrolled, secret) {
             (Enrolled::Phone(_), true) | (Enrolled::Hwkey(_), true) => {
@@ -293,30 +310,26 @@ impl HwKeyAction {
                     recovery_key.insert(hwkey::recovery_key_from_prompt()?),
                 ))
             }
-            (Enrolled::Hwkey(hwkey_config), false) => match session_factors(&config.name)? {
-                // A live session holds the vault's key factor: the key
-                // itself is not needed, and no touch is asked for.
-                SessionFactors::WithKeyFactor => ChallengeKey::Enrolled,
-                held => {
-                    // Without the key factor held, the enrolled key has to
-                    // be touched.
-                    if !at_a_terminal() {
-                        return Err(hardware_key_needs_a_terminal(
-                            &config,
-                            held == SessionFactors::PasswordOnly,
-                        ));
-                    }
-                    ChallengeKey::Given(Some(recovery_key.insert(ChallengeFactor::yubikey(
-                        hwkey_config.slot,
-                        hwkey_config.serial,
-                    )?)))
+            // A hardware key is taken off with the key itself: confirmed
+            // here first, at a terminal, then touched.
+            (Enrolled::Hwkey(hwkey_config), false) => {
+                if !at_a_terminal() {
+                    return Err(Error::new(&hardware_key_removal_needs_a_terminal(
+                        &config.name,
+                    )));
                 }
-            },
+                if !confirm_removal(&config.name, &enrolled) {
+                    return Ok(REMOVAL_ABORTED.to_string());
+                }
+                ChallengeKey::Given(Some(recovery_key.insert(ChallengeFactor::yubikey(
+                    hwkey_config.slot,
+                    hwkey_config.serial,
+                )?)))
+            }
             // A phone-held key is taken off by a removal the holder
             // approves as one: confirmed here first, at a terminal, then
             // asked of the phone as "remove the key" and answered there
-            // for this command alone. A live session's held answer opens
-            // the vault for other commands and is not used for this one.
+            // for this command alone.
             (Enrolled::Phone(_), false) => {
                 // The holder first: a vault whose holder cannot be asked
                 // at all is told the way back, wherever this runs.
@@ -370,6 +383,16 @@ impl HwKeyAction {
             }
             return Err(e);
         }
+        // The removal is in the log as itself, whichever way it was done.
+        crate::agent::ApprovalLog::default_path().log_key_removed(
+            &config.name,
+            enrolled.log_name(),
+            if secret {
+                "recovery_secret"
+            } else {
+                enrolled.log_name()
+            },
+        );
 
         Ok(removed_statement(&config.name, &enrolled))
     }
@@ -1217,6 +1240,32 @@ mod tests {
             "Remove the hardware key from vault 'work'?"
         );
         assert!(!removed_statement("work", &hwkey).contains("Passlane app"));
+    }
+
+    #[test]
+    fn a_hardware_key_removal_without_a_terminal_says_where_to_run_it() {
+        let said = hardware_key_removal_needs_a_terminal("work");
+        assert!(said.starts_with("Removing the hardware key from vault 'work'"));
+        assert!(said.contains("Nothing was changed"), "{said}");
+        assert!(
+            said.contains("'passlane --vault work hwkey remove' in an interactive terminal"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn the_log_names_the_kind_of_factor() {
+        let hwkey = Enrolled::Hwkey(HwKeyConfig {
+            slot: 1,
+            serial: None,
+        });
+        assert_eq!(hwkey.log_name(), "hardware-key");
+        let phone = Enrolled::Phone(PhoneKeyConfig {
+            holder_kid: KID.to_string(),
+            vault_uid: None,
+            enrolled_at: 0,
+        });
+        assert_eq!(phone.log_name(), "phone-key");
     }
 
     #[test]

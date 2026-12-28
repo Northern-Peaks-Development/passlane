@@ -213,14 +213,17 @@ expect no answer to any prompt, so the chain never blocks on one:
   a keychain that has not answered is reported as such;
 - the master password is never prompted for; the error says how to open a
   session instead;
-- `hwkey add` and `hwkey remove --secret` are refused outright — the first
-  needs the new key touched to save, the second the secret typed in — and
-  `hwkey remove` of a hardware key only when no live session holds the
-  vault's key factor (with one, the key is removed with no key present at
-  all). `hwkey remove` of a phone-held key is always refused without a
-  terminal, whatever a session holds: the phone approves the removal
-  itself, at a terminal (docs/features/phone-held-key.md, "Removing the
-  key");
+- `hwkey add` and `hwkey remove` are refused outright, whatever a session
+  holds. Adding needs the new key touched to save. Removing a second
+  factor is confirmed at a terminal (`Remove the hardware key from vault
+  'work'? (y/N)`) and done with the factor itself, never with what a
+  session holds for it: a hardware key is touched, the backed-up secret
+  is typed (`--secret`), and a phone-held key's removal is approved on
+  the phone (docs/features/phone-held-key.md, "Removing the key").
+  Without a terminal: `Removing the hardware key from vault 'work' is
+  confirmed at a terminal, and the key is touched for it. Nothing was
+  changed: …`. A session's master password still opens the vault for the
+  removal, so only the confirmation and the factor are asked for;
 - a request to the agent is given a few seconds too: a daemon that accepts
   connections and never answers them is reported as wedged instead of
   holding every command for good. (Subscribed event streams are not
