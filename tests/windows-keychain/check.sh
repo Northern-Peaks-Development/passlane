@@ -30,6 +30,15 @@ if [ -e "$HOME/.passlane/vaults.json" ] || [ -e "$HOME/.passlane/.active_vault" 
 fi
 
 out=$(mktemp)
+# However the check ends, it leaves nothing behind: not the item in
+# Credential Manager (there after a failure between storing and lock),
+# not the registry.
+clean_up() {
+    cmd //c "cmdkey /delete:$item" > /dev/null 2>&1
+    rm -f "$HOME/.passlane/vaults.json" "$HOME/.passlane/.active_vault" "$out"
+}
+trap clean_up EXIT
+trap 'exit 130' INT TERM
 mkdir -p "$HOME/.passlane"
 # The vault's file is never opened: the lock state is the keychain's.
 printf '{"version":1,"vaults":[{"name":"%s","path":"C:\\\\lock-check\\\\none.kdbx"}]}' "$vault" > "$HOME/.passlane/vaults.json"
@@ -67,5 +76,4 @@ while [ "$i" -lt "$rounds" ]; do
     grep -q "Vault '$vault' was already locked" "$out" || fail "round $i: the second lock found something to remove"
 done
 
-rm -f "$HOME/.passlane/vaults.json" "$HOME/.passlane/.active_vault" "$out"
 echo "lock, then the next command: the password was gone in all $rounds rounds"
