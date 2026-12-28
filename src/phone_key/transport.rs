@@ -1229,10 +1229,49 @@ impl LinkTransport {
                 )));
             }
             if Instant::now() >= deadline {
-                // Nobody answered: `passlane approve` wrote no line for
-                // this request, so the one that says how it ended is
-                // written here.
-                self.log_decision(request, emitted, crate::agent::Decision::Expired);
+                // `passlane approve` may have taken a response between
+                // this round's look and now. It verifies, hands the
+                // answer over and records the request's state under the
+                // pending store's lock, and writes the decision line
+                // itself, so the state is read under that lock before
+                // anything is said about expiry: a response that was
+                // accepted wins, and its line stays the only one.
+                let state = PendingStore::transaction(&self.dir, |pending| {
+                    pending.find(&emitted.rid).map(|record| record.state.clone())
+                });
+                match state {
+                    Ok(Some(RequestState::Denied)) => {
+                        return Err(ResponseError::Denied(
+                            "the reason, if one was given, is in the output of 'passlane approve'"
+                                .into(),
+                        ));
+                    }
+                    Ok(Some(RequestState::Granted { .. } | RequestState::Consumed)) => {
+                        if let Some((response, held_until)) = self
+                            .store
+                            .take(&request.vault_name, &request.challenge_hex())
+                        {
+                            return Ok(Answer {
+                                response,
+                                origin: AnswerOrigin::SessionAgent,
+                                grant: held_until
+                                    .map_or(AnswerGrant::Once, AnswerGrant::HeldUntil),
+                            });
+                        }
+                    }
+                    // Still pending, or already dropped as past
+                    // redeeming: nobody answered, and no later response
+                    // is accepted, because the wait ends where the
+                    // window for redeeming one does. `passlane approve`
+                    // wrote no line for this request, so the one that
+                    // says how it ended is written here.
+                    Ok(Some(RequestState::Pending) | None) => {
+                        self.log_decision(request, emitted, crate::agent::Decision::Expired);
+                    }
+                    // The store could not be read: what happened to the
+                    // request is not known, so nothing is claimed.
+                    Err(_) => {}
+                }
                 return Err(ResponseError::Unavailable(format!(
                     "no response arrived for request {}… in time; re-run the command to ask \
                      again",
@@ -3837,6 +3876,40 @@ pub(crate) mod tests {
             started.elapsed() < Duration::from_secs(5),
             "a denial ends the wait instead of letting it time out"
         );
+    }
+
+    /// A response that `passlane approve` accepted wins over the end of
+    /// the wait: the command that waited writes no `expired` line next
+    /// to the line `approve` writes (passlane#155).
+    #[test]
+    fn non_interactive_save_does_not_call_an_accepted_response_expired() {
+        // The response is verified and recorded while the command
+        // waits, and its answer never reaches the store this command
+        // looks in: the wait runs out on a request that was approved.
+        let mut rig = Rig::new(
+            false,
+            true,
+            reacting(|keys, dir, _agent, shown| {
+                let blob = phone_answer(keys, shown, Some(ANSWER));
+                approvals::verify_response(
+                    dir,
+                    &blob,
+                    Disposition::Grant,
+                    &crate::approvals::TestKeys,
+                    &|_| Ok(()),
+                )
+                .unwrap();
+            }),
+        );
+        rig.transport.max_wait = Some(Duration::from_millis(60));
+        let err = rig.ask(Operation::Save).unwrap_err();
+        assert!(
+            matches!(err, ResponseError::Unavailable(ref m) if m.contains("in time")),
+            "{err:?}"
+        );
+        let events = rig.log_lines();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["event"], "request");
     }
 
     #[test]
