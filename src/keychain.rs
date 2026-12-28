@@ -92,6 +92,38 @@ fn bus_error_means_no_service(name: Option<&str>) -> bool {
     )
 }
 
+/// Whether the store of this build must be used by one thread at a time.
+///
+/// Credential Manager answers calls that overlap in one process
+/// inconsistently (passlane#166): with two threads in the store at once,
+/// an item was read back after its delete had succeeded, and a write that
+/// had succeeded was not there for the next read. One call at a time, it
+/// kept every item it was given and gave none back after a delete.
+const STORE_TAKES_ONE_CALL_AT_A_TIME: bool = cfg!(target_os = "windows");
+
+/// Make one call to the store: every use of `keyring` in this program
+/// goes through here, so that calls never overlap where the store cannot
+/// take that ([`STORE_TAKES_ONE_CALL_AT_A_TIME`]).
+///
+/// Not on the other systems: a Keychain read can wait on a permission
+/// dialog for as long as nobody answers it (see [`answer_within`]), and
+/// must not hold up every later call of the process while it does.
+pub(crate) fn store_call<T>(call: impl FnOnce() -> T) -> T {
+    static IN_THE_STORE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    one_at_a_time(STORE_TAKES_ONE_CALL_AT_A_TIME, &IN_THE_STORE, call)
+}
+
+fn one_at_a_time<T>(
+    serialized: bool,
+    in_the_store: &std::sync::Mutex<()>,
+    call: impl FnOnce() -> T,
+) -> T {
+    // A call that panicked did not leave the store half-used: the next
+    // one goes ahead.
+    let _turn = serialized.then(|| in_the_store.lock().unwrap_or_else(|e| e.into_inner()));
+    call()
+}
+
 fn entry(vault: &str) -> Result<Entry, Error> {
     Entry::new(SERVICE_NAME, vault).map_err(keyring_error)
 }
@@ -153,7 +185,7 @@ fn probe_finds_a_store() -> bool {
         Ok(entry) => entry,
         Err(_) => return false,
     };
-    match probe.get_password() {
+    match store_call(|| probe.get_password()) {
         Err(error) if store_is_missing(&error) => {
             debug!("No keychain: {error}");
             false
@@ -169,7 +201,7 @@ pub fn store_master_password(vault: &str, pwd: &str) -> Result<(), SaveError> {
         return Err(SaveError::NoKeychain);
     }
     let entry = entry(vault).map_err(SaveError::Failed)?;
-    entry.set_password(pwd).map_err(|error| {
+    store_call(|| entry.set_password(pwd)).map_err(|error| {
         if store_is_missing(&error) {
             debug!("No keychain: {error}");
             SaveError::NoKeychain
@@ -243,7 +275,7 @@ fn read_stored_password(vault: &str) -> PasswordLookup {
         Ok(entry) => entry,
         Err(error) => return PasswordLookup::Failed(error),
     };
-    match entry.get_password() {
+    match store_call(|| entry.get_password()) {
         Ok(password) => PasswordLookup::Found(Zeroizing::new(password)),
         Err(keyring::Error::NoEntry) => PasswordLookup::Absent,
         Err(e) if store_is_missing(&e) => {
@@ -290,7 +322,8 @@ pub fn delete_master_password_if_stored(vault: &str) -> Result<bool, Error> {
     if !STORE_IN_THIS_BUILD {
         return Ok(false);
     }
-    match entry(vault)?.delete_credential() {
+    let entry = entry(vault)?;
+    match store_call(|| entry.delete_credential()) {
         Ok(()) => Ok(true),
         Err(keyring::Error::NoEntry) => Ok(false),
         Err(e) if store_is_missing(&e) => {
@@ -312,17 +345,16 @@ pub(crate) fn migrate_legacy_password(from_service: &str, to_vault: &str) -> Res
         return Ok(false);
     }
     let legacy = Entry::new(from_service, LEGACY_USERNAME).map_err(keyring_error)?;
-    let password = match legacy.get_password() {
+    let password = match store_call(|| legacy.get_password()) {
         Ok(pwd) => pwd,
         Err(keyring::Error::NoEntry) => return Ok(false),
         // No keychain, so no old entry either: nothing to move.
         Err(e) if store_is_missing(&e) => return Ok(false),
         Err(e) => return Err(keyring_error(e)),
     };
-    entry(to_vault)?
-        .set_password(&password)
-        .map_err(keyring_error)?;
-    match legacy.delete_credential() {
+    let moved = entry(to_vault)?;
+    store_call(|| moved.set_password(&password)).map_err(keyring_error)?;
+    match store_call(|| legacy.delete_credential()) {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(true),
         Err(e) => Err(keyring_error(e)),
     }

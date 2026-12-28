@@ -1,13 +1,26 @@
-//! TEMPORARY (passlane#166): what the two real-store tests do, at their
-//! own pace, with every answer of the store written down. Removed before
-//! review.
+//! TEMPORARY (passlane#166). Removed before review.
+//!
+//! 1. Does the store answer one process wrongly while other processes
+//!    use it (`lock`, then the next command, with others running)?
+//! 2. Does one call at a time (`keychain::store_call`) end the wrong
+//!    answers that threads of one process get?
 
+use crate::keychain::store_call;
 use keyring::Entry;
-use std::sync::{Arc, Barrier};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-fn read(entry: &Entry) -> char {
-    match entry.get_password() {
+fn service() -> String {
+    format!("passlane_probe166_{}", std::process::id())
+}
+
+fn gate<T>(gated: bool, f: impl FnOnce() -> T) -> T {
+    if gated { store_call(f) } else { f() }
+}
+
+fn read(entry: &Entry, gated: bool) -> char {
+    match gate(gated, || entry.get_password()) {
         Ok(_) => 'P',
         Err(keyring::Error::NoEntry) => 'A',
         Err(e) => {
@@ -17,17 +30,8 @@ fn read(entry: &Entry) -> char {
     }
 }
 
-/// A read on a thread of its own, as `answer_within` makes it.
-fn read_t(service: &str, account: &str) -> char {
-    let (service, account) = (service.to_string(), account.to_string());
-    crate::keychain::answer_within(Duration::from_secs(5), move || {
-        read(&Entry::new(&service, &account).unwrap())
-    })
-    .unwrap_or('T')
-}
-
-fn delete(entry: &Entry) -> char {
-    match entry.delete_credential() {
+fn delete(entry: &Entry, gated: bool) -> char {
+    match gate(gated, || entry.delete_credential()) {
         Ok(()) => 'D',
         Err(keyring::Error::NoEntry) => 'N',
         Err(e) => {
@@ -37,8 +41,8 @@ fn delete(entry: &Entry) -> char {
     }
 }
 
-fn write(entry: &Entry) -> char {
-    match entry.set_password("probe value 166") {
+fn write(entry: &Entry, gated: bool) -> char {
+    match gate(gated, || entry.set_password("probe value 166")) {
         Ok(()) => 'W',
         Err(e) => {
             println!("    write failed: {e:?}");
@@ -48,7 +52,7 @@ fn write(entry: &Entry) -> char {
 }
 
 /// Reads at 0, 2, 10, 50, 200 and 500 ms from now.
-fn watch(entry: &Entry) -> String {
+fn watch(entry: &Entry, gated: bool) -> String {
     let started = Instant::now();
     [0u64, 2, 10, 50, 200, 500]
         .iter()
@@ -57,118 +61,218 @@ fn watch(entry: &Entry) -> String {
             if started.elapsed() < at {
                 std::thread::sleep(at - started.elapsed());
             }
-            read(entry)
+            read(entry, gated)
         })
         .collect()
 }
 
-/// The store calls of the identity test: one write, reads on threads of
-/// their own, one delete, a read. Expected: "WPPPDA".
-fn like_the_identity_test(service: &str, account: &str) -> (String, Entry) {
-    let entry = Entry::new(service, account).unwrap();
-    let mut seen = String::new();
-    seen.push(write(&entry));
-    for _ in 0..3 {
-        seen.push(read_t(service, account));
+/// Write, read and delete other items until `stop`; the number of rounds.
+fn noise(service: &str, gated: bool, stop: impl Fn() -> bool) -> u32 {
+    let mut rounds = 0u32;
+    while !stop() {
+        let entry = Entry::new(service, &format!("n{}", rounds % 8)).unwrap();
+        let _ = gate(gated, || entry.set_password("noise"));
+        let _ = gate(gated, || entry.get_password());
+        let _ = gate(gated, || entry.delete_credential());
+        rounds += 1;
     }
-    seen.push(delete(&entry));
-    seen.push(read_t(service, account));
-    (seen, entry)
+    rounds
 }
 
-/// The store calls of the master-password test. Expected: "ANWPPWPDAA".
-fn like_the_master_password_test(service: &str, account: &str) -> (String, Entry) {
-    let entry = Entry::new(service, account).unwrap();
-    let mut seen = String::new();
-    seen.push(read(&entry));
-    seen.push(delete(&entry));
-    seen.push(write(&entry));
-    seen.push(read(&entry));
-    seen.push(read(&entry));
-    seen.push(write(&entry));
-    seen.push(read(&entry));
-    seen.push(delete(&entry));
-    seen.push(read(&entry));
-    seen.push(read_t(service, account));
-    (seen, entry)
+fn run_child(what: &str, service: &str, account: &str) -> std::process::Child {
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "--nocapture"])
+        .arg("probe166::probe166_child")
+        .env("PROBE166_DO", what)
+        .env("PROBE166_SERVICE", service)
+        .env("PROBE166_ACCOUNT", account)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap()
 }
 
-/// One pair, on two threads that start together when `together`. Prints
-/// the pair when either saw something unexpected; true when it did.
-fn pair(service: &str, round: u32, together: bool) -> bool {
-    let barrier = Arc::new(Barrier::new(2));
-    let (s1, b1) = (service.to_string(), barrier.clone());
-    let identity = std::thread::spawn(move || {
-        b1.wait();
-        let (seen, entry) = like_the_identity_test(&s1, &format!("identity-{round}"));
-        let odd = seen != "WPPPDA";
-        let then = if odd { watch(&entry) } else { String::new() };
-        let _ = entry.delete_credential();
-        (seen, then, odd)
-    });
-    let s2 = service.to_string();
-    let master = move || {
-        let (seen, entry) = like_the_master_password_test(&s2, &format!("master-{round}"));
-        let odd = seen != "ANWPPWPDAA";
-        let then = if odd { watch(&entry) } else { String::new() };
-        let _ = entry.delete_credential();
-        (seen, then, odd)
+fn answer(child: std::process::Child) -> String {
+    let out = child.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    text.lines()
+        .find_map(|l| l.split("CHILD ").nth(1).map(str::to_string))
+        .unwrap_or_else(|| format!("no answer: {text}"))
+}
+
+/// Child of the cross-process probes.
+#[test]
+#[ignore = "temporary probe"]
+fn probe166_child() {
+    let (Ok(what), Ok(service), Ok(account)) = (
+        std::env::var("PROBE166_DO"),
+        std::env::var("PROBE166_SERVICE"),
+        std::env::var("PROBE166_ACCOUNT"),
+    ) else {
+        return;
     };
-    let (i, m) = if together {
-        let master = std::thread::spawn(move || {
-            barrier.wait();
-            master()
-        });
-        (identity.join().unwrap(), master.join().unwrap())
-    } else {
-        barrier.wait();
-        let i = identity.join().unwrap();
-        (i, master())
-    };
-    if i.2 || m.2 {
-        println!(
-            "    ODD round {round}: identity-like {} (WPPPDA) then '{}'; \
-             master-like {} (ANWPPWPDAA) then '{}'",
-            i.0, i.1, m.0, m.1
-        );
-    }
-    i.2 || m.2
-}
-
-fn pairs(name: &str, n: u32, together: bool) {
-    let service = format!("passlane_probe166_{}_{name}", std::process::id());
-    let started = Instant::now();
-    let mut odd = 0;
-    let mut done = 0;
-    for round in 0..n {
-        if started.elapsed() > Duration::from_secs(60) {
-            break;
+    let entry = Entry::new(&service, &account).unwrap();
+    match what.as_str() {
+        "read" => println!("CHILD {}", read(&entry, false)),
+        "delete" => println!("CHILD {}", delete(&entry, false)),
+        seconds => {
+            let (started, limit) = (Instant::now(), seconds.parse().unwrap());
+            let rounds = noise(&service, false, || {
+                started.elapsed() > Duration::from_secs(limit)
+            });
+            println!("CHILD {rounds}");
         }
-        odd += pair(&service, round, together) as u32;
-        done += 1;
+    }
+}
+
+/// Two processes that use the store for `seconds`.
+fn noise_processes(name: &str, seconds: u64) -> Vec<std::process::Child> {
+    let children = (0..2)
+        .map(|t| {
+            run_child(
+                &seconds.to_string(),
+                &format!("{}_noise_{name}_{t}", service()),
+                "-",
+            )
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(700));
+    children
+}
+
+fn noise_report(children: Vec<std::process::Child>) -> String {
+    children
+        .into_iter()
+        .map(answer)
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
+/// This process alone on its item, one thread; two other processes on
+/// theirs.
+#[test]
+#[ignore = "temporary probe"]
+fn probe166_a_one_process_among_others() {
+    let children = noise_processes("a", 20);
+    let service = service();
+    let started = Instant::now();
+    let (mut n, mut odd) = (0u32, 0u32);
+    while started.elapsed() < Duration::from_secs(18) {
+        let entry = Entry::new(&service, &format!("among-{}", n % 4)).unwrap();
+        let seen: String = [
+            write(&entry, false),
+            read(&entry, false),
+            delete(&entry, false),
+            read(&entry, false),
+        ]
+        .iter()
+        .collect();
+        n += 1;
+        if seen != "WPDA" {
+            odd += 1;
+            if odd <= 10 {
+                println!("    round {n}: {seen}; then {}", watch(&entry, false));
+            }
+            let _ = entry.delete_credential();
+        }
     }
     println!(
-        "PROBE166 {name}: pairs={done} odd={odd} in {:?}",
-        started.elapsed()
+        "PROBE166 one process among others: rounds={n} odd={odd}; noise rounds of the other \
+         processes: {}",
+        noise_report(children)
     );
 }
 
-/// One pair in a new process: run many times by the CI step.
+/// `passlane lock` and the next command: the item is deleted by one new
+/// process and read by the next, with two other processes in the store.
 #[test]
 #[ignore = "temporary probe"]
-fn probe166_one_pair_together() {
-    let service = format!("passlane_probe166_{}_fresh", std::process::id());
-    assert!(!pair(&service, 0, true), "the store answered unexpectedly");
+fn probe166_b_lock_then_next_command() {
+    let children = noise_processes("b", 40);
+    let service = service();
+    let started = Instant::now();
+    let (mut n, mut odd, mut stale) = (0u32, 0u32, 0u32);
+    while started.elapsed() < Duration::from_secs(38) {
+        let account = format!("lock-{}", n % 4);
+        let entry = Entry::new(&service, &account).unwrap();
+        let w = write(&entry, false);
+        let r = read(&entry, false);
+        let d = answer(run_child("delete", &service, &account));
+        let r2 = answer(run_child("read", &service, &account));
+        n += 1;
+        if (w, r, d.as_str(), r2.as_str()) != ('W', 'P', "D", "A") {
+            odd += 1;
+            stale += (r2 == "P") as u32;
+            println!(
+                "    round {n}: {w}{r}, the lock process {d}, the next process {r2}; then {}",
+                watch(&entry, false)
+            );
+            let _ = entry.delete_credential();
+        }
+    }
+    println!(
+        "PROBE166 lock then next command: rounds={n} odd={odd} present_after_delete={stale}; \
+         noise rounds of the other processes: {}",
+        noise_report(children)
+    );
+}
+
+/// One thread on its item, three other threads of this process on
+/// theirs: with every call made directly, or every call through the gate.
+fn among_threads(name: &str, gated: bool) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let noise_rounds = Arc::new(AtomicU32::new(0));
+    let threads: Vec<_> = (0..3)
+        .map(|t| {
+            let (stop, total) = (stop.clone(), noise_rounds.clone());
+            let service = format!("{}_noise_{name}_{t}", service());
+            std::thread::spawn(move || {
+                let rounds = noise(&service, gated, || stop.load(Ordering::Relaxed));
+                total.fetch_add(rounds, Ordering::Relaxed);
+            })
+        })
+        .collect();
+    let service = service();
+    let started = Instant::now();
+    let (mut n, mut odd) = (0u32, 0u32);
+    while n < 6000 && started.elapsed() < Duration::from_secs(40) {
+        let entry = Entry::new(&service, &format!("{name}-same")).unwrap();
+        let seen: String = [
+            write(&entry, gated),
+            read(&entry, gated),
+            delete(&entry, gated),
+            read(&entry, gated),
+        ]
+        .iter()
+        .collect();
+        n += 1;
+        if seen != "WPDA" {
+            odd += 1;
+            if odd <= 10 {
+                println!("    round {n}: {seen}; then {}", watch(&entry, gated));
+            }
+            let _ = entry.delete_credential();
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    for t in threads {
+        t.join().unwrap();
+    }
+    println!(
+        "PROBE166 {name}: rounds={n} odd={odd} in {:?}; noise rounds of the other threads: {}",
+        started.elapsed(),
+        noise_rounds.load(Ordering::Relaxed)
+    );
 }
 
 #[test]
 #[ignore = "temporary probe"]
-fn probe166_pairs_in_turn() {
-    pairs("in-turn", 300, false);
+fn probe166_c_threads_through_the_gate() {
+    among_threads("gated-1", true);
+    among_threads("gated-2", true);
 }
 
 #[test]
 #[ignore = "temporary probe"]
-fn probe166_pairs_together() {
-    pairs("together", 300, true);
+fn probe166_d_threads_calling_directly() {
+    among_threads("direct", false);
 }
