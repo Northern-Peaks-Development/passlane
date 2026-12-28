@@ -7,10 +7,62 @@ use crate::ui::output::{
 use clap::ArgMatches;
 use passlane_core::vault::entities::{Credential, Error, Note, PaymentCard, Totp};
 use passlane_core::vault::vault_trait::Vault;
+use std::io::IsTerminal;
+use ui::input::RowAnswer;
+use uuid::Uuid;
+
+const ROW_QUESTION: &str = "To delete, please enter a row number from the table above";
+const ROW_HELP: &str = "a deletes all listed entries, q exits without deleting";
+
+/// Ask which of the `listed` rows to delete: one row, or all of them.
+fn ask_row_to_delete(listed: usize) -> Result<RowAnswer, Error> {
+    ui::input::ask_index_or_all(ROW_QUESTION, listed as i16 - 1, ROW_HELP)
+        .map_err(|message| Error { message })
+}
+
+/// The question that confirms the answer `a`.
+fn delete_all_question(listed: usize) -> String {
+    format!("Delete all {listed} listed entries?")
+}
+
+/// The answer `a` of the row prompt (passlane#151): delete the entries
+/// that were listed, by their ids, and nothing else. It is confirmed with
+/// the number of entries, and refused where it cannot be confirmed.
+fn delete_all_listed(
+    vault: &mut dyn Vault,
+    ids: &[Uuid],
+    at_terminal: bool,
+    confirm: impl FnOnce(&str) -> bool,
+) -> Result<Option<String>, Error> {
+    if !at_terminal {
+        return Err(Error {
+            message: "Deleting all listed entries has to be confirmed at a terminal. \
+                      Nothing was deleted."
+                .to_string(),
+        });
+    }
+    if !confirm(&delete_all_question(ids.len())) {
+        return Ok(Some("Nothing was deleted".to_string()));
+    }
+    let deleted = vault.delete_entries(ids)?;
+    Ok(Some(format!("Deleted {deleted} entries")))
+}
+
+/// [`delete_all_listed`] with the real terminal and the real prompt.
+fn confirm_and_delete_all_listed(
+    vault: &mut dyn Vault,
+    ids: &[Uuid],
+) -> Result<Option<String>, Error> {
+    delete_all_listed(
+        vault,
+        ids,
+        std::io::stdin().is_terminal(),
+        ui::input::ask_delete_all_listed,
+    )
+}
 
 struct DeleteCredentialsTemplate<'a> {
     vault: &'a mut Box<dyn Vault>,
-    grep: &'a str,
 }
 
 impl<'a> MatchHandlerTemplate for DeleteCredentialsTemplate<'a> {
@@ -35,25 +87,19 @@ impl<'a> MatchHandlerTemplate for DeleteCredentialsTemplate<'a> {
             false,
             crate::agent::in_agent_context(false),
         );
-        match ui::input::ask_index(
-            "To delete, please enter a row number from the table above",
-            matches.len() as i16 - 1,
-            Some("Press q to exit without deleting"),
-        ) {
-            Ok(index) => {
-                if index == usize::MAX {
-                    self.vault.delete_matching(self.grep)?;
-                    Ok(Some("Deleted".to_string()))
-                } else {
-                    println!(
-                        "Deleting credential for title '{}'...",
-                        matches[index].title()
-                    );
-                    self.vault.delete_credentials(matches[index].uuid())?;
-                    Ok(Some("Deleted".to_string()))
-                }
+        match ask_row_to_delete(matches.len())? {
+            RowAnswer::All => {
+                let ids: Vec<Uuid> = matches.iter().map(|c| *c.uuid()).collect();
+                confirm_and_delete_all_listed(self.vault.as_mut(), &ids)
             }
-            Err(message) => Err(Error { message }),
+            RowAnswer::Row(index) => {
+                println!(
+                    "Deleting credential for title '{}'...",
+                    matches[index].title()
+                );
+                self.vault.delete_credentials(matches[index].uuid())?;
+                Ok(Some("Deleted".to_string()))
+            }
         }
     }
 }
@@ -84,21 +130,16 @@ impl<'a> MatchHandlerTemplate for DeletePaymentTemplate<'a> {
         &mut self,
         matches: Vec<Self::ItemType>,
     ) -> Result<Option<String>, Error> {
-        match ui::input::ask_index(
-            "To delete, please enter a row number from the table above",
-            matches.len() as i16 - 1,
-            Some("Press q to exit without deleting"),
-        ) {
-            Ok(index) => {
-                if index == usize::MAX {
-                    Ok(None)
-                } else {
-                    println!("Deleting payment card '{}'...", matches[index].name());
-                    self.vault.delete_payment(&matches[index].id())?;
-                    Ok(Some("Deleted".to_string()))
-                }
+        match ask_row_to_delete(matches.len())? {
+            RowAnswer::All => {
+                let ids: Vec<Uuid> = matches.iter().map(|e| *e.id()).collect();
+                confirm_and_delete_all_listed(self.vault.as_mut(), &ids)
             }
-            Err(message) => Err(Error { message }),
+            RowAnswer::Row(index) => {
+                println!("Deleting payment card '{}'...", matches[index].name());
+                self.vault.delete_payment(&matches[index].id())?;
+                Ok(Some("Deleted".to_string()))
+            }
         }
     }
 }
@@ -129,22 +170,16 @@ impl<'a> MatchHandlerTemplate for DeleteNoteTemplate<'a> {
         &mut self,
         matches: Vec<Self::ItemType>,
     ) -> Result<Option<String>, Error> {
-        match ui::input::ask_index(
-            "To delete, please enter a row number from the table above",
-            matches.len() as i16 - 1,
-            Some("Press q to exit without deleting"),
-        ) {
-            Ok(index) => {
-                if index == usize::MAX {
-                    // ignore
-                    Ok(None)
-                } else {
-                    println!("Deleting note with title '{}'...", matches[index].title());
-                    self.vault.delete_note(&matches[index].id())?;
-                    Ok(Some("Deleted".to_string()))
-                }
+        match ask_row_to_delete(matches.len())? {
+            RowAnswer::All => {
+                let ids: Vec<Uuid> = matches.iter().map(|e| e.id()).collect();
+                confirm_and_delete_all_listed(self.vault.as_mut(), &ids)
             }
-            Err(message) => Err(Error { message }),
+            RowAnswer::Row(index) => {
+                println!("Deleting note with title '{}'...", matches[index].title());
+                self.vault.delete_note(&matches[index].id())?;
+                Ok(Some("Deleted".to_string()))
+            }
         }
     }
 }
@@ -175,24 +210,19 @@ impl<'a> MatchHandlerTemplate for DeleteTotpTemplate<'a> {
         &mut self,
         matches: Vec<Self::ItemType>,
     ) -> Result<Option<String>, Error> {
-        match ui::input::ask_index(
-            "To delete, please enter a row number from the table above",
-            matches.len() as i16 - 1,
-            Some("Press q to exit without deleting"),
-        ) {
-            Ok(index) => {
-                if index == usize::MAX {
-                    Ok(None)
-                } else {
-                    println!(
-                        "Deleting TOTP entry labeled '{}'...",
-                        matches[index].label()
-                    );
-                    self.vault.delete_totp(&matches[index].id())?;
-                    Ok(Some("Deleted".to_string()))
-                }
+        match ask_row_to_delete(matches.len())? {
+            RowAnswer::All => {
+                let ids: Vec<Uuid> = matches.iter().map(|e| *e.id()).collect();
+                confirm_and_delete_all_listed(self.vault.as_mut(), &ids)
             }
-            Err(message) => Err(Error { message }),
+            RowAnswer::Row(index) => {
+                println!(
+                    "Deleting TOTP entry labeled '{}'...",
+                    matches[index].label()
+                );
+                self.vault.delete_totp(&matches[index].id())?;
+                Ok(Some("Deleted".to_string()))
+            }
         }
     }
 }
@@ -225,7 +255,7 @@ impl UnlockingAction for DeleteAction {
                 };
                 handle_matches(
                     vault.grep(Some(grep)),
-                    &mut Box::new(DeleteCredentialsTemplate { vault, grep }),
+                    &mut Box::new(DeleteCredentialsTemplate { vault }),
                 )
             }
             ItemType::Payment => handle_matches(
@@ -245,5 +275,139 @@ impl UnlockingAction for DeleteAction {
             completion_cache::update_cache(vault);
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use passlane_core::vault::entities::Expiry;
+    use passlane_core::vault::keepass_vault::KeepassVault;
+    use passlane_core::vault::vault_trait::{NoteVault, PasswordVault, PaymentVault, TotpVault};
+    use std::cell::RefCell;
+
+    /// A scratch vault where the text "shop" is in the titles of three
+    /// credentials (in three spellings), a card, a note and a
+    /// one-time-code entry, next to one credential without it.
+    fn vault() -> Box<dyn Vault> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.kdbx");
+        let path = path.to_str().unwrap().to_string();
+        // The temp dir must outlive the vault.
+        std::mem::forget(dir);
+        let mut vault = KeepassVault::new(&path, "delete-test-password", None, None).unwrap();
+        vault
+            .save_credentials(&vec![
+                Credential::new(None, "pw", "shop", "a@example.com", None, None),
+                Credential::new(None, "pw", "Shop", "b@example.com", None, None),
+                Credential::new(None, "pw", "SHOP outlet", "c@example.com", None, None),
+                Credential::new(None, "pw", "bank", "d@example.com", None, None),
+            ])
+            .unwrap();
+        vault
+            .save_payment(PaymentCard::new(
+                None,
+                "shop card",
+                "John Doe",
+                "4111111111111111",
+                "123",
+                Expiry {
+                    month: 12,
+                    year: 2030,
+                },
+                None,
+                None,
+                None,
+            ))
+            .unwrap();
+        vault
+            .save_note(&Note::new(None, "shop note", "content", None))
+            .unwrap();
+        vault
+            .save_note(&Note::new(None, "another shop note", "content", None))
+            .unwrap();
+        vault
+            .save_totp(&Totp::new(
+                None,
+                "otpauth://totp/shop:user?secret=JBSWY3DPEHPK3PXP&issuer=shop&digits=6",
+                "user",
+                "shop",
+                "JBSWY3DPEHPK3PXP",
+                "SHA1",
+                30,
+                6,
+                None,
+            ))
+            .unwrap();
+        Box::new(vault)
+    }
+
+    fn listed_credentials(vault: &dyn Vault) -> Vec<Uuid> {
+        vault.grep(Some("shop")).iter().map(|c| *c.uuid()).collect()
+    }
+
+    /// The bug of passlane#151: "all" ran a second, case-sensitive search
+    /// over every kind of entry. It now deletes the listed ids.
+    #[test]
+    fn all_deletes_the_listed_credentials_and_nothing_else() {
+        let mut vault = vault();
+        let listed = listed_credentials(vault.as_ref());
+        assert_eq!(listed.len(), 3, "the three spellings are listed");
+        let asked = RefCell::new(Vec::new());
+
+        let result = delete_all_listed(vault.as_mut(), &listed, true, |question| {
+            asked.borrow_mut().push(question.to_string());
+            true
+        });
+
+        assert_eq!(result.unwrap(), Some("Deleted 3 entries".to_string()));
+        assert_eq!(*asked.borrow(), vec!["Delete all 3 listed entries?"]);
+        let left = vault.grep(None);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].title(), "bank");
+        assert_eq!(vault.find_payments().len(), 1);
+        assert_eq!(vault.find_notes().len(), 2);
+        assert_eq!(vault.find_totp(None).len(), 1);
+    }
+
+    #[test]
+    fn all_deletes_the_listed_entries_of_the_other_kinds() {
+        let mut vault = vault();
+        let notes: Vec<Uuid> = vault.find_notes().iter().map(|n| n.id()).collect();
+        let result = delete_all_listed(vault.as_mut(), &notes, true, |_| true);
+        assert_eq!(result.unwrap(), Some("Deleted 2 entries".to_string()));
+        assert!(vault.find_notes().is_empty());
+        assert_eq!(vault.grep(None).len(), 4);
+        assert_eq!(vault.find_payments().len(), 1);
+        assert_eq!(vault.find_totp(None).len(), 1);
+    }
+
+    #[test]
+    fn all_deletes_nothing_when_the_confirmation_is_declined() {
+        let mut vault = vault();
+        let listed = listed_credentials(vault.as_ref());
+        let result = delete_all_listed(vault.as_mut(), &listed, true, |_| false);
+        assert_eq!(result.unwrap(), Some("Nothing was deleted".to_string()));
+        assert_eq!(vault.grep(None).len(), 4);
+    }
+
+    #[test]
+    fn all_is_refused_without_a_terminal_and_does_not_ask() {
+        let mut vault = vault();
+        let listed = listed_credentials(vault.as_ref());
+        let error = delete_all_listed(vault.as_mut(), &listed, false, |_| {
+            panic!("nothing can be confirmed without a terminal")
+        })
+        .unwrap_err();
+        assert_eq!(
+            error.message,
+            "Deleting all listed entries has to be confirmed at a terminal. Nothing was deleted."
+        );
+        assert_eq!(vault.grep(None).len(), 4);
+    }
+
+    #[test]
+    fn the_help_line_names_the_answer() {
+        assert!(ROW_HELP.contains("a deletes all listed"));
     }
 }

@@ -558,6 +558,10 @@ impl KeepassVault {
         let challenge_factor = Self::pinned(challenge_factor)?;
         let mut db = Database::new(DatabaseConfig::default());
         db.meta.database_name = Some("Passlane database".to_string());
+        // As on every open: a delete removes the entry. With the recycle
+        // bin on, a vault deleted from in the process that created it
+        // would keep listing the entry, from the bin.
+        db.set_recycle_bin_enabled(false);
 
         if let Some(keyfile_path) = keyfile {
             println!("Using keyfile '{}'", keyfile_path);
@@ -1712,27 +1716,6 @@ impl PasswordVault for KeepassVault {
         self.do_delete(uuid, true)?;
         Ok(())
     }
-
-    fn delete_matching(&mut self, grep: &str) -> Result<i8, Error> {
-        let root = self.get_root();
-        let matching: Vec<NodePtr> = NodeIterator::new(&root)
-            .filter(node_is_entry)
-            .filter(|node| {
-                let node = node.borrow();
-                let e = node.downcast_ref::<Entry>().unwrap();
-                let username = e.get_username().unwrap_or("(no username)");
-                let title = e.get_title().unwrap_or("(no title)");
-                let url = e.get_url().unwrap_or("");
-                username.contains(grep) || title.contains(grep) || url.contains(grep)
-            })
-            .collect();
-        // delete
-        for node in &matching {
-            self.do_delete(&node.borrow().get_uuid(), false)?;
-        }
-        self.save_database()?;
-        Ok(matching.len() as i8)
-    }
 }
 
 impl PaymentVault for KeepassVault {
@@ -1835,7 +1818,37 @@ impl TotpVault for KeepassVault {
     }
 }
 
-impl Vault for KeepassVault {}
+impl Vault for KeepassVault {
+    fn delete_entries(&mut self, ids: &[Uuid]) -> Result<usize, Error> {
+        let mut unique: Vec<Uuid> = Vec::with_capacity(ids.len());
+        for id in ids {
+            if !unique.contains(id) {
+                unique.push(*id);
+            }
+        }
+        // Check every id before the first removal: a list that cannot be
+        // deleted whole is not deleted in part.
+        for id in &unique {
+            let is_entry = self
+                .db
+                .search_node_by_uuid(*id)
+                .is_some_and(|node| node_is_entry(&node));
+            if !is_entry {
+                return Err(Error {
+                    message: format!("Entry with uuid '{}' not found; nothing was deleted", id),
+                });
+            }
+        }
+        if unique.is_empty() {
+            return Ok(0);
+        }
+        for id in &unique {
+            self.do_delete(id, false)?;
+        }
+        self.save_database()?;
+        Ok(unique.len())
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1941,6 +1954,78 @@ mod tests {
             ))
             .unwrap();
         vault
+    }
+
+    /// passlane#151: a delete of several entries takes their ids. A card,
+    /// a note and a one-time-code entry that carry the same text as the
+    /// credentials stay, and so does every credential not in the list.
+    #[test]
+    fn delete_entries_deletes_the_listed_ids_and_nothing_else() {
+        let mut vault = vault_with_one_of_each_kind();
+        vault
+            .save_credentials(&vec![
+                Credential::new(None, "pw", "github", "second@example.com", None, None),
+                Credential::new(None, "pw", "GITHUB backup", "third@example.com", None, None),
+            ])
+            .unwrap();
+        vault
+            .save_note(&Note::new(None, "GitHub recovery codes", "codes", None))
+            .unwrap();
+        let listed: Vec<Uuid> = vault
+            .grep(Some("github"))
+            .iter()
+            .map(|credential| *credential.uuid())
+            .collect();
+        assert_eq!(listed.len(), 3, "the search ignores case");
+        let kept = listed[2];
+
+        assert_eq!(vault.delete_entries(&listed[..2]).unwrap(), 2);
+
+        let left: Vec<Uuid> = vault
+            .grep(Some("github"))
+            .iter()
+            .map(|credential| *credential.uuid())
+            .collect();
+        assert_eq!(left, vec![kept]);
+        assert_eq!(vault.find_totp(None).len(), 1, "the GitHub code stays");
+        assert_eq!(vault.find_notes().len(), 2);
+        assert_eq!(vault.find_payments().len(), 1);
+
+        // What was saved is what is in memory.
+        let reopened =
+            KeepassVault::open("field-fetch-test-password", &vault.filepath, None, None).unwrap();
+        assert_eq!(reopened.grep(None).len(), 1);
+        assert_eq!(reopened.find_totp(None).len(), 1);
+        assert_eq!(reopened.find_notes().len(), 2);
+        assert_eq!(reopened.find_payments().len(), 1);
+    }
+
+    #[test]
+    fn delete_entries_takes_ids_of_any_kind_and_counts_a_repeated_id_once() {
+        let mut vault = vault_with_one_of_each_kind();
+        let note = vault.find_notes()[0].id();
+        let card = *vault.find_payments()[0].id();
+        assert_eq!(vault.delete_entries(&[note, card, note]).unwrap(), 2);
+        assert!(vault.find_notes().is_empty());
+        assert!(vault.find_payments().is_empty());
+        assert_eq!(vault.grep(None).len(), 1);
+        assert_eq!(vault.find_totp(None).len(), 1);
+        assert_eq!(vault.delete_entries(&[]).unwrap(), 0);
+    }
+
+    #[test]
+    fn delete_entries_deletes_nothing_when_an_id_names_no_entry() {
+        let mut vault = vault_with_one_of_each_kind();
+        let credential = saved_id(&vault, "GitHub");
+        let error = vault
+            .delete_entries(&[credential, Uuid::new_v4()])
+            .unwrap_err();
+        assert!(
+            error.message.contains("nothing was deleted"),
+            "{}",
+            error.message
+        );
+        assert_eq!(vault.grep(None).len(), 1);
     }
 
     fn saved_id(vault: &KeepassVault, grep: &str) -> Uuid {

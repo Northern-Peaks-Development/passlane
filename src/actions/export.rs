@@ -231,9 +231,6 @@ mod tests {
         fn delete_credentials(&mut self, _: &uuid::Uuid) -> Result<(), Error> {
             Ok(())
         }
-        fn delete_matching(&mut self, _: &str) -> Result<i8, Error> {
-            Ok(0)
-        }
     }
 
     impl PaymentVault for StubVault {
@@ -281,7 +278,11 @@ mod tests {
         }
     }
 
-    impl passlane_core::vault::vault_trait::Vault for StubVault {}
+    impl passlane_core::vault::vault_trait::Vault for StubVault {
+        fn delete_entries(&mut self, _: &[uuid::Uuid]) -> Result<usize, Error> {
+            Ok(0)
+        }
+    }
 
     fn export_action(path: &str) -> ExportAction {
         ExportAction {
