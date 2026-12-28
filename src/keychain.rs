@@ -129,11 +129,12 @@ impl SaveError {
 /// Asks the store for an entry that does not exist: no write, and on
 /// macOS and Windows no question at all.
 ///
-/// Without a terminal the question is given [`PROBE_TIMEOUT`]: a Secret
-/// Service that is waiting for someone to answer a prompt must not hold
-/// up a command nobody is watching. One that has not answered by then is
-/// there — a missing one fails at once — so the answer is yes, and the
-/// read or write that follows reports what it runs into.
+/// The question is given [`PROBE_TIMEOUT`], with or without a terminal:
+/// a Secret Service that is waiting for a prompt nobody can see (an SSH
+/// login has a terminal and no display) must not hold the command up
+/// here. One that has not answered by then is there — a missing one
+/// fails at once — so the answer is yes, and the read or write that
+/// follows reports what it runs into.
 pub fn is_available() -> bool {
     if !STORE_IN_THIS_BUILD {
         return false;
@@ -141,14 +142,10 @@ pub fn is_available() -> bool {
     if !STORE_MAY_BE_ABSENT {
         return true;
     }
-    if crate::actions::at_a_terminal() {
-        probe_finds_a_store()
-    } else {
-        answer_within(PROBE_TIMEOUT, probe_finds_a_store).unwrap_or(true)
-    }
+    answer_within(PROBE_TIMEOUT, probe_finds_a_store).unwrap_or(true)
 }
 
-/// How long [`is_available`] waits for the store without a terminal.
+/// How long [`is_available`] waits for the store.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn probe_finds_a_store() -> bool {
