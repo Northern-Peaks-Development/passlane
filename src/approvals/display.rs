@@ -3,9 +3,8 @@
 //! The phone is the default approval device, so a request is shown as a
 //! QR code for the Passlane app. The `https://…/approve.html#…` link —
 //! the way to the approval web page — is printed only when it is asked
-//! for (`--link`), when the QR code cannot be shown, or when the vault's
-//! key is held by the approval page. The clipboard is touched only where
-//! the link was asked for.
+//! for (`--link`) or when the QR code cannot be shown. The clipboard is
+//! touched only where the link was asked for.
 //!
 //! | Situation | QR code | Link | Clipboard |
 //! |---|---|---|---|
@@ -13,7 +12,6 @@
 //! | `--link` | yes | yes | yes |
 //! | `--no-qr` | no | yes | no |
 //! | `--link --no-qr` | no | yes | yes |
-//! | The key is held by the approval page | yes | yes | yes |
 //! | Terminal narrower than the QR code | no; one line says why | yes | no |
 //! | stderr is not a terminal | no | yes | no |
 //! | stdin is not a terminal | only if stderr is a terminal | on stdout | no |
@@ -182,17 +180,15 @@ pub struct LinkPlan {
     /// The link is printed where the person reads.
     pub shown: bool,
     /// The link is copied to the clipboard. Only ever with a link that is
-    /// shown, and only where it was asked for: by `--link`, or by the
-    /// vault's key being on the approval page, where the link is the way
-    /// in. A link printed because the QR code could not be is not copied.
+    /// shown, and only where it was asked for with `--link`. A link
+    /// printed because the QR code could not be is not copied.
     pub copied: bool,
 }
 
-/// The link's place for a person at the terminal: `held_by_page` says
-/// the approval happens on the approval page, `qr_drawn` whether the QR
-/// code made it to the screen.
-pub fn link_plan(options: DisplayOptions, held_by_page: bool, qr_drawn: bool) -> LinkPlan {
-    let asked_for = options.link || held_by_page;
+/// The link's place for a person at the terminal: `qr_drawn` says
+/// whether the QR code made it to the screen.
+pub fn link_plan(options: DisplayOptions, qr_drawn: bool) -> LinkPlan {
+    let asked_for = options.link;
     LinkPlan {
         shown: asked_for || !qr_drawn,
         copied: asked_for,
@@ -228,12 +224,11 @@ mod tests {
     /// What one row of the table shows: (QR code, link, clipboard).
     fn row(
         options: DisplayOptions,
-        held_by_page: bool,
         stderr_is_terminal: bool,
         columns: Option<usize>,
     ) -> (bool, bool, bool) {
         let qr = qr_for(LINK, options, stderr_is_terminal, columns);
-        let plan = link_plan(options, held_by_page, qr.is_drawn());
+        let plan = link_plan(options, qr.is_drawn());
         (qr.is_drawn(), plan.shown, plan.copied)
     }
 
@@ -244,29 +239,27 @@ mod tests {
         let wide = Some(200);
         let plain = options(false, false);
         // Terminal, key on a phone (the default).
-        assert_eq!(row(plain, false, true, wide), (true, false, false));
+        assert_eq!(row(plain, true, wide), (true, false, false));
         // --link
         assert_eq!(
-            row(options(true, false), false, true, wide),
+            row(options(true, false), true, wide),
             (true, true, true)
         );
         // --no-qr
         assert_eq!(
-            row(options(false, true), false, true, wide),
+            row(options(false, true), true, wide),
             (false, true, false)
         );
         // --link --no-qr
         assert_eq!(
-            row(options(true, true), false, true, wide),
+            row(options(true, true), true, wide),
             (false, true, true)
         );
-        // The vault's key is held by the approval page.
-        assert_eq!(row(plain, true, true, wide), (true, true, true));
         // Terminal narrower than the QR code.
-        assert_eq!(row(plain, false, true, Some(20)), (false, true, false));
+        assert_eq!(row(plain, true, Some(20)), (false, true, false));
         // stderr is not a terminal.
-        assert_eq!(row(plain, false, false, wide), (false, true, false));
-        assert_eq!(row(plain, false, false, None), (false, true, false));
+        assert_eq!(row(plain, false, wide), (false, true, false));
+        assert_eq!(row(plain, false, None), (false, true, false));
     }
 
     /// The fallbacks print the link but leave the clipboard alone, unless
@@ -274,16 +267,11 @@ mod tests {
     #[test]
     fn a_fallback_link_is_copied_only_when_the_link_was_asked_for() {
         assert_eq!(
-            row(options(true, false), false, true, Some(20)),
+            row(options(true, false), true, Some(20)),
             (false, true, true)
         );
         assert_eq!(
-            row(options(true, false), false, false, None),
-            (false, true, true)
-        );
-        // A page holder keeps its link and its copy without a QR code.
-        assert_eq!(
-            row(options(false, true), true, true, Some(200)),
+            row(options(true, false), false, None),
             (false, true, true)
         );
     }

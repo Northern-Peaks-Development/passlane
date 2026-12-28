@@ -14,9 +14,10 @@ prompt on every open and save of a phone-keyed vault) are rewritten around two d
 
 - **The phone is the default approval device.** The text is written for someone holding the
   Passlane app.
-- **The approval web page is behind options.** By default the CLI shows the QR code for the app.
-  The `https://…/approve.html#…` link is printed only when asked for (`--link`), when the QR code
-  cannot be shown, or when the vault's key is held by the approval page.
+- **The approval link is behind options.** By default the CLI shows the QR code for the app.
+  The `https://…/approve.html#…` link is printed only when asked for (`--link`) or when the QR code
+  cannot be shown. Since #149 the approval page approves reveals only: a vault's key is held by the
+  Passlane app, and the page is not offered as its holder ([section 4](#4-the-web-page-path)).
 
 What changes for the person at the terminal:
 
@@ -44,6 +45,7 @@ One term per thing, used in every message of these flows.
 | **approve**, **approval** | one answer from the phone | request, `request 1e64b0eb…` |
 | **approval response** | the text pasted back into the terminal | blob, response blob |
 | **open**, **save**, **create the key for** | the three things an approval is for | opening / unlock, saving, creating / enrolling / enroll the phone-held key for |
+| **the approval page**, which **approves reveals** and **holds no vault key** | the web page of `approvals enroll` | a phone, a holder, "phone or approval page" |
 | **recovery sheet** | the printed or saved copy of the key | backed-up HMAC-SHA1 secret, slot secret |
 | **recovery secret** | the 40 characters on the recovery sheet | HMAC-SHA1 secret (hex) |
 | **the vault now needs your phone** | the result of adding the key | re-keys the vault, enrolled |
@@ -127,24 +129,9 @@ Decisions:
 | Tip after the approval | "Approve with a timed session to skip re-asking while it lasts." after every once-only approval, enrollment and save included | **dropped as a separate line.** The advice moves to the two places it can be acted on: the second line of a save block (above), and the closing summary of an enrollment |
 | Second-approval note | printed after the block, before the prompt | the second line of the save block |
 
-**When the key is held by the approval page** instead of the app, the same block names the page and
-leads with the link, since that is where the approval happens:
-
-```
-Approve on the approval page: open vault 'work'
-https://approve.example/approve.html#UExBUAED… (about 830 characters)
-Link copied to the clipboard.
-
-    (QR code)
-
-Open the link, or scan the code, and approve on the page. Then paste the response here.
-Expires 08:03 (5 min).
-> Paste the approval response (empty to cancel) [input is not shown]:
-```
-
-The "create the key" instruction names the page in the same way (`The page creates the key and
-shows a recovery sheet: …`). The CLI already knows which kind of holder a vault has; it chooses the
-tip wording by it today.
+The design had a second form of the block for a vault whose key was held by the approval page
+(`Approve on the approval page: …`, with the link under the heading). It was removed with #149: the
+page holds no vault key, so the heading is always `Approve on your phone: …`.
 
 No new `--verbose` option is introduced for the grace period or the request id.
 
@@ -197,7 +184,7 @@ variable:
 
 | Option | Environment variable | Effect |
 |---|---|---|
-| `--link` | `PASSLANE_APPROVAL_LINK=1` | Also print the approval link, on its own line under the heading, and copy it to the clipboard. For approving on the web page. |
+| `--link` | `PASSLANE_APPROVAL_LINK=1` | Also print the approval link, on its own line under the heading, and copy it to the clipboard. For opening on the phone, or for passing the request on. |
 | `--no-qr` | `PASSLANE_NO_QR=1` | Do not draw the QR code. The link is printed instead (not copied unless `--link` is also given). |
 
 Each is on when the option is given or the variable is set to `1`, `true`, `yes` or `on` (any
@@ -231,7 +218,6 @@ link points at and are unchanged.
 | `--link` | yes | yes | yes |
 | `--no-qr` | no | yes | no |
 | `--link --no-qr` | no | yes | yes |
-| The vault's key is held by the approval page, not the app | yes | yes; the block names the page (section 3) | yes |
 | Terminal narrower than the QR code | no; one line says why | yes | no |
 | stderr is not a terminal (redirected) | no | yes | no |
 | stdin is not a terminal (scripts, agents) | only if stderr is a terminal | yes, on stdout, as today | no |
@@ -243,8 +229,18 @@ Notes:
   `The terminal is 80 columns wide and the QR code needs 105. Widen the window and run the command
   again, or open this link:` followed by the link. The fallback is automatic so that nobody is
   stuck in the middle of `vault add`.
-- **Approval-page holders.** A vault whose key was created on the approval page can only be
-  approved there, so its link is shown without `--link`.
+- **The approval page is no holder (#149).** The page approves reveals (`ask` entries) and holds no
+  vault key: the app keeps a key in the device's Keychain behind Face ID, and a web page can only
+  keep one in the browser's site storage, which the browser may evict and which has no such
+  protection. `hwkey add --phone`, `vault add` and `init` choose among paired phones only; with only
+  the page enrolled they start the phone pairing. `--approver` with the page's name is refused:
+  `'approval-page' is the approval page, which approves reveals and holds no vault key. A vault's
+  key is held by the Passlane app: pair it with 'passlane approvals pair', then run this command
+  again.` A vault whose registry entry names the page as its holder ends every open with `This
+  vault's key was held by the approval page 'approval-page', and the approval page no longer holds
+  keys. Remove the factor with the recovery sheet ('passlane hwkey remove --secret'), then run
+  'passlane hwkey add --phone' to keep the key in the Passlane app.` An open, save or create-key
+  link opened on the page gets a fixed message there and no answer.
 - **No terminal.** Unchanged in substance: the link is on stdout, as one whitespace-separated word,
   on a line that also carries the request id; the command then exits with guidance or waits for the
   session agent. What changes is that the QR code is no longer written to a stderr that nobody can
@@ -367,17 +363,10 @@ The tip was corrected while implementing #119 (2026-12-10), as the save block's 
 "not ask again". The first wording said "Tip: choose a time limit when you approve, and commands in
 that time do not ask again."
 
-**When the key is held by the approval page**, the three lines name the page, and the tip names the
-command, since the page has no choice of a time limit (as in the save block of section 3):
-`Using the approval page 'approval-page'.`, `Vault 'work' now needs the approval page
-'approval-page' to open and save.`, `Without the approval page it is the only way into this vault`,
-and `Tip: a save always asks. To skip the open in later commands, run 'passlane unlock --session'
-first.`
-
 The commands in the warning and the tip carry `--vault <name>` unless the vault is the active one.
 
-With several holders paired and the approval page among them, the question is `Which phone or
-approval page?`
+The question is `Which phone?` whatever else is enrolled: the approval page is not among the
+choices (#149).
 
 Removed: "The pinned approver 'iPhone' will hold the key for this vault.", "Asking 'iPhone' to
 create the key…", "This enrollment needs one approval from that device…", and the paragraph
@@ -387,11 +376,12 @@ an earlier request is refused" moves into the error a stale response already get
 
 In `hwkey add --phone` the master-password prompt is first, since nothing is explained before it
 any more: what can be refused without a prompt (no phone paired and no terminal to pair at, an
-unknown `--approver`) is refused before it, and the phone is named, paired or chosen after it.
+unknown `--approver`, an `--approver` that names the approval page) is refused before it, and the
+phone is named, paired or chosen after it.
 
 Before the pairing of a first enrollment one line says why it starts: `No phone is paired yet, so
-pair first: the Passlane app you pair now will hold the key for this vault. (No app? Cancel here,
-run 'passlane approvals enroll' to use the approval page, then run this command again.)` After a
+pair first: the Passlane app you pair now will hold the key for this vault.` (Until #149 it went on
+to name the approval page for those without the app.) After a
 pairing, `Using your phone …` is not printed: the pairing has just named the phone.
 
 ## 7. Formatting and colour
@@ -499,7 +489,8 @@ columns (a wrapped line is one line of output: the link, for one, follows its he
 line); the QR code and the link are cut; paths are shortened; a generated
 vault name is replaced by `work`; a keychain warning caused by the
 scratch home directory is removed. The phone was played by the test suite's mock, which is an
-approval-page approver named `approval-page`. With the iOS app as the phone, the name is the phone's
+approval-page approver named `approval-page` (the page could hold a vault's key then; since #149 it
+cannot, and these transcripts stay as the record of that CLI). With the iOS app as the phone, the name is the phone's
 (`'iPhone'`) and the tip line reads "Approve with a timed session to skip re-asking while it lasts."
 
 **After** transcripts were written by hand from this design and, once it was implemented, checked
@@ -1185,7 +1176,7 @@ Each is one PR; the order is the suggested order.
    messages; the keepass-ng prefix removed. Link behaviour unchanged in this PR.
 3. **`--link` and `--no-qr`.** Section 4: the two global options and their environment variables,
    the clipboard only with the link, the narrow-terminal and not-a-terminal fallbacks, the
-   approval-page rule, pairing.
+   approval-page rule (removed again with #149), pairing.
 4. **Path input.** Section 8: one parsing function with unit tests, validators under the prompt,
    folder answers, keyfile check.
 5. **`vault add` and `init`: order and texts.** Section 5: step order, prompt texts and help lines,
@@ -1239,7 +1230,7 @@ proposal as written above, so no section changes.
 2. **Narrow terminal:** the CLI says in one line that the window is too narrow for the QR code and
    prints the link, without being asked.
 3. **Approval-page holders:** a vault whose key is held by the approval page gets the link without
-   `--link`.
+   `--link`. (Superseded by #149: the approval page holds no vault key, so there is no such vault.)
 4. **Grace period and request id:** both leave the approval block. No `--verbose` option brings
    them back.
 5. **Tip:** no separate tip line after an approval. The advice is the second line of a save block

@@ -1,6 +1,11 @@
 // The approval page: show what the CLI asked, let the human decide, and
 // produce the signed, encrypted reply to paste back into the terminal.
 //
+// The page approves reveals: an agent or a script asks to read one field
+// of one entry, and the answer is a decision and nothing else. It holds
+// no vault key. A request to open or save a vault, or to create its key,
+// is the Passlane app's: the page says so and answers nothing.
+//
 // Fragment: #<envelope base64url> — the request travels entirely in the
 // fragment; the page host never receives it (SPEC §1/§6).
 //
@@ -20,25 +25,9 @@ import {
   UnsupportedVersionError,
 } from "./envelope.js";
 import { hpkeOpen, hpkeSeal, kid } from "./hpke.js";
-import { getApprover, heldKey, mutateApprover } from "./keystore.js";
-import { ecdsaDerToRaw, fromUtf8, nowSeconds, toBase64Url, toHex } from "./lib.js";
-import {
-  answerForDecision,
-  computeResponse,
-  describeOperation,
-  generateSecret,
-  importSecret,
-  isPhoneKeyOperation,
-  keyDecision,
-  newKeyRecord,
-  promoteFirstStagedKey,
-  promoteNewerStagedKey,
-  sheetInstructions,
-  sheetText,
-  stageKey,
-  verifySheetReadBack,
-  wipe,
-} from "./phonekey.js";
+import { getApprover } from "./keystore.js";
+import { ecdsaDerToRaw, fromUtf8, nowSeconds, toBase64Url } from "./lib.js";
+import { showRemovedKeysNotice } from "./retired-keys.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -115,13 +104,38 @@ export async function verifySenderSignature(envelope, cliSigPubSec1) {
   }
 }
 
-/** Describe the operation for the approval card. */
+/**
+ * Whether a request asks for a vault's key: to open a vault, to save
+ * it, or to create the key. Those are answered by the Passlane app,
+ * which holds the key; this page answers none of them.
+ */
+export function isKeyOperation(operation) {
+  return ["unlock", "save", "enroll_key"].includes(operation?.kind);
+}
+
+/**
+ * What the page says to a request for a vault's key, whichever of the
+ * three it is. Fixed text: nothing of the request is shown, and nothing
+ * is answered.
+ */
+export function keyRequestMessage() {
+  return (
+    "This page approves reveals only. This request needs the key of a vault, and a " +
+    "vault's key is held by the Passlane app: open the request in the app on your phone " +
+    "(scan the QR code the computer shows). Nothing was answered."
+  );
+}
+
+/**
+ * Describe a reveal for the approval card. A reveal is the one request
+ * the page answers; anything else throws.
+ */
 export function describeBody(body) {
   if (body.type !== "approval_request") throw new Error(`not an approval request: ${body.type}`);
-  const op =
-    body.operation.kind === "reveal"
-      ? `Reveal the ${body.operation.field} of '${body.operation.entry}'`
-      : describeOperation(body.operation, body.vault_name);
+  if (body.operation?.kind !== "reveal") {
+    throw new Error(`not a reveal: ${body.operation?.kind}`);
+  }
+  const op = `Reveal the ${body.operation.field} of '${body.operation.entry}'`;
   const scope =
     body.scope.kind === "once" ? "single approval" : `reusable for ${body.scope.seconds}s`;
   return { op, scope, requester: body.requester, vault: body.vault_name };
@@ -134,24 +148,17 @@ export function shortRid(rid) {
 
 /**
  * The label that ties a produced response to the request it answers
- * (passlane#72): purpose + short request id. When two approvals follow
- * each other (an enrollment's create-then-save), "the latest thing on
- * my phone screen" stops being a trap: each response says which
- * request it belongs to, matching the id the terminal's prompt and
- * rejection messages name.
+ * (passlane#72): purpose + short request id. When two requests follow
+ * each other, "the latest thing on my phone screen" stops being a trap:
+ * each response says which request it belongs to, matching the id the
+ * terminal's messages name.
  */
 export function responseLabel(body, rid) {
   const kind = body?.operation?.kind;
   const purpose =
-    kind === "unlock"
-      ? `OPEN vault '${body.vault_name}'`
-      : kind === "save"
-        ? `SAVE vault '${body.vault_name}'`
-        : kind === "enroll_key"
-          ? `CREATE the key for vault '${body.vault_name}'`
-          : kind === "reveal"
-            ? `REVEAL ${body.operation.field} of '${body.operation.entry}'`
-            : String(kind);
+    kind === "reveal"
+      ? `REVEAL ${body.operation.field} of '${body.operation.entry}'`
+      : String(kind);
   return `answers: ${purpose} · ${shortRid(rid)}`;
 }
 
@@ -237,70 +244,10 @@ export async function usableResponseKey(body) {
 }
 
 /**
- * The challenge of a phone-held-key request, as bytes — or null when the
- * request carries none (then this device cannot answer it usefully).
- */
-export function challengeBytes(body) {
-  const hex = body.challenge;
-  if (!hex || !/^[0-9a-f]{64}$/.test(hex)) return null;
-  return new Uint8Array(hex.match(/.{2}/g).map((b) => parseInt(b, 16)));
-}
-
-/**
- * What the approval card should do with a phone-held-key request:
- * whether Approve is possible at all, and the note that says why. Pure,
- * so the node tests cover the wiring decisions (the ceremony itself is
- * phonekey.js's, also tested).
- */
-export function phoneKeyGate(record, body, requestTs) {
-  const which = keyDecision(record, body, requestTs);
-  const challenge = challengeBytes(body);
-  if (body.operation.kind === "enroll_key") {
-    return {
-      canApprove: true,
-      replacing: heldKey(record, body.vault_id) !== null,
-      note:
-        "This creates the key for the vault on this device and answers with it. " +
-        "The recovery sheet is shown first; the request is only answered once its " +
-        "secret has been typed back from a copy of the sheet.",
-    };
-  }
-  if (!which) {
-    return {
-      canApprove: false,
-      replacing: false,
-      note:
-        `This device holds no key for vault '${body.vault_name}' — it cannot answer. ` +
-        "(Enroll one with 'passlane hwkey add --phone' on the computer; denying " +
-        "records the refusal.)",
-    };
-  }
-  if (!challenge) {
-    return {
-      canApprove: false,
-      replacing: false,
-      note: "The request carries no challenge to answer; it cannot open anything. Deny it.",
-    };
-  }
-  return {
-    canApprove: true,
-    replacing: false,
-    note: which.promote
-      ? `Answered with the key this device just created for vault '${body.vault_name}' — ` +
-          "this approval completes its enrollment."
-      : `Answered with the key this device holds for vault '${body.vault_name}'.`,
-  };
-}
-
-/**
  * Build the page's decision envelope and assert it with the passkey.
- * For unlock, save and enrollment requests, `answerHex` (the HMAC-SHA1 of
- * the challenge) rides encrypted inside the body — but only for an
- * Allow: a Deny never carries one, so an answer computed before the
- * decision cannot leak through a denial (the requesting computer can
- * decrypt the body whatever the decision says). The body is sealed
- * before the assertion is made, and it leaves this page only together
- * with a valid passkey assertion over it.
+ * The body carries the decision and nothing else. It is sealed before
+ * the assertion is made, and it leaves this page only together with a
+ * valid passkey assertion over it.
  */
 export async function respond({
   envelope,
@@ -308,7 +255,6 @@ export async function respond({
   decision,
   reason,
   assert,
-  answerHex,
   responseKey,
 }) {
   const myKid = record.rkid;
@@ -325,7 +271,6 @@ export async function respond({
         ? "Allow"
         : { Deny: reason ? { reason } : {} },
     scope: { kind: "once" },
-    response: answerForDecision(decision, answerHex),
     responseKeySec1: responseKey,
     seal: hpkeSeal,
     now: nowSeconds(),
@@ -366,72 +311,10 @@ function fromChallenge(challengeB64Url) {
   return out;
 }
 
-function askConfirm(question) {
-  return confirm(question);
-}
-
-/** Show the recovery sheet (its text is the only place the secret lives). */
-function showSheet(text, instructions) {
-  const sheet = $("sheet");
-  sheet.querySelector("pre").textContent = text;
-  sheet.querySelector(".instructions").textContent = instructions;
-  sheet.hidden = false;
-}
-
-function hideSheet() {
-  const sheet = $("sheet");
-  sheet.querySelector("pre").textContent = "";
-  sheet.hidden = true;
-}
-
-/**
- * The sheet's own step: it stays visible — and printable — until its
- * owner says a copy exists away from this screen. A native confirm()
- * would block the very printing it asks about.
- */
-function waitSheetSaved() {
-  return new Promise((resolve) => {
-    const sheet = $("sheet");
-    const done = document.createElement("button");
-    done.textContent = "I saved the sheet — continue";
-    const cancel = document.createElement("button");
-    cancel.textContent = "Cancel";
-    const finish = (saved) => {
-      done.remove();
-      cancel.remove();
-      resolve(saved);
-    };
-    done.onclick = () => finish(true);
-    cancel.onclick = () => finish(false);
-    sheet.append(done, cancel);
-    done.focus();
-  });
-}
-
-/**
- * The read-back: the secret typed from a copy of the sheet. The sheet is
- * hidden by then, so what is typed can only come from the copy.
- */
-function readSheetSecret() {
-  const wrap = $("sheet-readback");
-  wrap.hidden = false;
-  return new Promise((resolve) => {
-    const input = wrap.querySelector("input");
-    const done = () => {
-      wrap.hidden = true;
-      const value = input.value;
-      input.value = "";
-      resolve(value);
-    };
-    wrap.querySelector("button").onclick = done;
-    input.onkeydown = (e) => {
-      if (e.key === "Enter") done();
-    };
-    input.focus();
-  });
-}
-
 async function main() {
+  // Vault keys an earlier version of this page stored in this browser
+  // are deleted on load, with a notice that names their vaults.
+  await showRemovedKeysNotice();
   const fragment = decodeURIComponent(location.hash.replace(/^#/, ""));
   if (!fragment) {
     $("status").textContent =
@@ -503,8 +386,18 @@ async function main() {
       "Update passlane on the computer and ask again.";
     return;
   }
+  // A request for a vault's key is the Passlane app's to answer: no
+  // card, no buttons, one fixed message.
+  if (isKeyOperation(body.operation)) {
+    $("status").textContent = keyRequestMessage();
+    return;
+  }
+  if (body.operation?.kind !== "reveal") {
+    $("status").textContent =
+      "This page cannot answer this kind of request. Nothing was answered.";
+    return;
+  }
   const view = describeBody(body);
-  const phoneKeyRequest = isPhoneKeyOperation(body.operation);
 
   // The countdown follows the decision window (SPEC §4): the request's
   // expiry bounds the *decision*, with a clock-skew grace on top —
@@ -529,89 +422,6 @@ async function main() {
   $("scope").textContent = view.scope;
   refreshWindow();
 
-  // A phone-held-key request is answered with the HMAC of its challenge
-  // under the key this device holds for that vault. Everything the answer
-  // needs is prepared before any button works: without a held key (or
-  // without a challenge) there is nothing to approve.
-  if (phoneKeyRequest) {
-    const gate = phoneKeyGate(record, body, envelope.header.ts);
-    const note = document.createElement("p");
-    note.className = "note";
-    note.textContent = gate.note;
-    $("request").appendChild(note);
-    if (!gate.canApprove) $("approve").disabled = true;
-  }
-
-  /**
-   * Enrollment's gate: create the key, show the recovery sheet, and only
-   * prepare the answer once the sheet's secret has been typed back from
-   * a copy. The key is *staged* beside any held one — an aborted
-   * ceremony must not destroy a working factor — and the caller
-   * promotes it when this decision is sealed (passlane#89: the
-   * enrollment's own answer re-keys the vault, so it is the enrollment's
-   * last step). Returns the answer hex with the key record it staged,
-   * or null when the ceremony stopped itself (the caller stops with it:
-   * nothing was answered).
-   */
-  const runEnrollment = async () => {
-    if (heldKey(record, body.vault_id)) {
-      const replace = await askConfirm(
-        `This device already holds a key for vault '${body.vault_name}'. Replace it? ` +
-          "The old key stops working when the enrollment completes; its recovery sheet is the only copy left.",
-      );
-      if (!replace) {
-        $("status").textContent = "Enrollment cancelled; nothing changed.";
-        $("approve").disabled = false;
-        $("deny").disabled = false;
-        return null;
-      }
-    }
-    const secret = generateSecret();
-    const secretHex = toHex(secret);
-    const hmacKey = await importSecret(secret);
-    showSheet(sheetText(body.vault_name, secretHex, Date.now()), sheetInstructions());
-    // The sheet's own step: it stays on screen — printable — until its
-    // owner says a copy exists away from it, and only then hides. The
-    // read-back input never shares a screen with the secret it asks for.
-    const saved = await waitSheetSaved();
-    hideSheet();
-    if (!saved) {
-      $("status").textContent =
-        "Enrollment cancelled before the sheet was saved; nothing was created. " +
-        "Approve to start again, or deny the request.";
-      $("approve").disabled = false;
-      $("deny").disabled = false;
-      return null;
-    }
-    const readBack = await readSheetSecret();
-    // The raw bytes have served their one purpose: the sheet. They do
-    // not exist from here on.
-    wipe(secret);
-    if (!(await verifySheetReadBack(hmacKey, readBack))) {
-      $("status").textContent =
-        "That does not match the sheet's secret. Nothing was created; try again " +
-        "(Approve) or deny the request.";
-      $("approve").disabled = false;
-      $("deny").disabled = false;
-      return null;
-    }
-    const keyRecord = newKeyRecord(body.vault_id, body.vault_name, hmacKey);
-    keyRecord.sheetConfirmedAt = Date.now();
-    // The challenge this answer was computed for — the seed the
-    // enrollment's re-key write uses (passlane#89). It is what proves a
-    // later unlock belongs to that write: a vault whose file carries
-    // this seed is the file the enrollment left.
-    keyRecord.enrolledChallenge = challengeBytes(body) ? body.challenge : null;
-    // Stage it — inside one transaction, against the record as it is on
-    // disk now: another tab's enrollment may have completed meanwhile,
-    // and its key must survive this one's.
-    await mutateApprover(record.rkid, (current) => stageKey(current, body.vault_id, keyRecord));
-    return {
-      answerHex: toHex(await computeResponse(hmacKey, challengeBytes(body))),
-      keyRecord,
-    };
-  };
-
   const decide = async (decision, reason) => {
     // Recheck the clock at decision time: the decision must fall inside
     // the request's skew-extended window (SPEC §4) — the CLI judges the
@@ -626,49 +436,9 @@ async function main() {
           "nothing was answered. Re-run the command to emit a fresh request.";
       return;
     }
-    // An answer exists only for an Allow, and only from here on in this
-    // function — a Deny cannot carry one (see respond()).
-    let answerHex = null;
-    let pendingTransition = null;
     try {
       $("approve").disabled = true;
       $("deny").disabled = true;
-      if (decision === "allow" && body.operation.kind === "enroll_key") {
-        $("status").textContent = "Waiting for the recovery sheet to be confirmed…";
-        const enrolled = await runEnrollment();
-        if (enrolled == null) {
-          // The ceremony stopped itself and re-enabled the buttons;
-          // nothing was answered, so nothing leaves this page.
-          return;
-        }
-        answerHex = enrolled.answerHex;
-        // This answer re-keyed the vault (passlane#89: the request's
-        // challenge is the seed that write uses, and no save approval
-        // follows), so it is the enrollment's last step — but it
-        // promotes the key only while the vault holds no key. A held key
-        // means another enrollment is in play: this answer's write can
-        // still lose to it (the CLI refuses to save over a changed
-        // file), and then the held key must keep answering. The proof
-        // either way is the first unlock: one whose challenge is this
-        // enrollment's own promotes the key; any other leaves it
-        // outstanding, inert until its challenge appears on a file.
-        pendingTransition = {
-          key: enrolled.keyRecord,
-          promote: true,
-          onlyWhenVacant: true,
-        };
-      } else if (decision === "allow" && phoneKeyRequest) {
-        const which = keyDecision(record, body, envelope.header.ts);
-        if (which) {
-          answerHex = toHex(await computeResponse(which.key.key, challengeBytes(body)));
-          // The promotion this answer implies is persisted only after
-          // the assertion succeeds (below), and bound to the exact key
-          // generation the answer was computed with — a cancelled
-          // passkey prompt changes nothing, and a generation another
-          // tab staged in between is never moved by this decision.
-          pendingTransition = which;
-        }
-      }
       $("status").textContent = "Confirm with the passkey…";
       const blob = await respond({
         envelope,
@@ -676,7 +446,6 @@ async function main() {
         decision,
         reason,
         assert: assertWithPasskey,
-        answerHex,
         responseKey,
       });
       // The envelope's ts was stamped when this decision started; the
@@ -684,7 +453,7 @@ async function main() {
       // passkey prompt left open can outlast the window. An
       // authorization that closed the decision window is not an
       // in-time decision: discard the response before it leaves this
-      // page or any key transition is committed.
+      // page.
       if (!decisionWindow(envelope.header, nowSeconds()).decidable) {
         $("approve").disabled = true;
         $("deny").disabled = true;
@@ -692,31 +461,6 @@ async function main() {
           "The request's decision window closed while the passkey prompt was open; " +
             "nothing was answered. Re-run the command to emit a fresh request.";
         return;
-      }
-      if (pendingTransition) {
-        await mutateApprover(record.rkid, (current) => {
-          if (!pendingTransition.promote) return current;
-          // The guards run here, against the record as it is on disk
-          // now: the passkey prompt above was human-paced, and another
-          // tab may have promoted a newer key during it. The vacancy
-          // check (a first enrollment promotes only a keyless vault)
-          // and the mint-order check (a challenge-matching request
-          // deposes only what an older request promoted) both see the
-          // other tab's promotion — the page's snapshot never does.
-          return pendingTransition.onlyWhenVacant
-            ? promoteFirstStagedKey(
-                current,
-                body.vault_id,
-                pendingTransition.key.id,
-                envelope.header.ts
-              )
-            : promoteNewerStagedKey(
-                current,
-                body.vault_id,
-                pendingTransition.key.id,
-                envelope.header.ts
-              );
-        });
       }
       $("response").value = blob;
       $("response-wrap").hidden = false;
@@ -754,9 +498,7 @@ async function main() {
       });
       $("status").textContent =
         decision === "allow"
-          ? body.operation.kind === "enroll_key"
-            ? "Key created and the request approved. Paste the response into the terminal — the computer re-keys the vault with it."
-            : "Approved. Paste the response into the terminal (Universal Clipboard or copy) and re-run the command."
+          ? "Approved. Paste the response into the terminal (Universal Clipboard or copy) and re-run the command."
           : "Denied. Paste the response into the terminal to record the refusal.";
     } catch (e) {
       $("status").textContent = `Could not answer: ${e.message}`;

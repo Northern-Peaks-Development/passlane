@@ -1,9 +1,11 @@
 # The phone-held key
 
 The vault's challenge-response secret lives on another device — the
-iPhone, paired over the pairing QR (or the [approval
-page](../../page/README.md), pinned with `approvals enroll`) — and this
-computer only ever sees 20-byte answers. It is the **default second
+iPhone, in the Passlane app, paired over the pairing QR — and this
+computer only ever sees 20-byte answers. The [approval
+page](../../page/README.md) approves reveals for agents and scripts and
+holds no vault key ([below](#the-approval-page-holds-no-vault-key-passlane149)).
+It is the **default second
 factor at vault setup**: `passlane init` and `passlane vault add` offer
 it first (passlane#85), enrolling inline during setup. It is the same
 HMAC-SHA1 challenge-response KeePass uses for YubiKeys, so the vault
@@ -15,8 +17,7 @@ $ passlane hwkey add --phone
 > Master password of vault 'work': ********
 Unlocking vault...
 No phone is paired yet, so pair first: the Passlane app you pair now will
-hold the key for this vault. (No app? Cancel here, run 'passlane
-approvals enroll' to use the approval page, then run this command again.)
+hold the key for this vault.
 Pair with the passlane app — scan this code there:
 █████▀▀█▀ …                                          ← QR (stderr)
 Confirmation code: 123456-789012 — the app must show the same code …
@@ -36,10 +37,8 @@ Expires 08:13 (15 min).
 
 That block — a heading that says what the approval is for, the QR code,
 one instruction and the expiry — is the same for the three approvals a
-phone-held key gives: **open**, **save** and **create the key**. A vault
-whose key is held by the approval page instead of the app gets the same
-block naming the page (`Approve on the approval page: …`), with the
-link under the heading. The block goes to stderr; without a terminal on
+phone-held key gives: **open**, **save** and **create the key**. The
+block goes to stderr; without a terminal on
 stdin the link is printed on stdout instead, with the request id, for an
 agent to relay.
 
@@ -52,7 +51,7 @@ change that, each with an environment variable for a whole shell:
 
 | Option | Environment variable | Effect |
 |---|---|---|
-| `--link` | `PASSLANE_APPROVAL_LINK=1` | Also print the link, on its own line under the heading, and copy it to the clipboard. For approving on the approval web page. |
+| `--link` | `PASSLANE_APPROVAL_LINK=1` | Also print the link, on its own line under the heading, and copy it to the clipboard. For opening on the phone, or for passing the request on. |
 | `--no-qr` | `PASSLANE_NO_QR=1` | Do not draw the QR code. The link is printed instead (not copied unless `--link` is also given). |
 
 A variable turns its option on when it is `1`, `true`, `yes` or `on`
@@ -66,7 +65,6 @@ show example`).
 | `--link` | yes | yes | yes |
 | `--no-qr` | no | yes | no |
 | `--link --no-qr` | no | yes | yes |
-| The vault's key is held by the approval page, not the app | yes | yes; the block names the page | yes |
 | Terminal narrower than the QR code | no; one line says why | yes | no |
 | stderr is not a terminal (redirected) | no | yes | no |
 | stdin is not a terminal (scripts, agents) | only if stderr is a terminal | yes, on stdout | no |
@@ -76,9 +74,6 @@ show example`).
   `The terminal is 80 columns wide and the QR code needs 105.` `Widen
   the window and run the command again, or open this link:` and the
   link, without being asked.
-- **Approval-page holders.** A vault whose key was created on the
-  approval page can only be approved there, so its link is shown, and
-  copied, without `--link`.
 - **No terminal on stdin.** The link is on stdout as before, whatever
   the options say, and the clipboard is never touched. The QR code is
   drawn only on a stderr that is a terminal.
@@ -98,14 +93,13 @@ statement of what happens on the phone. With a phone already paired, the
 only line before it names the phone — `Using your phone 'iPhone'.` (with
 several paired, the question `Which phone?`). The master password is
 asked for before that, and what can be refused without a prompt — no
-phone paired and no terminal to pair at, an unknown `--approver` — is
-refused before the password.
+phone paired and no terminal to pair at, an unknown `--approver`, an
+`--approver` that names the approval page — is refused before the
+password.
 
-On the phone (or the approval page in its browser): the request appears,
-the key is created, and the recovery sheet is shown. **The sheet is
-printed or written down**, and its secret typed back from that copy —
-the page hides the sheet before asking, because a copy on the same
-screen proves nothing. Only then is the request answered. Back at the
+On the phone: the request appears, the key is created, and the recovery
+sheet is shown. **The sheet is printed or written down**, and scanned
+back in the app from that copy. Only then is the request answered. Back at the
 computer, that one answer re-keys the vault in the same breath — the
 request's challenge is the very seed the re-key write uses, so there is
 no second approval — and the command that asked completes:
@@ -121,11 +115,8 @@ Tip: a save always asks. To skip the open in later commands, choose a time limit
 ```
 
 That closing statement is the command's result, on stdout. `vault add`
-and `init` say the same three things in their closing summary. For a
-vault whose key is held by the approval page the lines name the page, and
-the tip names `passlane unlock --session` instead: the page has no choice
-of a time limit. The commands carry `--vault <name>` unless the vault is
-the active one.
+and `init` say the same three things in their closing summary. The
+commands carry `--vault <name>` unless the vault is the active one.
 
 Approved from anywhere else, the answer reaches the waiting command
 through the session agent (`passlane approve --response` deposits it)
@@ -236,13 +227,13 @@ needs it:
   keeps waiting for the response the phone app copies after approving:
   - the recovery sheet's **secret** — 40 hex characters, bare or as the
     versioned `passlane-vkey:v=1;k=…` payload a scan of the sheet's QR
-    gives — refused with guidance naming the holder (the phone, or the
-    approval page) as the secret's destination: where it asks for the
-    sheet back, or a restore of the key from the sheet (#88);
+    gives — refused with guidance naming the phone as the secret's
+    destination: where the app asks for the sheet back, or a restore of
+    the key from the sheet (#88);
   - the **approval link** — this command's own link pasted back at the
     prompt, in scheme form (`https://…/approve.html#…`) or the domain
     form a stripped-scheme hand-off leaves — refused with guidance
-    naming the holder as the link's destination and the approval
+    naming the phone as the link's destination and the approval
     response this prompt wants instead (#92).
 
   An empty paste cancels: `The approval was cancelled: nothing was
@@ -271,10 +262,7 @@ needs it:
   path and keeps the line-editor prompt: there the paste is echoed,
   redrawn as before, and lands in scrollback.
   A response to another request — an earlier command's, or one that
-  expired — is refused with a message that names both requests, and the
-  approval page labels each response with the request it answers and
-  expires it visually once that request lapses, so the current response
-  is always identifiable on both ends.
+  expired — is refused with a message that names both requests.
   An approval that ends without an answer — such a response, one that
   does not verify, a denied or expired request, an empty paste — **ends
   the command** with its own message and exit code 1 (passlane#146). It
@@ -293,8 +281,7 @@ needs it:
   repeated use until it expires. `passlane lock` drops it with
   everything else.
 
-A link that was asked for — with `--link`, or because the vault's key
-is held by the approval page — goes to the **clipboard** at the moment
+A link that was asked for with `--link` goes to the **clipboard** at the moment
 it is printed (#93, #116) — request links and pairing links alike: one
 line says so, and the desk ceremony needs no terminal selection (wrapped
 lines, adjacent QR rows and two-line selections were the recurring
@@ -342,10 +329,8 @@ This command needs two approvals: one to open, one to save. A save always asks;
 to skip the open in later commands, choose a time limit when you approve it.
 ```
 
-The wording follows the approver's screen: the app's users are told to
-use its choice of a time limit; the approval page, which answers once
-only, is told to run `passlane unlock --session` first instead — never
-an option their screen does not offer. The line stays away when the
+The wording follows the app's approval screen, which has the choice of
+a time limit. The line stays away when the
 approver already granted a time limit in this run, or when the run
 landed a hold of its own. No separate tip line follows an approval.
 
@@ -398,21 +383,20 @@ fresh request.
 
 ## Enrollment, in order
 
-1. The holder is the pinned approver — the app, paired with
-   `passlane approvals pair` (or this command, when nothing is pinned
-   yet). The approval page is the other path: `passlane approvals
-   enroll` pins it first, and this command then uses that pin. With
-   several pins, `--approver <label>` picks one (choosing needs a
+1. The holder is a paired phone — the app, paired with
+   `passlane approvals pair` (or this command, when no phone is paired
+   yet). The approval page is not a holder: with only the page enrolled
+   this command pairs a phone as if nothing were paired. With
+   several phones, `--approver <label>` picks one (choosing needs a
    terminal). Pairing itself is the SPEC §5 ceremony: the QR-borne
    pairing secret, the CLI-side confirmation code, then the mutual code
    the app shows from the response — the pin is stored only when both
    match. The phone is pinned under the name it reports, or under
    `--label <NAME>`; see [Names of paired phones](#names-of-paired-phones).
-2. The holder creates the secret and shows the **recovery sheet**. The
-   enrollment request is not answered until the sheet's secret has been
-   typed back from a copy — the page hides the sheet first. The secret
-   exists as raw bytes exactly once, for the sheet; afterwards only as
-   a non-extractable HMAC key.
+2. The app creates the secret and shows the **recovery sheet**. The
+   enrollment request is not answered until the sheet has been scanned
+   back from a copy. The app keeps the secret in the device's Keychain,
+   behind Face ID.
 3. The CLI re-keys the vault **inside that same approval** (passlane#89):
    the request's challenge is the seed the re-key write itself generates
    and encrypts the vault with, so the holder's one answer is also the
@@ -471,40 +455,13 @@ approve what is perceptibly one action, twice. The recorded decision:
   challenge the vault is *written with*, literally, and the holder's
   answer is that write's challenge response. One approval, no upstream
   change, no new core API.
-- **App-side changes: none for the iOS app, one for this repo's approval
-  page.** The request shape is unchanged (`EnrollKey`, a 32-byte
-  challenge, the vault's holder-side id), and both the iOS app
-  (`approvalAnswerChallenge`) and the approval page answer whatever
-  challenge the request carries — neither inspects what the challenge
-  *is*. The iOS app's phone-key service also needed nothing else: it
-  persists the key when it answers the `enroll_key` request, and that
-  answer is now also the re-key, which is exactly when the key becomes
-  real. The Phase 0 **approval page** (in this repo, deployed with the
-  CLI) had one lifecycle rule to move: it staged the new key at the
-  enrollment and promoted it only when a *save* request arrived — the
-  old second approval, which no longer exists. The page now keeps each
-  enrollment's key as an *outstanding generation*: the enrollment answer
-  promotes it while the vault holds no key (that write is the only one
-  that can have landed); with a key already held, the generation waits
-  for the first unlock whose challenge is its own enrollment challenge —
-  that seed only exists on the file its write left — and nothing is ever
-  deleted: a promotion deposes the working key to outstanding (the
-  deposed key's own seed re-promotes it when a file carries it again),
-  and nothing else removes a generation at all. A promotion is also
-  **mint-ordered**: it may depose the working key only when its request
-  was minted after whatever promoted that key — a request carrying an
-  older seed was necessarily minted earlier, so a delayed approval of an
-  old request is answered with its own generation (scoped to the seed it
-  names, refused by a CLI whose file has moved on) but can never poison
-  the held slot with an obsolete key. And the guards run inside the
-  storage transaction, against the record as it is on disk when the
-  response is sealed — the passkey prompt is human-paced, and another
-  tab may promote a newer key during it, which the page's snapshot
-  never saw. A losing enrollment, a displaced one, a stale unlock
-  after a removal and re-enrollment, and a delayed promoting unlock
-  all leave every key standing; a generation whose write never landed
-  is inert (its seed is on no file, so no request matches it) —
-  `page/js/approve.js`, `page/js/phonekey.js`.
+- **App-side changes: none.** The request shape is unchanged
+  (`EnrollKey`, a 32-byte challenge, the vault's holder-side id), and the
+  iOS app (`approvalAnswerChallenge`) answers whatever challenge the
+  request carries — it does not inspect what the challenge *is*. Its
+  phone-key service persists the key when it answers the `enroll_key`
+  request, and that answer is now also the re-key, which is exactly when
+  the key becomes real.
 - **The security note, accepted**: the single answer's lifetime is
   "valid until the next save" — identical to a normal open approval's
   answer, which the session agent holds and `unlock --session` extends
@@ -545,8 +502,7 @@ approve what is perceptibly one action, twice. The recorded decision:
   the pin: the app generates a fresh identity on every pairing, so the
   new pin holds no key for the vault while the registry still
   references the old holder. Recover from the sheet first, then pair
-  (`passlane approvals pair`; the approval page's path is `passlane
-  approvals enroll`) and enroll the key again
+  (`passlane approvals pair`) and enroll the key again
   (`passlane hwkey add --phone`).
 
 ## Names of paired phones
@@ -568,12 +524,59 @@ and the pairing codes do not cover the name.
   `init`. Those three pair only when nothing is paired yet; otherwise
   they say that the label was not used.
 - **`passlane approvals rename <OLD> <NEW>`** renames a paired phone (or
-  the approval page). Its keys stay, so the vaults whose key it holds
-  keep working.
+  the approval page). A phone's keys stay, so the vaults whose key it
+  holds keep working.
 
 Names are unique, not empty, and one line of text. `approvals enroll`
 refuses the name of a paired phone; enrolling the page again under its
 own label replaces its pin, as before.
+
+## The approval page holds no vault key (passlane#149)
+
+A vault's phone-held key is held by the Passlane app, and by nothing
+else. The app keeps a key in the device's Keychain behind Face ID; a web
+page can only keep one in the browser's site storage, which the browser
+may evict and which has no such protection. The [approval
+page](../../page/README.md) keeps its other job: approving reveals for
+agents and scripts (`ask` entries, see
+[agent-approvals.md](agent-approvals.md)), which carry a decision and no
+key. `approvals enroll`, `approvals list`, `approve` and the reveal flow
+are as they were.
+
+- **Choosing a holder.** `hwkey add --phone`, `vault add` and `init`
+  choose among paired phones only. An enrolled page is not offered, and
+  with only the page enrolled these commands start the phone pairing, as
+  they do when nothing is paired.
+- **`--approver` with the page's name** is refused before the master
+  password is asked for: `'approval-page' is the approval page, which
+  approves reveals and holds no vault key. A vault's key is held by the
+  Passlane app: pair it with 'passlane approvals pair', then run this
+  command again.`
+- **A request for a key that reaches the page** — an open, a save or a
+  create-key link opened in a browser — gets one fixed message and no
+  buttons: `This page approves reveals only. This request needs the key
+  of a vault, and a vault's key is held by the Passlane app: open the
+  request in the app on your phone (scan the QR code the computer
+  shows). Nothing was answered.`
+- **A vault whose registry entry names the page as its holder.** This
+  exists only on a development set-up: the phone-held key has not been
+  in a release. Every open ends with `This vault's key was held by the
+  approval page 'approval-page', and the approval page no longer holds
+  keys. Remove the factor with the recovery sheet ('passlane hwkey
+  remove --secret'), then run 'passlane hwkey add --phone' to keep the
+  key in the Passlane app.` Nothing is sent to the page. `hwkey status`
+  and `vault info` say the same in their holder line (`was held by the
+  approval page 'approval-page', which no longer holds keys (recover
+  with …)`).
+- **Keys a browser still stores.** The next time any of the page's pages
+  loads in that browser, the keys are deleted and a notice names their
+  vaults: `This page no longer holds vault keys. The key it held in this
+  browser for 'work' was deleted. A vault's key is held by the Passlane
+  app. The recovery sheet of the vault is the way back in: on the
+  computer, run 'passlane hwkey remove --secret' with the sheet, then
+  'passlane hwkey add --phone' to create the key in the app.` The notice
+  stays until `OK, I have read this` is pressed. The page's enrollment
+  itself stays, so it goes on approving reveals.
 
 ## At vault setup (passlane#85)
 
@@ -711,8 +714,7 @@ this vault.
 - A pending request does not survive the process that keeps its
   response key: the command at whose prompt it waits, or the session
   agent. Ending either one means asking again.
-- The link transport carries no proximity signal; the page says so on
-  every approval screen.
+- The link transport carries no proximity signal.
 
 See `crates/passlane-approval/SPEC.md` §7 for the protocol view, and
 `docs/features/session-agent.md` for the agent that holds answers.

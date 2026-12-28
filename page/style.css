@@ -61,6 +61,17 @@ textarea {
 }
 
 .error { color: #b3261e; }
+
+/* Something the owner has to read once: the vault keys this page held
+   in this browser were deleted. */
+.notice {
+  margin: 1rem 0;
+  padding: 0.75rem 1rem;
+  border-left: 4px solid #b26a00;
+  border-radius: 0.25rem;
+  background: rgba(178, 106, 0, 0.12);
+}
+.notice p { margin: 0 0 0.75rem; }
 .note { opacity: 0.8; font-size: 0.9rem; }
 
 /* A response whose request has lapsed: the blob is dead, so it stops

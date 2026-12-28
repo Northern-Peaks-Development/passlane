@@ -58,7 +58,7 @@ pub fn cli() -> Command {
         // environment variables are read in `run`, not by clap: a value
         // like `0` turns the option off instead of being an error.
         .arg(
-            arg!(--link "When a command needs an approval, also print the approval link and copy it to the clipboard, for approving on the approval web page. Without it only the QR code for the Passlane app is shown. Also on with PASSLANE_APPROVAL_LINK=1.")
+            arg!(--link "When a command needs an approval, also print the approval link and copy it to the clipboard, for opening on the phone or passing on. Without it only the QR code for the Passlane app is shown. Also on with PASSLANE_APPROVAL_LINK=1.")
                 .global(true)
                 .action(ArgAction::SetTrue),
         )
@@ -269,21 +269,21 @@ pub fn cli() -> Command {
                 .arg_required_else_help(true)
                 .subcommand(
                     Command::new("add")
-                        .about("Enrol a second factor for the vault: a hardware key, or with --phone a key held by another device.")
+                        .about("Enrol a second factor for the vault: a hardware key, or with --phone a key held by the Passlane app on your phone.")
                         .long_about(
                             "Without --phone, enrolls one of the connected key's HMAC-SHA1 challenge-response slots \
                              (program it first with e.g. 'ykman otp chalresp'). The vault then opens only with the master \
-                             password (and keyfile) plus that key; every save needs a touch.\n\nWith --phone, another device creates and holds the challenge-response secret — it never \
-                             exists on this computer — and every open and save asks that device for an approval over the \
-                             link transport (a QR code to scan, or a link to relay). The device shows a recovery sheet; \
-                             the key is not enrolled until you scan that sheet back on the device. With no approver \
-                             pinned yet, this command pairs the iOS app first (or pair it yourself beforehand with \
-                             'passlane approvals pair'; the approval page needs 'passlane approvals enroll'). See \
+                             password (and keyfile) plus that key; every save needs a touch.\n\nWith --phone, the Passlane app on your phone creates and holds the challenge-response secret — it never \
+                             exists on this computer — and every open and save asks the phone for an approval over the \
+                             link transport (a QR code to scan, or a link to relay). The app shows a recovery sheet; \
+                             the key is not enrolled until you scan that sheet back in the app. With no phone \
+                             paired yet, this command pairs the app first (or pair it yourself beforehand with \
+                             'passlane approvals pair'). The approval page approves reveals and holds no vault key. See \
                              docs/features/phone-held-key.md."
                         )
                         .arg(
                             arg!(
-                                --phone "Enrol a key held by another device instead of a hardware key: the pinned approver, or when none is pinned the iOS app paired first."
+                                --phone "Enrol a key held by the Passlane app on your phone instead of a hardware key: the paired phone, or when none is paired the phone this command pairs first."
                             ).action(ArgAction::SetTrue).conflicts_with_all(["slot", "serial"])
                         )
                         .arg(arg!(
@@ -296,7 +296,7 @@ pub fn cli() -> Command {
                             --page <URL> "Approval page base URL — the domain the pairing link for the app rides on, used when --phone has to pair the device first. Defaults to $PASSLANE_APPROVAL_PAGE, then https://approve.northernpeaks.dev."
                         ).conflicts_with_all(["slot", "serial"]).requires("phone"))
                         .arg(arg!(
-                            --approver <LABEL> "Label of the pinned approver that should hold the key. Defaults to the only pinned approver; with several, you are asked."
+                            --approver <LABEL> "Name of the paired phone that should hold the key. Defaults to the only paired phone; with several, you are asked."
                         ).conflicts_with_all(["slot", "serial"]).requires("phone"))
                         .arg(
                             phone_label_arg()
@@ -358,8 +358,8 @@ pub fn cli() -> Command {
                              both sides show two confirmation codes, and its sealed pairing response is \
                              pasted back here; the pin is stored only after the mutual code is \
                              confirmed. The pairing secret and the request envelope ride the URL \
-                             fragment, so the domain never sees either. Without the app, the approval \
-                             page is the other path: 'passlane approvals enroll'."
+                             fragment, so the domain never sees either. To approve reveals without the app \
+                             there is the approval page: 'passlane approvals enroll'."
                         )
                         .arg(arg!(
                             --page <URL> "Approval page base URL — the domain the pairing link rides on. Defaults to $PASSLANE_APPROVAL_PAGE, then https://approve.northernpeaks.dev."
@@ -389,7 +389,7 @@ pub fn cli() -> Command {
                 )
                 .subcommand(
                     Command::new("rename")
-                        .about("Rename a paired phone or approval page. Its keys stay, so vaults whose key it holds keep working.")
+                        .about("Rename a paired phone or the approval page. A phone's keys stay, so vaults whose key it holds keep working.")
                         .arg(arg!(<OLD> "Current name, as 'approvals list' shows it."))
                         .arg(arg!(<NEW> "New name.").value_parser(approvals::valid_label))
                 )
