@@ -55,30 +55,11 @@ jobs:
       - run: cargo build --locked --workspace --all-targets
       - run: cargo test --locked --workspace --no-fail-fast
       - run: cargo test --locked --bin passlane the_real_ -- --ignored
-      # TEMPORARY (passlane#166), removed before review.
-      - name: probe166 quiet
-        if: always()
-        timeout-minutes: 6
-        run: cargo test --locked --bin passlane probe166_a -- --ignored --nocapture
-      - name: probe166 noise threads
-        if: always()
-        timeout-minutes: 6
-        run: cargo test --locked --bin passlane probe166_c -- --ignored --nocapture
-      - name: probe166 noise processes
-        if: always()
-        timeout-minutes: 6
-        run: cargo test --locked --bin passlane probe166_d -- --ignored --nocapture
-      - name: probe166 checked delete
-        if: always()
-        timeout-minutes: 6
-        run: cargo test --locked --bin passlane probe166_e -- --ignored --nocapture
-      - name: probe166 across processes
-        if: always()
-        timeout-minutes: 6
-        run: cargo test --locked --bin passlane probe166_b -- --ignored --nocapture
+      # TEMPORARY (passlane#166), removed before review. The real tests
+      # come first: the store of this runner is as it was found.
       - name: probe166 the two real tests, 200 times
         if: always()
-        timeout-minutes: 10
+        timeout-minutes: 8
         shell: bash
         run: |
           exe=""
@@ -90,14 +71,33 @@ jobs:
           for i in $(seq 200); do
             code=0; timeout 60 "$exe" the_real_ --ignored > out.txt 2>&1 || code=$?
             if [ $code != 0 ]; then
-              fails=$((fails+1)); echo "--- run $i failed (exit $code)"; grep -v "^$" out.txt | grep -v "^test result\|^failures:\|^running\|RUST_BACKTRACE" | tail -8
+              fails=$((fails+1)); echo "--- run $i failed (exit $code)"; grep -v "^$" out.txt | grep -v "^test result\|^failures:\|^running\|RUST_BACKTRACE\|^---- \|^    [a-z_:]*$" | cut -c1-400 | tail -6
             fi
             if [ $((i % 50)) = 0 ]; then echo "run $i, failures so far: $fails"; fi
           done
           echo "PROBE166 the two real tests x200: failures=$fails"
+      - name: probe166 the two real tests in turn, 200 times
+        if: always()
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          exe=""
+          for candidate in $(find target -name 'passlane-*.exe'); do
+            if "$candidate" --list --ignored 2>/dev/null | grep -q the_real_store; then exe=$candidate; fi
+          done
+          echo "test binary: $exe"
+          fails=0
+          for i in $(seq 200); do
+            code=0; timeout 60 "$exe" the_real_ --ignored --test-threads=1 > out.txt 2>&1 || code=$?
+            if [ $code != 0 ]; then
+              fails=$((fails+1)); echo "--- run $i failed (exit $code)"; grep -v "^$" out.txt | grep -v "^test result\|^failures:\|^running\|RUST_BACKTRACE\|^---- \|^    [a-z_:]*$" | cut -c1-400 | tail -6
+            fi
+            if [ $((i % 50)) = 0 ]; then echo "run $i, failures so far: $fails"; fi
+          done
+          echo "PROBE166 the two real tests in turn x200: failures=$fails"
       - name: probe166 the identity test alone, 200 times
         if: always()
-        timeout-minutes: 10
+        timeout-minutes: 8
         shell: bash
         run: |
           exe=""
@@ -109,14 +109,14 @@ jobs:
           for i in $(seq 200); do
             code=0; timeout 60 "$exe" the_real_keychain --ignored > out.txt 2>&1 || code=$?
             if [ $code != 0 ]; then
-              fails=$((fails+1)); echo "--- run $i failed (exit $code)"; grep -v "^$" out.txt | grep -v "^test result\|^failures:\|^running\|RUST_BACKTRACE" | tail -8
+              fails=$((fails+1)); echo "--- run $i failed (exit $code)"; grep -v "^$" out.txt | grep -v "^test result\|^failures:\|^running\|RUST_BACKTRACE\|^---- \|^    [a-z_:]*$" | cut -c1-400 | tail -6
             fi
             if [ $((i % 50)) = 0 ]; then echo "run $i, failures so far: $fails"; fi
           done
           echo "PROBE166 the identity test alone x200: failures=$fails"
       - name: probe166 the master password test alone, 200 times
         if: always()
-        timeout-minutes: 10
+        timeout-minutes: 8
         shell: bash
         run: |
           exe=""
@@ -128,11 +128,38 @@ jobs:
           for i in $(seq 200); do
             code=0; timeout 60 "$exe" the_real_store --ignored > out.txt 2>&1 || code=$?
             if [ $code != 0 ]; then
-              fails=$((fails+1)); echo "--- run $i failed (exit $code)"; grep -v "^$" out.txt | grep -v "^test result\|^failures:\|^running\|RUST_BACKTRACE" | tail -8
+              fails=$((fails+1)); echo "--- run $i failed (exit $code)"; grep -v "^$" out.txt | grep -v "^test result\|^failures:\|^running\|RUST_BACKTRACE\|^---- \|^    [a-z_:]*$" | cut -c1-400 | tail -6
             fi
             if [ $((i % 50)) = 0 ]; then echo "run $i, failures so far: $fails"; fi
           done
           echo "PROBE166 the master password test alone x200: failures=$fails"
+      - name: probe166 one pair together in a new process, 200 times
+        if: always()
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          exe=""
+          for candidate in $(find target -name 'passlane-*.exe'); do
+            if "$candidate" --list --ignored 2>/dev/null | grep -q the_real_store; then exe=$candidate; fi
+          done
+          echo "test binary: $exe"
+          fails=0
+          for i in $(seq 200); do
+            code=0; timeout 60 "$exe" probe166_one_pair_together --ignored --nocapture > out.txt 2>&1 || code=$?
+            if [ $code != 0 ]; then
+              fails=$((fails+1)); echo "--- run $i failed (exit $code)"; grep -v "^$" out.txt | grep -v "^test result\|^failures:\|^running\|RUST_BACKTRACE\|^---- \|^    [a-z_:]*$" | cut -c1-400 | tail -6
+            fi
+            if [ $((i % 50)) = 0 ]; then echo "run $i, failures so far: $fails"; fi
+          done
+          echo "PROBE166 one pair together in a new process x200: failures=$fails"
+      - name: probe166 pairs in turn
+        if: always()
+        timeout-minutes: 4
+        run: cargo test --locked --bin passlane probe166_pairs_in_turn -- --ignored --nocapture
+      - name: probe166 pairs together
+        if: always()
+        timeout-minutes: 4
+        run: cargo test --locked --bin passlane probe166_pairs_together -- --ignored --nocapture
 
   linux-keychain:
     # The real CLI on Linux with and without a Secret Service
