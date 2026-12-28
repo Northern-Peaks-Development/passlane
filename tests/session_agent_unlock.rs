@@ -890,10 +890,20 @@ fn a_removal_by_the_backed_up_secret_is_confirmed_typed_and_logged() {
         screen.contains("Second factor removed from vault 'keyed'."),
         "{screen}"
     );
-    assert!(!fixture.still_needs_the_key());
+    // The vault opens with the master password alone, and the registry
+    // no longer records a key: each is checked by itself.
     let vault = fixture.home.path().join("keyed.kdbx");
     KeepassVault::open(PASSWORD, vault.to_str().unwrap(), None, None)
         .expect("the vault opens with the master password alone");
+    let registry =
+        std::fs::read_to_string(fixture.home.path().join(".passlane").join("vaults.json")).unwrap();
+    assert!(!registry.contains("hwkey"), "{registry}");
+    let (output, _) = fixture.passlane(&["--vault", "keyed", "hwkey", "status"]);
+    assert!(
+        stdout_of(&output).contains("No hardware key enrolled for vault 'keyed'."),
+        "{}",
+        stdout_of(&output)
+    );
 
     // The log has the removal as itself: what was enrolled, and what
     // opened the vault for it.
