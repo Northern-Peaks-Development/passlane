@@ -451,9 +451,21 @@ open with the response, save without the key
   apart from an open or a save, and MUST record it as one. It answers with
   the key it holds and keeps the key: whether the approver then deletes
   its copy is the owner's choice.
-- `remove_key` was added inside version 2. An approver built before it
-  does not know the operation's name, fails to parse the request's body
-  and answers nothing; a requester built before it never sends one.
+- `remove_key` was added inside version 2: `unlock`, `save`, `enroll_key`
+  and `reveal` are unchanged, and builds from before and after it open
+  and save together. Only a removal needs both sides to know it. A
+  requester built before it never sends one, and removes nothing by
+  another approval in its place.
+
+**An operation the approver does not know.** An approver that reads an
+approval request whose `operation.kind` it does not know MUST answer
+nothing, and says that it is the side to update: the request comes from a
+newer requester. The reference crate refuses such a body with
+`UnknownOperation` (the FFI's `UnsupportedOperation`), carrying the name
+when it is shaped like one. A requester MUST NOT answer that refusal by
+asking for another operation instead. Builds from before this rule (the
+ones that predate `remove_key`) refuse the request too, with their
+parser's error for the unknown name.
 
 **Enrollment** is a single round (passlane#89): the re-key write itself
 issues the create-key request, so the one approval's answer is also the

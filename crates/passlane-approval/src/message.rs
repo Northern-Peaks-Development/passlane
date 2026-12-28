@@ -130,6 +130,50 @@ pub enum Operation {
     RemoveKey,
 }
 
+impl Operation {
+    /// The wire names of the operations this build knows (SPEC §3).
+    pub const KINDS: [&'static str; 5] = ["reveal", "unlock", "save", "enroll_key", "remove_key"];
+}
+
+/// Why a body that did not parse is refused, when the reason is that it
+/// is an approval request for an operation this build does not know:
+/// [`Error::UnknownOperation`] with the operation's name. `None` for
+/// every other body, which keeps the parser's own error.
+///
+/// An operation added inside a protocol version reaches a build from
+/// before it this way (SPEC §7): the build refuses the request and can
+/// say that it is the one to update. The name is taken from the request
+/// only when it has the shape of one (lower-case letters and
+/// underscores, at most 32); anything else is reported as `?`.
+pub(crate) fn unknown_operation(plaintext: &[u8]) -> Option<Error> {
+    #[derive(serde::Deserialize)]
+    struct Kind<'a> {
+        kind: std::borrow::Cow<'a, str>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Peek<'a> {
+        #[serde(rename = "type")]
+        message_type: std::borrow::Cow<'a, str>,
+        #[serde(borrow)]
+        operation: Kind<'a>,
+    }
+    let peek: Peek<'_> = serde_json::from_slice(plaintext).ok()?;
+    if peek.message_type != "approval_request"
+        || Operation::KINDS.contains(&peek.operation.kind.as_ref())
+    {
+        return None;
+    }
+    let kind = &peek.operation.kind;
+    let named = !kind.is_empty()
+        && kind.len() <= 32
+        && kind.chars().all(|c| c.is_ascii_lowercase() || c == '_');
+    Some(Error::UnknownOperation(if named {
+        kind.to_string()
+    } else {
+        "?".to_string()
+    }))
+}
+
 /// How long an approval may be reused by the session agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -648,6 +692,56 @@ mod tests {
                 .unwrap()
                 .public_hex(),
         }
+    }
+
+    #[test]
+    fn a_request_for_an_unknown_operation_is_told_apart_from_a_broken_one() {
+        // Every operation this build serializes is one it lists.
+        for operation in [
+            Operation::Reveal {
+                entry: "e".into(),
+                field: "f".into(),
+            },
+            Operation::Unlock,
+            Operation::Save,
+            Operation::EnrollKey,
+            Operation::RemoveKey,
+        ] {
+            let kind = serde_json::to_value(&operation).unwrap()["kind"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert!(Operation::KINDS.contains(&kind.as_str()), "{kind}");
+        }
+
+        // A request as a later build would send it: this build cannot
+        // parse it, and says that the operation is what it does not know.
+        let mut request = serde_json::to_value(sample_request()).unwrap();
+        request["operation"] = serde_json::json!({ "kind": "rotate_key" });
+        let bytes = serde_json::to_vec(&request).unwrap();
+        assert!(serde_json::from_slice::<Body>(&bytes).is_err());
+        assert!(matches!(
+            unknown_operation(&bytes),
+            Some(Error::UnknownOperation(kind)) if kind == "rotate_key"
+        ));
+
+        // A name that is not shaped like one is not repeated.
+        request["operation"] = serde_json::json!({ "kind": "Update NOW at evil.example" });
+        let bytes = serde_json::to_vec(&request).unwrap();
+        assert!(matches!(
+            unknown_operation(&bytes),
+            Some(Error::UnknownOperation(kind)) if kind == "?"
+        ));
+
+        // Anything else keeps the parser's error: a known operation in a
+        // body broken elsewhere, another message type, no JSON at all.
+        let whole = serde_json::to_vec(&sample_request()).unwrap();
+        assert!(unknown_operation(&whole).is_none());
+        let response = serde_json::json!({
+            "type": "approval_response", "operation": { "kind": "rotate_key" }
+        });
+        assert!(unknown_operation(&serde_json::to_vec(&response).unwrap()).is_none());
+        assert!(unknown_operation(b"not json").is_none());
     }
 
     #[test]

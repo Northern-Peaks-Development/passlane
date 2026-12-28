@@ -531,8 +531,10 @@ copy of the key: remove it there too (Phone Key).
   nothing once the vault is saved without it.
 - A phone with a version of the app from before this operation answers
   the request with nothing: it says `The request could not be verified:
-  …` with the parser's reason, an unknown `remove_key`. Update
-  the app, or remove the key with the recovery sheet (below).
+  …` with its parser's reason, an unknown `remove_key`. (From this
+  version on, an app that meets an operation it does not know says so
+  and says to update the app.) passlane asks for nothing else in the
+  removal's place. Update the app, or remove the key with the recovery sheet (below).
 
 ## Recovery
 
