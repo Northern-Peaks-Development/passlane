@@ -8,7 +8,7 @@
 //
 // An earlier version of the page did store such keys, inside the
 // approver records (`keys` and `staged`). They are deleted the next time
-// any of the page's pages loads in that browser. The rest of a record —
+// the approval, enrollment or landing page loads in that browser. The rest of a record —
 // the page's own encryption key, the passkey's credential id, the
 // computer's keys — stays, so reveal approvals go on working. The names
 // of the vaults are kept in the record (`removedVaultKeys`) and shown in

@@ -570,8 +570,8 @@ are as they were.
   and `vault info` say the same in their holder line (`was held by the
   approval page 'approval-page', which no longer holds keys (recover
   with …)`).
-- **Keys a browser still stores.** The next time any of the page's pages
-  loads in that browser, the keys are deleted and a notice names their
+- **Keys a browser still stores.** The next time the approval,
+  enrollment or landing page loads in that browser, the keys are deleted and a notice names their
   vaults: `This page no longer holds vault keys. The key it held in this
   browser for 'work' was deleted. A vault's key is held by the Passlane
   app. The recovery sheet of the vault is the way back in: on the
