@@ -1496,7 +1496,8 @@ mod tests {
         );
         let err = result.expect_err("ask must still withhold until approved");
         assert!(
-            err.message.contains("give the response to 'passlane approve'"),
+            err.message
+                .contains("give the response to 'passlane approve'"),
             "{}",
             err.message
         );
@@ -1531,7 +1532,8 @@ mod tests {
         )
         .expect_err("still withheld before the approval");
         assert!(
-            err.message.contains("give the response to 'passlane approve'"),
+            err.message
+                .contains("give the response to 'passlane approve'"),
             "{}",
             err.message
         );

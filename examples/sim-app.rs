@@ -519,11 +519,7 @@ fn answer(
         None => Scope::Once,
         Some(seconds) => Scope::Timed { seconds },
     };
-    let response = seal(
-        Decision::Allow,
-        scope,
-        Some(SecretHex::from_bytes(&answer)),
-    )?;
+    let response = seal(Decision::Allow, scope, Some(SecretHex::from_bytes(&answer)))?;
     println!(
         "Answered ({} for vault '{}', {}) — paste this back, or 'passlane approve --response':\n{}",
         describe(operation),

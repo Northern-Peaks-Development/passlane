@@ -31,8 +31,8 @@ use passlane_core::vault::keepass_vault::KeepassVault;
 use zeroize::Zeroizing;
 
 use super::{
-    Answer, CHALLENGE_LEN, FixedAnswer, PhoneRequest, ResponseError, ResponseSource,
-    enrolling_key, fixed_key, kdf_seed,
+    Answer, CHALLENGE_LEN, FixedAnswer, PhoneRequest, ResponseError, ResponseSource, enrolling_key,
+    fixed_key, kdf_seed,
 };
 use crate::vault_registry::VaultConfig;
 
@@ -103,14 +103,14 @@ impl ResponseSource for EnrollingSource {
                      nothing was enrolled — the file stands as it is. Re-run the command to \
                      ask again."
                         .into(),
-                ))
+                ));
             }
             Err(e) => {
                 return Err(ResponseError::Unavailable(format!(
                     "the vault file could not be re-read before the re-key ({}); nothing was \
                      re-keyed and nothing was enrolled. Re-run the command to ask again.",
                     e.message
-                )))
+                )));
             }
         }
         *self.recorded.lock().unwrap() = Some((request.challenge, answer.response.clone()));
@@ -236,14 +236,9 @@ fn prove_enrollment(
     password: &str,
     recording: &EnrollingSource,
 ) -> Result<(), ProofFailure> {
-    let (seed, answer) = recording
-        .recorded
-        .lock()
-        .unwrap()
-        .clone()
-        .ok_or_else(|| {
-            ProofFailure::Failed(Error::new("the save did not ask the holder for an answer"))
-        })?;
+    let (seed, answer) = recording.recorded.lock().unwrap().clone().ok_or_else(|| {
+        ProofFailure::Failed(Error::new("the save did not ask the holder for an answer"))
+    })?;
     let on_disk = kdf_seed::read_kdf_seed(&config.path).map_err(|e| {
         ProofFailure::Failed(Error::new(&format!(
             "the vault file could not be re-read: {}",
@@ -277,8 +272,8 @@ fn prove_enrollment(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::phone_key::tests::{MockPhone, config_for, hmac_sha1};
     use crate::phone_key::open_key;
+    use crate::phone_key::tests::{MockPhone, config_for, hmac_sha1};
     use passlane_approval::message::Operation;
     use passlane_core::vault::vault_trait::PasswordVault;
 

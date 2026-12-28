@@ -604,7 +604,11 @@ mod link_tests {
 
     #[test]
     fn no_state_leaves_a_run_of_spaces_in_the_message() {
-        for state in [RequestState::Pending, RequestState::Consumed, RequestState::Denied] {
+        for state in [
+            RequestState::Pending,
+            RequestState::Consumed,
+            RequestState::Denied,
+        ] {
             let message = nothing_left_to_approve("abc", &state);
             assert!(!message.contains("  "), "{message:?}");
             assert!(message.starts_with("request abc is "), "{message:?}");
