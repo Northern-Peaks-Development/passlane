@@ -137,7 +137,7 @@ impl PairingUi for TerminalPairingUi {
         // it was asked for (`--link`) or the code cannot be shown.
         let options = display::options();
         let qr = display::qr_on_stderr(shown.link);
-        let plan = display::link_plan(options, false, qr.is_drawn());
+        let plan = display::link_plan(options, qr.is_drawn());
         let lines = PairingLines::new(&qr, plan.shown);
         if let Some(note) = &lines.qr_note {
             eprintln!("{note}");
@@ -277,9 +277,9 @@ pub fn pair_app(
     let prompt = "Paste the pairing response the app produced (leave empty to cancel)";
     let Some(blob) = ui.read_response(prompt) else {
         return Err(
-            "pairing aborted: no response was given, so nothing was pinned. Without the app, \
-             the approval page is still a path: run 'passlane approvals enroll', then re-run \
-             this command."
+            "pairing aborted: no response was given, so nothing was pinned. To approve reveals \
+             without the app there is the approval page ('passlane approvals enroll'); a \
+             vault's key is held by the app."
                 .into(),
         );
     };
@@ -1075,12 +1075,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_empty_paste_cancels_with_the_page_path_guidance() {
+    fn an_empty_paste_cancels_and_says_what_the_page_is_for() {
         let dir = tempfile::tempdir().unwrap();
         let ui = ScriptedUi::new(true, None);
         let err = pair_app(dir.path(), None, None, &ui).unwrap_err();
         assert!(err.contains("pairing aborted"), "{err}");
         assert!(err.contains("'passlane approvals enroll'"), "{err}");
+        assert!(err.contains("To approve reveals without the app"), "{err}");
+        assert!(err.contains("a vault's key is held by the app"), "{err}");
         assert!(load_peers(dir.path()).unwrap().is_empty());
     }
 
@@ -1204,7 +1206,7 @@ pub(crate) mod tests {
                 no_qr,
             };
             let qr = qr_for(&link, options, stderr_tty, columns);
-            let plan = link_plan(options, false, qr.is_drawn());
+            let plan = link_plan(options, qr.is_drawn());
             (qr.is_drawn(), plan.shown, plan.copied)
         };
         assert_eq!(show(false, false, true, Some(200)), (true, false, false));

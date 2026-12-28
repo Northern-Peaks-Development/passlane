@@ -43,7 +43,7 @@ The policy governs **agent-facing reveals**: passlane output that a program
 (an AI agent, a script) consumes, as opposed to the owner's own interactive
 use. It is the CLI half of the approvals feature (passlane#50,
 [passlane-ios PLAN §3.3]); the approver half is the link transport — the
-[static approval page] and, later, the app.
+Passlane app or the [static approval page].
 
 ## Semantics
 
@@ -116,13 +116,20 @@ owner-only.
 The approval link transport (passlane#51) carries `ask` requests to a
 human approver over the cheapest possible channel: the CLI prints the
 request as a terminal QR plus a copyable link, the approver opens it on
-the [static approval page] (Phase 0) or in the iOS app, decides, and
+the [static approval page] or in the iOS app, decides, and
 pastes the signed reply back. One-time setup — either approver:
 
 ```
 passlane approvals pair       # pair the iOS app (QR + mutual confirmation codes)
 passlane approvals enroll     # or pin the approval page (ECDH + passkey ceremony)
 ```
+
+Reveals are all the approval page approves: its answer is a decision and
+carries no key. A vault's phone-held key (`passlane hwkey add --phone`)
+is held by the Passlane app, so opening and saving such a vault is
+approved in the app; the page is not offered as its holder, and a request
+of that kind that reaches the page is answered with a message that says
+so ([phone-held-key.md](phone-held-key.md#the-approval-page-holds-no-vault-key-passlane149)).
 
 State lives under `~/.passlane` (override with `PASSLANE_APPROVALS_DIR`):
 the CLI's protocol identity (`approval_identity.json`), pinned approvers
@@ -188,10 +195,10 @@ command stops with the reason and the file is left as it was.
    entry's **stable UUID**, so another entry reusing the title never
    inherits the approval. Without a running agent the choice downgrades
    to `Approve once` with a warning.
-3. The owner approves or denies on the approval page. The reply is
-   end-to-end encrypted to the **one-time response key** the request
-   carried (SPEC §2) and signed by the passkey (assertion over the exact
-   envelope bytes). For an `ask` request that key waits in the pending
+3. The owner approves or denies on the approval page or in the app. The
+   reply is end-to-end encrypted to the **one-time response key** the
+   request carried (SPEC §2) and signed — by the page's passkey
+   (assertion over the exact envelope bytes) or by the app's identity. For an `ask` request that key waits in the pending
    request's record, and is erased when the reply is redeemed or the
    request can no longer be: the reply is an Allow or a Deny and carries
    no secret. (The key of a request that opens or saves a vault is never
@@ -288,7 +295,7 @@ is *not* a cryptographic boundary:
 ### When you need real enforcement
 
 Put the sensitive entries in a **separate vault gated by a phone-held
-key** (`passlane hwkey add --phone`, see [phone-held-key.md](phone-held-key.md))
+key** (`passlane hwkey add --phone`, held by the Passlane app; see [phone-held-key.md](phone-held-key.md))
 **with no session caching**: then every open of that vault
 requires a human approval with the second factor, regardless of what the
 agent does. Passlane's multi-vault model already supports this — keep an

@@ -10,8 +10,8 @@
   <main>
     <h1>passlane approvals</h1>
     <p>
-      This is the passlane approval page: the Phase 0 approver before the iOS
-      app exists (see the
+      This is the passlane approval page: it approves reveals that agents
+      and scripts ask for, with a passkey (see the
       <a href="https://github.com/Northern-Peaks-Development/passlane">passlane</a> repository and
       <code>crates/passlane-approval/SPEC.md</code>).
     </p>
@@ -24,11 +24,12 @@
         computer). The link material rides the URL fragment, which is never
         sent to this site.</li>
       <li><code>/approve.html#…</code> — an approval request sealed to the key
-        enrolled here. Approve with the passkey, paste the reply back into the
-        terminal. Requests to open, save or enroll a phone-held key
-        (<code>passlane hwkey add --phone</code> on the computer) are answered
-        with the HMAC this device holds for that vault; enrollment shows a
-        recovery sheet first.</li>
+        enrolled here: an agent or a script asks to read one field of one
+        entry. Approve or deny with the passkey, paste the reply back into the
+        terminal. The page holds no vault key: a vault's phone-held key
+        (<code>passlane hwkey add --phone</code> on the computer) is held by
+        the Passlane app, and requests to open or save such a vault are
+        answered there.</li>
       <li><code>/pair.html#…</code> — no page is served here: that link pairs
         the iOS app (<code>passlane approvals pair</code> on the computer), and
         iOS routes it to the app through this domain's
@@ -41,5 +42,11 @@
       pinned between your terminal and this device at enrollment.
     </p>
   </main>
+  <script type="module">
+    // Vault keys an earlier version of this page stored in this browser
+    // are deleted on load, with a notice that names their vaults.
+    import { showRemovedKeysNotice } from "./js/retired-keys.js";
+    showRemovedKeysNotice();
+  </script>
 </body>
 </html>

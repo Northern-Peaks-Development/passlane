@@ -335,8 +335,11 @@ vector. Existing pairs may re-approve over relays.
 
 ## 6. Phase 0 bootstrap (passkeys before the app exists)
 
-Before the iOS app ships, the approver is the static page plus **two** keys
-it manages, because a WebAuthn passkey can *sign* but cannot *decrypt*:
+The static approval page is an approver without the app. It approves
+reveals (`operation` `reveal`): its answer is a decision and carries no
+`response`. It holds no vault key and does not answer `unlock`, `save` or
+`enroll_key` (§7); those are the app's. The page is a static page plus
+**two** keys it manages, because a WebAuthn passkey can *sign* but cannot *decrypt*:
 its private key never leaves the authenticator, so it cannot perform the
 ECDH that HPKE needs. The page therefore enrolls:
 
@@ -375,11 +378,14 @@ the CLI command — passlane#51.)
 
 **Approvals**: request envelopes are HPKE-sealed to the pinned ECDH key;
 the page decrypts with WebCrypto (ECDH + HKDF + AES-GCM composing DHKEM
-exactly as §3 specifies), shows the request, and produces an
+exactly as §3 specifies), shows the request, and — for a reveal —
+produces an
 `approval_response` HPKE-sealed to the CLI's key with signature-kind 2 —
 the WebAuthn assertion over the envelope transcript (§3). The passkey
 proves the human is present; the ECDH key provides confidentiality;
-enrollment binds the two together.
+enrollment binds the two together. A request whose operation carries a
+challenge is shown as one the page does not answer, and no response is
+produced for it.
 
 **Domain**: the page domain later serves the app's
 `apple-app-site-association`, so the universal link routes to the app
@@ -395,8 +401,8 @@ secret). The challenge is the vault's 32-byte KDBX4 KDF seed; the response
 is the 20-byte HMAC-SHA1 digest of it:
 
 ```text
-CLI                                              Phone / page
----                                              ------------
+CLI                                              Phone (the app)
+---                                              ---------------
 pair: QR(secret, pubs) ─── scan, confirm code ──> pin CLI
       <──────── pairing_response (HPKE, signed) ── pin phone
 open: make a one-time response key (k, K)
@@ -447,18 +453,19 @@ written with are the same bytes.
 A holder keys its secrets by `vault_id`. It denies `unlock` and `save` requests
 for a vault it holds no key for — answering one would only produce a wrong key.
 
-On the Phase 0 page the secret is a non-extractable WebCrypto HMAC key. The
-page computes the response when the owner approves and releases it only after
-the passkey assertion. The assertion covers the envelope transcript, so the
-body (response included) has to be sealed before the assertion is made; a
-cancelled assertion discards the sealed envelope.
+The holder is the Passlane app, which keeps the secret in the device's
+Keychain behind Face ID. The approval page of §6 is not a holder: it has no
+storage of that kind (a browser's site storage can be evicted, and nothing
+gates it), so it answers none of the three operations above, and the CLI
+does not offer a pin with WebAuthn data as the holder of a vault's key. The
+wire format is unchanged by this: it is a rule about who answers.
 
 ## 8. Threat model
 
 | Attacker | Capability | Result |
 |---|---|---|
 | Relay/chat/link host | read, drop, delay, replay envelopes | sees opaque bytes; replays rejected (§4); drops = DoS only |
-| Malicious page host (post-app) | serves its own JS on the domain | cannot decrypt (fragment never sent; keys pinned at enrollment); origin pinning fails closed |
+| Malicious page host | serves its own JS on the domain | cannot decrypt (fragment never sent; keys pinned at enrollment); origin pinning fails closed; the page holds no vault key (§6) |
 | Stolen Mac, locked vault | full disk + memory of a dead process | no factors; unlock requires the phone's approval |
 | The computer's stored keys and files, at any later time | the identity keys, the pending store, any envelope that was ever relayed | approval responses do not open: each was sealed to a one-time key that was erased at redemption or at its deadline, and the ones that carry a challenge response never had their key in a file (§2) |
 | Compromised Mac (live) | anything | **out of scope** — the CLI holds decrypted vault data by design; approvals defend entry *access*, not a rooted host |

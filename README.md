@@ -262,11 +262,9 @@ KeepassXC's database security settings. On Linux, USB access to the key requires
 
 ### Phone-held key unlock
 
-Instead of a USB key, the challenge-response secret can live on your phone — paired with the
-Passlane app through `passlane approvals pair` — or on the device running the [approval
-page](https://github.com/Northern-Peaks-Development/passlane/tree/master/page) you set up with `passlane approvals
-enroll`. The secret is generated there and never exists on this computer; every open and save of
-the vault asks that device for an approval (a QR code to scan, or a link to relay), answered from
+Instead of a USB key, the challenge-response secret can live on your phone, in the Passlane app, paired
+through `passlane approvals pair`. The secret is generated there and never exists on this computer; every open and
+save of the vault asks the phone for an approval (a QR code to scan, or a link to relay), answered from
 anywhere:
 
 ```bash
@@ -296,11 +294,14 @@ Received 630 characters.
 A command that changes the vault asks a second time, to save. Choosing a time limit when you approve an open lets
 later commands open the vault without asking the phone, until the limit passes or the vault is saved.
 
-An approval is shown as a QR code for the Passlane app. To approve on the approval web page instead, add the
-global `--link` option (or set `PASSLANE_APPROVAL_LINK=1`): the approval link is printed under the heading and
+An approval is shown as a QR code for the Passlane app. To get the approval link as well, add the
+global `--link` option (or set `PASSLANE_APPROVAL_LINK=1`): the link is printed under the heading and
 copied to the clipboard. `--no-qr` (or `PASSLANE_NO_QR=1`) prints the link instead of the QR code. A terminal too
-narrow for the QR code gets the link without being asked, and a vault whose key is held by the approval page
-always gets it. See [docs/features/phone-held-key.md](docs/features/phone-held-key.md).
+narrow for the QR code gets the link without being asked. See
+[docs/features/phone-held-key.md](docs/features/phone-held-key.md).
+
+The [approval page](https://github.com/Northern-Peaks-Development/passlane/tree/master/page) (`passlane approvals
+enroll`) approves reveals for agents and scripts. It holds no vault key: a vault's key is held by the Passlane app.
 
 The phone is also the **default second factor when creating a vault**: `passlane init` and
 `passlane vault add` offer it first — choosing it pairs the phone inline and runs the enrollment
@@ -441,7 +442,7 @@ Commands:
 
 Options:
       --vault <NAME>  Name of the vault to use for this command. Defaults to $PASSLANE_VAULT, then the active vault (see 'passlane vault use'). [env: PASSLANE_VAULT=]
-      --link          When a command needs an approval, also print the approval link and copy it to the clipboard, for approving on the approval web page. Without it only the QR code for the Passlane app is shown. Also on with PASSLANE_APPROVAL_LINK=1.
+      --link          When a command needs an approval, also print the approval link and copy it to the clipboard, for opening on the phone or passing on. Without it only the QR code for the Passlane app is shown. Also on with PASSLANE_APPROVAL_LINK=1.
       --no-qr         When a command needs an approval, do not draw the QR code; the approval link is printed instead. Also on with PASSLANE_NO_QR=1.
   -h, --help          Print help
 ```

@@ -1,23 +1,35 @@
 # The passlane approval page (Phase 0)
 
-The static approver for the passlane [approval protocol] before the iOS
-app exists (passlane#51; protocol SPEC §6, "Phase 0 bootstrap"). Two keys
-live on this page because a WebAuthn passkey can *sign* but cannot
-*decrypt* — its private key never leaves the authenticator, so it cannot
-do the ECDH that HPKE needs:
+The static approver of the passlane [approval protocol] (passlane#51;
+protocol SPEC §6, "Phase 0 bootstrap"). **It approves reveals**: an agent
+or a script asks to read one field of an `ask` entry, and a person
+approves or denies it here with a passkey. The answer is a decision and
+carries no key.
+
+**The page holds no vault key** (passlane#149). A vault's phone-held key
+(`passlane hwkey add --phone`) is held by the Passlane app, which keeps
+it in the device's Keychain behind Face ID; a web page can only keep a
+key in the browser's site storage, which the browser may evict and which
+has no such protection. A request to open or save a vault, or to create
+its key, that reaches the page gets one fixed message — this page
+approves reveals; open the request in the Passlane app — and no answer.
+An earlier version of the page did hold such keys. They are deleted from
+a browser's storage the next time the page loads there
+(`js/retired-keys.js`), with a notice that names the vaults and says that
+each vault's recovery sheet is the way back in (`passlane --vault <name>
+hwkey remove --secret`, then `passlane --vault <name> hwkey add --phone`
+with the app). The
+enrollment itself stays, so reveals go on working.
+
+Two keys live on this page because a WebAuthn passkey can *sign* but
+cannot *decrypt* — its private key never leaves the authenticator, so it
+cannot do the ECDH that HPKE needs:
 
 - an **encryption key** — a WebCrypto ECDH P-256 key pair, generated with
   `extractable: false` and stored in IndexedDB (non-extractable keys
   survive reloads and cannot be read out by script);
 - a **signing identity** — a WebAuthn passkey on this page's domain (the
-  hardware-backed, human-present factor);
-- per vault, a **phone-held key** (passlane#53) — a non-extractable
-  HMAC-SHA1 key, created when the computer runs `passlane hwkey add
-  --phone`. Unlock and save requests for that vault are answered with the
-  20-byte HMAC of the challenge they carry; the raw secret exists only
-  once, printed on the recovery sheet the enrollment shows, and the
-  request is not answered until that secret has been typed back from a
-  copy of the sheet.
+  hardware-backed, human-present factor).
 
 Enrollment binds the two, and binds them to *your* terminal: the passkey
 signs `SHA-256(enrollment_nonce ‖ ECDH_public_key ‖ both CLI keys)` via a
@@ -45,10 +57,10 @@ runs the exact same files.
 | Path                | Purpose                                                            |
 | ------------------- | ------------------------------------------------------------------ |
 | `/enroll.html#…`    | One-time enrollment (`passlane approvals enroll` prints the link). Fragment: `n=<nonce hex>&c=<CLI encryption public key hex>&s=<CLI verifying public key hex>`. |
-| `/approve.html#…`   | An approval request envelope (base64url in the fragment). Show, verify the CLI's signature, decide, paste the reply back into the terminal. Unlock/save/enrollment requests are answered with the vault's phone-held key; enrollment shows the recovery sheet first. Each produced response is labeled with the request it answers (purpose + short request id) and visibly expires when that request lapses — a stale blob is refused by the CLI, so the page stops offering it as current. |
+| `/approve.html#…`   | An approval request envelope (base64url in the fragment). Show, verify the CLI's signature, decide, paste the reply back into the terminal. Only a reveal is shown as something to decide; a request for a vault's key gets the fixed message above. Each produced response is labeled with the request it answers (purpose + short request id) and visibly expires when that request lapses — a stale blob is refused by the CLI, so the page stops offering it as current. |
 | `/pair.html#…`      | The iOS app's pairing entry (`passlane approvals pair` shows it as a QR code, and prints the link with `--link` or `--no-qr`). Fragment: `s=<pairing secret hex>&e=<pairing request envelope>`. No page is served here — the path exists for the app, which iOS routes there through the domain's `apple-app-site-association`; the fragment never reaches the domain either way. |
 | `/test.html`        | In-browser self-test of the protocol layer against pinned vectors. |
-| `/`                 | Landing page for people who paste the domain.                      |
+| `/`                 | Landing page for people who paste the domain. Like the enrollment and the approval page, it deletes vault keys the browser still stores and shows the notice about them. (The self-test page does not.) |
 
 The links the CLI emits point at the `.html` endpoints, so the site works
 on **any** plain static file server with zero routing configuration. A
@@ -144,8 +156,7 @@ same primitives the browser uses — proving the DHKEM composition in
 WebCrypto key stands in for the passkey, exactly like the Rust tests'
 mock) into `tests/fixtures/page-response-v2.json` — sealed, as every
 response is, to the one-time response key its request carried — and
-`tests/fixtures/page-phone-key-v2.json`, and drives the real
-`runEnrollment` ceremony into `tests/fixtures/page-enrollment-v1.json`;
+drives the real `runEnrollment` ceremony into `tests/fixtures/page-enrollment-v1.json`;
 the CLI's Rust tests then open the response envelope and verify the
 enrollment blob with passlane-approval — the JS↔Rust legs of the
 end-to-end proof. `test.html` runs the same suite inside a browser
@@ -159,11 +170,9 @@ mocked-assertion paths are identical to the real ones up to
 
 - Approvals over a chat-relayed link carry no proximity signal; the page
   says so on every approval screen (BLE adds it in protocol v1.1).
-- The recovery sheet is text (`passlane hwkey remove --secret` reads it
-  back the same way). No QR: iOS Safari has no `BarcodeDetector`, so
-  nothing on the phone could scan one, and the page does not vendor a
-  decoder. When the iOS app lands, its sheet gets the QR.
-- On browsers without WebCrypto HMAC-SHA1 (none known), phone-held keys
-  cannot be held here; the approval card says so.
+- The enrollment lives in the browser's site storage (IndexedDB). A
+  browser that clears it — a private window, cleared site data, eviction
+  — leaves nothing to approve with: enroll again (`passlane approvals
+  enroll`). No vault depends on it, since the page holds no vault key.
 
 [approval protocol]: ../crates/passlane-approval/SPEC.md

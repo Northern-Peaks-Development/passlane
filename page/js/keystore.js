@@ -5,10 +5,11 @@
 //     cloneable into IndexedDB where it survives reloads and can never be
 //     read out by script);
 //   - the WebAuthn passkey's credential id (the passkey private key itself
-//     lives in the authenticator/platform, never here);
-//   - phone-held keys (passlane#53): per vault, a non-extractable
-//     HMAC-SHA1 key answering the vault's challenge-response. Same rules
-//     as the ECDH key: structured-cloneable, never extractable.
+//     lives in the authenticator/platform, never here).
+//
+// No vault key is stored here (passlane#149): a vault's phone-held key
+// is held by the Passlane app. Records written by an earlier version of
+// the page may still carry such keys; retired-keys.js deletes them.
 //
 // One record per enrolled CLI, keyed by the *page's* encryption key id —
 // which is exactly the `rkid` a request envelope addressed to this key
@@ -57,8 +58,7 @@ export async function putApprover(record) {
  * Mutate one approver record inside a single read/write transaction:
  * the record is re-read *when the mutation runs*, so two tabs — each
  * holding the snapshot this page loaded at open — cannot overwrite one
- * another's keys. The second enrollment's completion merges with the
- * first's stored key instead of erasing it. `mutate` receives the
+ * another's changes. `mutate` receives the
  * current record and returns the next one (or a falsy value to store
  * nothing, e.g. when the record vanished).
  */
@@ -72,14 +72,6 @@ export async function mutateApprover(rkid, mutate) {
     };
     return request;
   });
-}
-
-/**
- * The phone-held key this device holds for one vault, if any: the record
- * stored under `record.keys[vaultId]` by 'hwkey add --phone'.
- */
-export function heldKey(record, vaultId) {
-  return record?.keys?.[vaultId] ?? null;
 }
 
 /** The approver record for a request's `rkid`, if this key is enrolled. */
