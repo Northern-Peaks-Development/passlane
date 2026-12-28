@@ -161,7 +161,7 @@ Never match keepass-ng's `ChallengeResponseKey` in `passlane-core` without a wil
 ### Configuration Files
 
 Passlane stores configuration in `~/.passlane/`:
-- `vaults.json`: The vault registry — `[{name, path, keyfile?, hwkey?}]` per vault
+- `vaults.json`: The vault registry — `{"version": 1, "vaults": [{name, path, keyfile?, hwkey?}]}`, one object per vault
 - `.active_vault`: Name of the vault commands use by default
 - `.completion_cache.<name>`: Per-vault shell-completion caches (entry titles/usernames)
 
@@ -191,7 +191,7 @@ Commands that work with different entry types (credentials, payments, notes, TOT
 
 ### Master Password Storage
 
-The `keychain` module uses the OS keychain (Keychain on macOS, Credential Manager on Windows, Secret Service on Linux) to securely store master passwords — one entry per vault (`passlane_master_pwd` service, vault name as the account). Each store is a feature of the `keyring` crate in `Cargo.toml`; without the feature for a target, `keyring` silently keeps passwords in the process's memory. A Linux system may have no Secret Service at run time: reads and deletes then behave as "nothing stored", and only the commands that would store a password say `no keychain on this system: the password is not stored` — never "unlocked" or "stored" (`keychain::store_master_password`, `keychain::is_available`; see `docs/features/keychain.md`). Users can "unlock" vaults to store passwords, enabling seamless access, or "lock" them to remove the stored passwords and require manual entry; several vaults can be unlocked at once (`lock` targets one vault, `lock --all` locks everything).
+The `keychain` module uses the OS keychain (Keychain on macOS, Credential Manager on Windows, Secret Service on Linux) to securely store master passwords — one entry per vault (`passlane_master_pwd` service, vault name as the account). Each store is a feature of the `keyring` crate in `Cargo.toml`; without the feature for a target, `keyring` silently keeps passwords in the process's memory. A Linux system may have no Secret Service at run time: reads and deletes then behave as "nothing stored", and only the commands that would store a password say `no keychain on this system: the password is not stored` — never "unlocked" or "stored" (`keychain::store_master_password`, `keychain::is_available`; see `docs/features/keychain.md`). Users can "unlock" vaults to store passwords, enabling seamless access, or "lock" them to remove the stored passwords and require manual entry; several vaults can be unlocked at once (`lock` targets one vault, `lock --all` locks everything). Every call to `keyring` goes through `keychain::store_call`: on Windows it lets one call into Credential Manager at a time, because calls that overlap in one process get wrong answers there (passlane#166, `docs/features/keychain.md`).
 
 ## Key Dependencies
 
