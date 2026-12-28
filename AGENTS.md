@@ -49,6 +49,13 @@ cargo test -p passlane-core --no-default-features
 ```
 CI runs all three; code in `passlane-core` that needs a YubiKey must sit behind `#[cfg(feature = "usb")]`, imports included.
 
+### Linux keychain check
+What `unlock`, `vault add` and `lock` say and do on Linux, with and without a Secret Service, is checked with the real CLI in two containers (needs Docker; CI's `linux-keychain` job runs it):
+```bash
+tests/linux-keychain/run.sh
+```
+What it checks, and how Windows is covered (CI's `windows` job): `docs/features/keychain.md`. The unit tests that write to a real store are ignored by default; `cargo test --bin passlane the_real_ -- --ignored` runs them against the keychain of whoever runs it.
+
 ### iOS framework build (passlane-ffi)
 The artifact the iOS app links — `PasslaneCore.xcframework` + the generated `PasslaneCore.swift` — is one command (CI's `ios-framework` job runs it on every push and uploads the artifact):
 ```bash
@@ -177,7 +184,7 @@ Commands that work with different entry types (credentials, payments, notes, TOT
 
 ### Master Password Storage
 
-The `keychain` module uses the OS keychain (Keychain on macOS, Credential Manager on Windows, Secret Service on Linux) to securely store master passwords — one entry per vault (`passlane_master_pwd` service, vault name as the account). Users can "unlock" vaults to store passwords, enabling seamless access, or "lock" them to remove the stored passwords and require manual entry; several vaults can be unlocked at once (`lock` targets one vault, `lock --all` locks everything).
+The `keychain` module uses the OS keychain (Keychain on macOS, Credential Manager on Windows, Secret Service on Linux) to securely store master passwords — one entry per vault (`passlane_master_pwd` service, vault name as the account). Each store is a feature of the `keyring` crate in `Cargo.toml`; without the feature for a target, `keyring` silently keeps passwords in the process's memory. A Linux system may have no Secret Service at run time: reads and deletes then behave as "nothing stored", and only the commands that would store a password say `no keychain on this system: the password is not stored` — never "unlocked" or "stored" (`keychain::store_master_password`, `keychain::is_available`; see `docs/features/keychain.md`). Users can "unlock" vaults to store passwords, enabling seamless access, or "lock" them to remove the stored passwords and require manual entry; several vaults can be unlocked at once (`lock` targets one vault, `lock --all` locks everything).
 
 ## Key Dependencies
 

@@ -26,6 +26,31 @@ jobs:
       # still compile there, with virtual keys only.
       - run: cargo build --locked -p passlane-core --no-default-features --features keepass-ng/challenge_response_usb
 
+  windows:
+    # The Windows build keeps master passwords and the approval identity
+    # in Credential Manager (passlane#156). Nothing else builds or tests
+    # the workspace on Windows, and the store cannot run in a container:
+    # the two real-store tests round-trip an item through the runner's
+    # Credential Manager (docs/features/keychain.md).
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --locked --workspace --all-targets
+      - run: cargo test --locked --workspace
+      - run: cargo test --locked --bin passlane the_real_ -- --ignored
+
+  linux-keychain:
+    # The real CLI on Linux with and without a Secret Service
+    # (passlane#156): without one, nothing may be reported as stored or
+    # unlocked; with GNOME Keyring, `unlock` must keep the master
+    # password for the next command. The same recipe runs locally:
+    # docs/features/keychain.md.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: tests/linux-keychain/run.sh
+
   ios:
     # The no-USB configuration must build for iOS, where libusb does not
     # exist: the vault still opens with password, keyfile and virtual keys.

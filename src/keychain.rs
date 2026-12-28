@@ -11,6 +11,32 @@ const SERVICE_NAME: &str = "passlane_master_pwd";
 /// The pre-multi-vault entry used a fixed "passlane" account name.
 const LEGACY_USERNAME: &str = "passlane";
 
+/// Whether this build has a store that keeps an item after the process
+/// ends: the Keychain on macOS, Credential Manager on Windows, the Secret
+/// Service on Linux and the BSDs (the features of `keyring` in
+/// `Cargo.toml`). On any other system `keyring` falls back to a store in
+/// the process's memory, which accepts every write and forgets it at
+/// exit — that must never be reported as a stored password.
+const STORE_IN_THIS_BUILD: bool = cfg!(any(
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "openbsd"
+));
+
+/// Whether the store of this build is one that may not be running: the
+/// Secret Service is a D-Bus service of the desktop session, and a
+/// headless login, a container or a bare SSH session has none.
+const STORE_MAY_BE_ABSENT: bool = cfg!(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "openbsd"
+));
+
+/// What the user is told, once, when there is nowhere to keep a password.
+pub const NO_KEYCHAIN: &str = "no keychain on this system: the password is not stored";
+
 /// `Error` lives in passlane-core, so the orphan rule forbids a `From`
 /// impl here; keychain call sites convert explicitly instead.
 fn keyring_error(e: keyring::Error) -> Error {
@@ -19,12 +45,96 @@ fn keyring_error(e: keyring::Error) -> Error {
     }
 }
 
+/// Whether `error` says that there is no store to talk to, as opposed to
+/// a store that refused or failed. Only the Secret Service can be
+/// missing at run time: no session bus, or nothing on the bus that
+/// provides `org.freedesktop.secrets`, is a platform failure of the
+/// connection. A locked collection or a dismissed unlock prompt is
+/// `NoStorageAccess` and stays an error: the store is there.
+fn store_is_missing(error: &keyring::Error) -> bool {
+    store_is_missing_on(STORE_MAY_BE_ABSENT, error)
+}
+
+fn store_is_missing_on(store_may_be_absent: bool, error: &keyring::Error) -> bool {
+    store_may_be_absent && matches!(error, keyring::Error::PlatformFailure(_))
+}
+
 fn entry(vault: &str) -> Result<Entry, Error> {
     Entry::new(SERVICE_NAME, vault).map_err(keyring_error)
 }
 
+/// Why a master password was not stored.
+#[derive(Debug)]
+pub enum SaveError {
+    /// There is no keychain on this system.
+    NoKeychain,
+    /// The keychain is there and did not take the password.
+    Failed(Error),
+}
+
+impl SaveError {
+    /// The error of a command whose purpose was to store the password of
+    /// `vault`: it says that nothing was stored and what to do instead.
+    pub fn for_vault(self, vault: &str) -> Error {
+        match self {
+            SaveError::NoKeychain => Error::new(&format!(
+                "Vault '{vault}' opens with this password, but there is {NO_KEYCHAIN}. The \
+                 vault stays locked and the next command asks for the password again. \
+                 'passlane --vault {vault} unlock --session' holds it in memory instead \
+                 (docs/features/session-agent.md)."
+            )),
+            SaveError::Failed(error) => Error::new(&format!(
+                "The master password of vault '{vault}' could not be stored in the keychain \
+                 ({}). The vault stays locked.",
+                error.message.trim_end_matches('.')
+            )),
+        }
+    }
+}
+
+/// Whether a password stored now is still there for the next command.
+/// Asks the store for an entry that does not exist: no write, and on
+/// macOS and Windows no question at all.
+pub fn is_available() -> bool {
+    if !STORE_IN_THIS_BUILD {
+        return false;
+    }
+    if !STORE_MAY_BE_ABSENT {
+        return true;
+    }
+    let probe = match Entry::new(SERVICE_NAME, "passlane-availability-probe") {
+        Ok(entry) => entry,
+        Err(_) => return false,
+    };
+    match probe.get_password() {
+        Err(error) if store_is_missing(&error) => {
+            debug!("No keychain: {error}");
+            false
+        }
+        _ => true,
+    }
+}
+
+/// Store a vault's master password, and say which kind of failure it was
+/// when it is not stored.
+pub fn store_master_password(vault: &str, pwd: &str) -> Result<(), SaveError> {
+    if !STORE_IN_THIS_BUILD {
+        return Err(SaveError::NoKeychain);
+    }
+    let entry = entry(vault).map_err(SaveError::Failed)?;
+    entry.set_password(pwd).map_err(|error| {
+        if store_is_missing(&error) {
+            debug!("No keychain: {error}");
+            SaveError::NoKeychain
+        } else {
+            SaveError::Failed(keyring_error(error))
+        }
+    })
+}
+
+/// [`store_master_password`] with the error a command reports.
 pub fn save_master_password(vault: &str, pwd: &str) -> Result<(), Error> {
-    entry(vault)?.set_password(pwd).map_err(keyring_error)
+    store_master_password(vault, pwd).map_err(|error| error.for_vault(vault))
 }
 
 /// The outcome of looking up a vault's stored master password.
@@ -74,8 +184,14 @@ pub fn lookup_master_password(vault: &str, bound: Option<Duration>) -> PasswordL
     }
 }
 
+/// Reading and deleting treat a system without a keychain as one where
+/// nothing is stored — which is what it is — so that only the commands
+/// that would store something say that there is no keychain.
 fn read_stored_password(vault: &str) -> PasswordLookup {
     debug!("Getting master password of vault '{}' from keychain", vault);
+    if !STORE_IN_THIS_BUILD {
+        return PasswordLookup::Absent;
+    }
     let entry = match entry(vault) {
         Ok(entry) => entry,
         Err(error) => return PasswordLookup::Failed(error),
@@ -83,6 +199,10 @@ fn read_stored_password(vault: &str) -> PasswordLookup {
     match entry.get_password() {
         Ok(password) => PasswordLookup::Found(Zeroizing::new(password)),
         Err(keyring::Error::NoEntry) => PasswordLookup::Absent,
+        Err(e) if store_is_missing(&e) => {
+            debug!("No keychain: {e}");
+            PasswordLookup::Absent
+        }
         Err(e) => PasswordLookup::Failed(keyring_error(e)),
     }
 }
@@ -108,10 +228,11 @@ pub(crate) fn answer_within<T: Send + 'static>(
 /// genuinely absent; keychain backend errors propagate so callers can tell
 /// "locked" from "keychain unavailable".
 pub fn has_master_password(vault: &str) -> Result<bool, Error> {
-    match entry(vault)?.get_password() {
-        Ok(_) => Ok(true),
-        Err(keyring::Error::NoEntry) => Ok(false),
-        Err(e) => Err(keyring_error(e)),
+    match read_stored_password(vault) {
+        PasswordLookup::Found(_) => Ok(true),
+        PasswordLookup::Absent => Ok(false),
+        PasswordLookup::Failed(error) => Err(error),
+        PasswordLookup::TimedOut => unreachable!("an unbounded lookup does not time out"),
     }
 }
 
@@ -119,9 +240,16 @@ pub fn has_master_password(vault: &str) -> Result<bool, Error> {
 /// stored; real errors propagate so callers can tell "already locked" from
 /// "could not lock".
 pub fn delete_master_password_if_stored(vault: &str) -> Result<bool, Error> {
+    if !STORE_IN_THIS_BUILD {
+        return Ok(false);
+    }
     match entry(vault)?.delete_credential() {
         Ok(()) => Ok(true),
         Err(keyring::Error::NoEntry) => Ok(false),
+        Err(e) if store_is_missing(&e) => {
+            debug!("No keychain: {e}");
+            Ok(false)
+        }
         Err(e) => Err(keyring_error(e)),
     }
 }
@@ -133,10 +261,15 @@ pub fn delete_master_password_if_stored(vault: &str) -> Result<bool, Error> {
 /// propagates: hiding it would let the migration silently skip moving a
 /// stored password.
 pub(crate) fn migrate_legacy_password(from_service: &str, to_vault: &str) -> Result<bool, Error> {
+    if !STORE_IN_THIS_BUILD {
+        return Ok(false);
+    }
     let legacy = Entry::new(from_service, LEGACY_USERNAME).map_err(keyring_error)?;
     let password = match legacy.get_password() {
         Ok(pwd) => pwd,
         Err(keyring::Error::NoEntry) => return Ok(false),
+        // No keychain, so no old entry either: nothing to move.
+        Err(e) if store_is_missing(&e) => return Ok(false),
         Err(e) => return Err(keyring_error(e)),
     };
     entry(to_vault)?
@@ -152,6 +285,76 @@ pub(crate) fn migrate_legacy_password(from_service: &str, to_vault: &str) -> Res
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    fn platform_failure() -> keyring::Error {
+        keyring::Error::PlatformFailure("org.freedesktop.DBus.Error.ServiceUnknown".into())
+    }
+
+    #[test]
+    fn only_a_store_that_can_be_absent_is_reported_missing() {
+        // Linux and the BSDs: no session bus, or no Secret Service on it.
+        assert!(store_is_missing_on(true, &platform_failure()));
+        // A locked collection or a dismissed prompt: the store is there.
+        assert!(!store_is_missing_on(
+            true,
+            &keyring::Error::NoStorageAccess("locked".into())
+        ));
+        assert!(!store_is_missing_on(true, &keyring::Error::NoEntry));
+        // macOS and Windows always have their store: a failure there is
+        // a failure, never "no keychain".
+        assert!(!store_is_missing_on(false, &platform_failure()));
+    }
+
+    #[test]
+    fn a_password_that_was_not_stored_is_never_reported_as_an_unlocked_vault() {
+        let none = SaveError::NoKeychain.for_vault("work");
+        assert!(none.message.contains(NO_KEYCHAIN), "{}", none.message);
+        assert!(none.message.contains("stays locked"), "{}", none.message);
+        assert!(
+            none.message.contains("passlane --vault work unlock --session"),
+            "{}",
+            none.message
+        );
+        assert!(!none.message.contains("unlocked"), "{}", none.message);
+
+        let failed = SaveError::Failed(Error::new("the collection is locked.")).for_vault("work");
+        assert_eq!(
+            failed.message,
+            "The master password of vault 'work' could not be stored in the keychain (the \
+             collection is locked). The vault stays locked."
+        );
+    }
+
+    /// The real store of whoever runs it — Credential Manager on Windows,
+    /// the Secret Service on Linux, the Keychain on macOS — under a vault
+    /// name no vault has, removed again at the end. CI runs it where a
+    /// store is known to be there:
+    /// `cargo test --bin passlane the_real_ -- --ignored`.
+    #[test]
+    #[ignore = "writes to (and cleans up in) the keychain of whoever runs it"]
+    fn the_real_store_keeps_a_master_password_until_it_is_deleted() {
+        let vault = format!("passlane-test-{}", uuid::Uuid::new_v4());
+        assert!(is_available(), "this test needs a keychain");
+        assert!(!has_master_password(&vault).unwrap());
+        assert!(!delete_master_password_if_stored(&vault).unwrap());
+
+        save_master_password(&vault, "correct horse battery staple").unwrap();
+        assert!(has_master_password(&vault).unwrap());
+        assert_eq!(
+            get_master_password(&vault).unwrap(),
+            "correct horse battery staple"
+        );
+        // A second write replaces the first (passwd keeps the entry in step).
+        save_master_password(&vault, "another one").unwrap();
+        assert_eq!(get_master_password(&vault).unwrap(), "another one");
+
+        assert!(delete_master_password_if_stored(&vault).unwrap());
+        assert!(!has_master_password(&vault).unwrap());
+        assert!(matches!(
+            lookup_master_password(&vault, Some(Duration::from_secs(5))),
+            PasswordLookup::Absent
+        ));
+    }
 
     #[test]
     fn a_bounded_wait_returns_the_answer_when_it_comes_in_time() {

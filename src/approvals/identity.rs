@@ -1,12 +1,13 @@
 //! Where this computer's approval identity is kept.
 //!
 //! The identity is two long-lived private keys (`passlane-approval` SPEC
-//! §2). Their home is the operating system's keychain where passlane has
-//! one — macOS — and `approval_identity.json` then holds public material
-//! only: the two public keys, which also name the keychain item. Where
-//! there is no keychain store in this build (Linux, Windows), or when
-//! `PASSLANE_APPROVAL_IDENTITY_STORE=file` asks for it, the keys stay in
-//! that file, owner-only, as before.
+//! §2). Their home is the operating system's keychain where there is one
+//! — the Keychain on macOS, Credential Manager on Windows, the Secret
+//! Service on Linux — and `approval_identity.json` then holds public
+//! material only: the two public keys, which also name the keychain item.
+//! Where there is no keychain (a Linux login without a Secret Service),
+//! or when `PASSLANE_APPROVAL_IDENTITY_STORE=file` asks for it, the keys
+//! stay in that file, owner-only, as before.
 //!
 //! The environment names where the keys are to live, and [`load`] moves
 //! them there when they are somewhere else: an identity file that still
@@ -40,7 +41,7 @@ const KEYCHAIN_SERVICE: &str = "passlane_approval_identity";
 /// share items with the real ones.
 const KEYCHAIN_SERVICE_ENV: &str = "PASSLANE_APPROVAL_KEYCHAIN_SERVICE";
 /// `file` keeps the private keys in the identity file; `keychain` (the
-/// default on macOS) keeps them in the keychain.
+/// default wherever there is one) keeps them in the keychain.
 pub(crate) const STORE_ENV: &str = "PASSLANE_APPROVAL_IDENTITY_STORE";
 
 /// How long a keychain read may take when there is no terminal.
@@ -53,24 +54,26 @@ pub(crate) enum Home {
     File,
 }
 
-/// Whether this build has a keychain that keeps an item between runs.
-/// The `keyring` crate is built with its macOS backend only; elsewhere it
-/// falls back to a store that lives in the process's memory.
-const HAS_KEYCHAIN: bool = cfg!(target_os = "macos");
-
-/// The home the environment asks for.
-fn home_from(store: Option<&str>) -> Result<Home, String> {
+/// The home the environment asks for. `has_keychain` is asked only when
+/// its answer decides: whether this system has a keychain that keeps an
+/// item between runs ([`crate::keychain::is_available`]).
+///
+/// An identity file that says its keys are in the keychain is read from
+/// the keychain whatever the home: a login that cannot reach the
+/// keychain (SSH into a desktop machine, say) then gets an error, never a
+/// second identity.
+fn home_from(store: Option<&str>, has_keychain: impl Fn() -> bool) -> Result<Home, String> {
     match store.map(str::trim).filter(|s| !s.is_empty()) {
-        None if HAS_KEYCHAIN => Ok(Home::Keychain),
+        None if has_keychain() => Ok(Home::Keychain),
         None => Ok(Home::File),
         Some(s) if s.eq_ignore_ascii_case("file") => Ok(Home::File),
         Some(s) if s.eq_ignore_ascii_case("keychain") => {
-            if HAS_KEYCHAIN {
+            if has_keychain() {
                 Ok(Home::Keychain)
             } else {
                 Err(format!(
-                    "{STORE_ENV}=keychain: this build of passlane has no keychain store on \
-                     this platform; the approval identity is kept in {IDENTITY_FILENAME}"
+                    "{STORE_ENV}=keychain: there is no keychain on this system; the approval \
+                     identity is kept in {IDENTITY_FILENAME}"
                 ))
             }
         }
@@ -394,7 +397,10 @@ pub(crate) fn load_for_this_run(dir: &Path) -> Result<IdentityKeys, String> {
     let home = if cfg!(test) {
         Home::File
     } else {
-        home_from(std::env::var(STORE_ENV).ok().as_deref())?
+        home_from(
+            std::env::var(STORE_ENV).ok().as_deref(),
+            crate::keychain::is_available,
+        )?
     };
     let (keys, moved) = load(dir, home, &OsKeychain::for_this_run())?;
     match moved {
@@ -651,14 +657,13 @@ mod tests {
         assert!(err.contains("does not know"), "{err}");
     }
 
-    /// The same moves against the real macOS keychain, under a service
-    /// name of its own and in a scratch directory; the item is removed
-    /// at the end. Not part of the default run, because it writes to the
-    /// login keychain of whoever runs it:
-    /// `cargo test --bin passlane real_keychain -- --ignored`.
-    #[cfg(target_os = "macos")]
+    /// The same moves against the real keychain of this system, under a
+    /// service name of its own and in a scratch directory; the item is
+    /// removed at the end. Not part of the default run, because it writes
+    /// to the keychain of whoever runs it:
+    /// `cargo test --bin passlane the_real_ -- --ignored`.
     #[test]
-    #[ignore = "writes to (and cleans up in) the login keychain"]
+    #[ignore = "writes to (and cleans up in) the keychain of whoever runs it"]
     fn the_real_keychain_takes_an_identity_and_gives_it_back() {
         let service = format!("passlane_test_identity_{}", std::process::id());
         // Bounded, as a command without a terminal is.
@@ -693,20 +698,24 @@ mod tests {
 
     #[test]
     fn the_environment_names_the_home() {
-        let default = if HAS_KEYCHAIN {
-            Home::Keychain
-        } else {
-            Home::File
-        };
-        assert_eq!(home_from(None), Ok(default));
-        assert_eq!(home_from(Some("")), Ok(default));
-        assert_eq!(home_from(Some("file")), Ok(Home::File));
-        assert_eq!(home_from(Some(" FILE ")), Ok(Home::File));
-        if HAS_KEYCHAIN {
-            assert_eq!(home_from(Some("keychain")), Ok(Home::Keychain));
-        } else {
-            assert!(home_from(Some("keychain")).is_err());
-        }
-        assert!(home_from(Some("disk")).unwrap_err().contains("'keychain' or 'file'"));
+        let with = || true;
+        let without = || false;
+        assert_eq!(home_from(None, with), Ok(Home::Keychain));
+        assert_eq!(home_from(Some(""), with), Ok(Home::Keychain));
+        assert_eq!(home_from(Some("keychain"), with), Ok(Home::Keychain));
+        // No keychain on this system: the file, as before there was a
+        // keychain home at all.
+        assert_eq!(home_from(None, without), Ok(Home::File));
+        assert_eq!(home_from(Some(""), without), Ok(Home::File));
+        assert!(home_from(Some("keychain"), without)
+            .unwrap_err()
+            .contains("no keychain on this system"));
+        // The file is named outright: the keychain is not even asked.
+        let unasked = || -> bool { panic!("the keychain is not consulted") };
+        assert_eq!(home_from(Some("file"), unasked), Ok(Home::File));
+        assert_eq!(home_from(Some(" FILE "), unasked), Ok(Home::File));
+        assert!(home_from(Some("disk"), with)
+            .unwrap_err()
+            .contains("'keychain' or 'file'"));
     }
 }

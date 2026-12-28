@@ -44,7 +44,14 @@ keepass-ng = { version = "0.12", features = ["save_kdbx4", "totp", "challenge_re
 # hardware-key support; the path+version form lets `cargo publish` rewrite
 # it to the registry dependency once passlane-core is published.
 passlane-core = { path = "crates/passlane-core", version = "4.0.0", features = ["usb"] }
-keyring = { version = "3.6.3", features = ["apple-native"] }
+# One store per system: the Keychain on macOS, Credential Manager on
+# Windows, the Secret Service (GNOME Keyring, KWallet, KeePassXC) on Linux
+# and the BSDs. keyring's dependencies are target-specific, so each
+# feature only costs anything on its own system. The Secret Service
+# client is the zbus one: pure Rust, so `cargo install` needs no libdbus
+# headers. Without a feature for the target, keyring falls back to a
+# store in the process's memory that forgets everything at exit.
+keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
 uuid = { version = "1.8.0", features = ["v4", "serde"] }
 percent-encoding = "2.3.1"
 rustyline-derive = "0.10.0"

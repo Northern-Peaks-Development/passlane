@@ -138,9 +138,12 @@ pending requests (`approval_pending.json`). See
 `crates/passlane-approval/SPEC.md` for the protocol itself.
 
 **Where the identity's private keys are.** The protocol identity is two
-long-lived private keys. On macOS they are in the **login keychain**
-(service `passlane_approval_identity`, the account is the identity's
-key id), and `approval_identity.json` holds the two public keys only.
+long-lived private keys. They are in the **operating system's
+keychain** — the login keychain on macOS, Credential Manager on
+Windows, the Secret Service on Linux ([keychain.md](keychain.md)) —
+under service `passlane_approval_identity` (the account is the
+identity's key id), and `approval_identity.json` holds the two public
+keys only.
 An identity file made by an earlier passlane, which holds the private
 keys, is moved the first time a command needs the identity: the keys
 are written to the keychain, read back and compared, and only then is
@@ -148,12 +151,15 @@ the file replaced by its public form; one line on stderr says so, and
 later runs change nothing. If the keychain cannot take them, the
 command stops with the reason and the file is left as it was.
 
-- **Linux and Windows:** this build has no keychain store there, so the
-  private keys stay in `approval_identity.json`, readable by the owner
-  only (mode 0600) — a plain file, protected by the file system's
+- **A Linux system without a Secret Service** (a server, a container,
+  an SSH login without a session bus) has no keychain, so the private
+  keys stay in `approval_identity.json`, readable by the owner only
+  (mode 0600) — a plain file, protected by the file system's
   permissions and whatever encrypts the disk, and by nothing else.
-- **Choosing the file on macOS:** `PASSLANE_APPROVAL_IDENTITY_STORE=file`
-  keeps (or moves) the private keys in the file, for a computer without
+  Once the keys are in the keychain, a login on the same computer that
+  cannot reach it gets an error; it never makes a second identity.
+- **Choosing the file:** `PASSLANE_APPROVAL_IDENTITY_STORE=file`
+  keeps (or moves) the private keys in the file, for a login without
   a usable keychain — a headless login, a scratch `HOME`. The variable
   names where the keys live, and passlane moves them there: set it and
   run `passlane approvals list` to take an identity out of the

@@ -673,6 +673,11 @@ The commands in the summary name the vault (`--vault work`) unless it
 was made the active vault, since a plain `passlane unlock` or
 `passlane hwkey remove` works on the active one.
 
+On a system without a keychain (Linux with no Secret Service, see
+[keychain.md](keychain.md)) the question `Store the master password in
+the keychain?` is not asked, and the `Keychain` row reads `no keychain
+on this system: the password is not stored`.
+
 Adding an **existing** phone-protected vault (created on another
 machine) asks which second factor it opens with (`None` first there),
 and `Phone` records the factor: the pinned holder is asked for the approval the
@@ -687,8 +692,8 @@ nothing
 pinned here, the question is asked again after a message that explains
 that the phone answers only the CLI it was paired with: register the vault on the machine where it was
 enrolled, bring that machine's approval state over (`approval_peers.json`
-**and** the approval identity — this CLI's private keys, which on macOS
-are in the keychain: [take them out into `approval_identity.json`
+**and** the approval identity — this CLI's private keys, which
+are in the keychain where there is one: [take them out into `approval_identity.json`
 first](agent-approvals.md#the-ask-flow), move the file securely and
 never over an existing identity), or
 strip the factor there with the recovery sheet and enroll a key here
