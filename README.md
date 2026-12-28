@@ -45,6 +45,7 @@ See the [full changelog](CHANGELOG.md) for earlier releases.
 
 - [Interactive Mode (REPL)](#interactive-mode-repl)
 - [Installation](#installation)
+  - [Windows](#windows)
 - [Usage](#usage)
   - [Locking and unlocking the vault](#locking-and-unlocking-the-vault)
   - [Hardware key (YubiKey) unlock](#hardware-key-yubikey-unlock)
@@ -166,6 +167,26 @@ nix run github:Northern-Peaks-Development/passlane -- gen
 ```
 
 See below for more information on how to use the CLI.
+
+### Windows
+
+Passlane builds on Windows, and its whole test suite runs there on every
+change. What that covers and what it does not:
+
+- **Works, and is covered by the tests:** vaults and all entry types, multiple vaults,
+  import and export, master passwords in Credential Manager
+  (`passlane unlock`), and approvals (pairing, `passlane approve`,
+  `~\.passlane\approvals.log`).
+- **Not available:** the [session agent](docs/features/session-agent.md)
+  (`passlane-agent`, `passlane sessions`). It talks over a Unix domain
+  socket, which the Windows build does not have.
+- **Not checked by hand yet:** the interactive prompts, the QR code and
+  the colours in Windows Terminal and the old console, the clipboard, and
+  hardware keys. They are built for Windows, but nobody has run them at a
+  Windows terminal.
+- The files in `~\.passlane` get the permissions of your profile folder.
+  On macOS and Linux Passlane makes them readable by you alone; on Windows
+  it does not change them.
 
 ## Usage
 
