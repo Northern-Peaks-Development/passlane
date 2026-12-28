@@ -152,9 +152,10 @@ later runs change nothing. If the keychain cannot take them, the
 command stops with the reason and the file is left as it was.
 
 The commands that need the identity, and so make it or move it, are
-the ones that sign something with it: `passlane approvals pair`,
-`passlane approvals enroll`, and every command that makes an approval
-request — a reveal of an `ask` entry, an open or a save of a vault
+the ones that pair, enroll or ask: `passlane approvals pair` and
+`passlane approvals enroll`, which give the other side this
+computer's public keys, and every command that makes an approval
+request, which is signed with the private key — a reveal of an `ask` entry, an open or a save of a vault
 with a phone-held key, the enrollment of such a key. No other command
 moves the keys or asks the keychain for them: `approvals list` reads
 the public keys in the file for its `This computer` line and nothing
