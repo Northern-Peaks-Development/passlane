@@ -1358,18 +1358,162 @@ fn lock_ends_the_held_answer_and_password() {
     );
 }
 
+/// A command running at a terminal of its own (a pty), driven the way a
+/// person drives it: wait for what it shows, answer, wait again.
+struct AtTerminal {
+    child: Child,
+    master: std::fs::File,
+    screen: Arc<Mutex<Vec<u8>>>,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AtTerminal {
+    fn start(mut command: Command) -> Self {
+        use std::os::fd::{FromRawFd, OwnedFd};
+
+        let (master, slave) = {
+            let (mut master, mut slave) = (0, 0);
+            let size = libc::winsize {
+                ws_row: 40,
+                ws_col: 100,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            // SAFETY: openpty fills in the two descriptors, which are
+            // owned from here on; the size is read, never written.
+            let opened = unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &size as *const _ as *mut _,
+                )
+            };
+            assert_eq!(opened, 0, "a pseudo-terminal is available");
+            unsafe {
+                (
+                    std::fs::File::from_raw_fd(master),
+                    OwnedFd::from_raw_fd(slave),
+                )
+            }
+        };
+        let end = |fd: &OwnedFd| Stdio::from(fd.try_clone().expect("the terminal's descriptor"));
+        let child = command
+            .stdin(end(&slave))
+            .stdout(end(&slave))
+            .stderr(end(&slave))
+            .spawn()
+            .expect("the passlane binary starts");
+        // Only the command holds the terminal's other side now, so the
+        // reader ends when the command does.
+        drop(command);
+        drop(slave);
+
+        let screen = Arc::new(Mutex::new(Vec::new()));
+        let reader = {
+            let screen = screen.clone();
+            let mut master = master.try_clone().expect("the terminal's descriptor");
+            std::thread::spawn(move || {
+                let mut buffer = [0u8; 4096];
+                while let Ok(read) = master.read(&mut buffer) {
+                    if read == 0 {
+                        break;
+                    }
+                    screen.lock().unwrap().extend_from_slice(&buffer[..read]);
+                }
+            })
+        };
+        Self {
+            child,
+            master,
+            screen,
+            reader: Some(reader),
+        }
+    }
+
+    fn shown(&self) -> String {
+        String::from_utf8_lossy(&self.screen.lock().unwrap()).to_string()
+    }
+
+    /// Wait until the command has written `text`.
+    fn wait_for(&mut self, text: &str) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !self.shown().contains(text) {
+            assert!(
+                Instant::now() < deadline && self.child.try_wait().unwrap().is_none(),
+                "'{text}' never appeared: {}",
+                self.shown()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Type `text` and Enter.
+    fn enter(&mut self, text: &str) {
+        use std::io::Write as _;
+        self.master.write_all(text.as_bytes()).unwrap();
+        self.master.write_all(b"\r").unwrap();
+    }
+
+    /// Wait for the command to end: whether it succeeded, and everything
+    /// it wrote.
+    fn finish(mut self) -> (bool, String) {
+        let success = self.child.wait().expect("the command finishes").success();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+        (success, self.shown())
+    }
+}
+
+impl World {
+    /// `passlane hwkey remove` at a terminal, with the link shown in
+    /// place of the QR code so the test can hand it to the phone.
+    fn remove_at_a_terminal(&self) -> AtTerminal {
+        let mut command = self.command(&["hwkey", "remove"]);
+        command.env("PASSLANE_NO_QR", "1").env("NO_COLOR", "1");
+        AtTerminal::start(command)
+    }
+
+    /// Whether the vault still needs its phone-held key: the master
+    /// password alone does not open it, and the registry records the key.
+    fn still_needs_the_phone(&self) -> bool {
+        KeepassVault::open(MASTER_PW, self.vault_path.to_str().unwrap(), None, None).is_err()
+            && self.phone_key().is_some()
+    }
+}
+
+const REMOVAL_QUESTION: &str = "Remove the phone-held key from vault";
+const REMOVAL_HEADING: &str = "Approve on your phone: remove the key from vault";
+const PASTE_PROMPT: &str = "Paste the approval response";
+
 #[test]
-fn removing_the_phone_key_takes_two_approvals_and_none_after() {
+fn removing_the_phone_key_is_approved_as_a_removal() {
     let world = World::new();
     world.enroll();
 
-    // Open to remove: one approval for the open; the save that strips the
-    // factor needs none.
-    let (stdout, _) = world.run_refused(&["hwkey", "remove"]);
-    let link = first_link(&stdout).expect("the unlock link is on stdout");
-    world.approve_ok(&link);
-    let removed = world.run_ok(&["hwkey", "remove"]);
-    assert!(removed.contains("Second factor removed"), "{removed}");
+    let mut removal = world.remove_at_a_terminal();
+    removal.wait_for(REMOVAL_QUESTION);
+    removal.enter("y");
+    removal.wait_for(REMOVAL_HEADING);
+    removal.wait_for(PASTE_PROMPT);
+    let link = first_link(&removal.shown()).expect("the removal's link is shown");
+
+    // The phone is asked for a removal, by name — not for an open.
+    let response = world.phone.approve_link(&link).expect("the phone answers");
+    assert_eq!(
+        world.phone.asked(),
+        [Operation::EnrollKey, Operation::RemoveKey]
+    );
+    removal.enter(&response);
+    let (success, screen) = removal.finish();
+    assert!(success, "{screen}");
+    assert!(screen.contains("Second factor removed"), "{screen}");
+    assert!(
+        screen.contains("The Passlane app still holds its copy of the key"),
+        "{screen}"
+    );
 
     // The vault opens on the master password alone, from this process.
     assert!(KeepassVault::open(MASTER_PW, world.vault_path.to_str().unwrap(), None, None).is_ok());
@@ -1383,6 +1527,118 @@ fn removing_the_phone_key_takes_two_approvals_and_none_after() {
     );
     let status = world.run_ok(&["hwkey", "status"]);
     assert!(status.contains("No phone-held key enrolled"), "{status}");
+
+    // The approval log has the removal as itself: asked, and approved.
+    let removal_lines: Vec<String> = world
+        .log_events()
+        .iter()
+        .filter(|e| e["field"] == "remove_key")
+        .map(|e| {
+            format!(
+                "{} {}",
+                e["event"].as_str().unwrap_or_default(),
+                e["decision"].as_str().unwrap_or_default()
+            )
+        })
+        .collect();
+    assert_eq!(removal_lines, ["request ", "decision approved"]);
+}
+
+#[test]
+fn a_removal_without_a_terminal_asks_nobody_even_with_an_answer_held() {
+    let world = World::new();
+    world.enroll();
+
+    // Nothing held: no request goes out, and the command says where to
+    // run it.
+    let (stdout, stderr) = world.run_refused(&["hwkey", "remove"]);
+    assert!(first_link(&stdout).is_none(), "no request: {stdout}");
+    assert!(first_link(&stderr).is_none(), "no request: {stderr}");
+    assert!(
+        stderr.contains("is confirmed and approved at a terminal"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("No request was made"), "{stderr}");
+
+    // An approval to open the vault is held by the session agent, for a
+    // time: commands open the vault with it and ask the phone nothing.
+    let (stdout, _) = world.run_refused(&["unlock", "--session", "900"]);
+    world.approve_ok(&first_link(&stdout).expect("the unlock's link"));
+    world.run_ok(&["unlock", "--session", "900"]);
+    world.run_ok(&["list"]);
+    world.run_ok(&["list"]);
+    let asked = [Operation::EnrollKey, Operation::Unlock];
+    assert_eq!(world.phone.asked(), asked);
+
+    // That answer does not remove the key.
+    let (stdout, stderr) = world.run_refused(&["hwkey", "remove"]);
+    assert!(first_link(&stdout).is_none(), "no request: {stdout}");
+    assert!(stderr.contains("No request was made"), "{stderr}");
+    assert!(world.still_needs_the_phone());
+    assert_eq!(
+        world.phone.asked(),
+        asked,
+        "the phone was shown nothing new"
+    );
+    assert!(
+        world
+            .run_ok(&["approvals", "pending"])
+            .lines()
+            .all(|line| { !line.contains("awaiting the approver") })
+    );
+}
+
+#[test]
+fn a_removal_at_a_terminal_asks_the_phone_even_with_an_answer_held() {
+    let world = World::new();
+    world.enroll();
+    let (stdout, _) = world.run_refused(&["unlock", "--session", "900"]);
+    world.approve_ok(&first_link(&stdout).expect("the unlock's link"));
+    world.run_ok(&["unlock", "--session", "900"]);
+    world.run_ok(&["list"]);
+
+    // Not confirmed: nothing is asked and nothing changes.
+    let mut declined = world.remove_at_a_terminal();
+    declined.wait_for(REMOVAL_QUESTION);
+    declined.enter("");
+    let (success, screen) = declined.finish();
+    assert!(success, "{screen}");
+    assert!(screen.contains("Aborted. Nothing was changed."), "{screen}");
+    assert!(first_link(&screen).is_none(), "{screen}");
+    assert!(world.still_needs_the_phone());
+    assert_eq!(
+        world.phone.asked(),
+        [Operation::EnrollKey, Operation::Unlock]
+    );
+
+    // Confirmed: the held answer is not what opens the vault for it. The
+    // phone is asked, and a denial there leaves the key on the vault.
+    let mut denied = world.remove_at_a_terminal();
+    denied.wait_for(REMOVAL_QUESTION);
+    denied.enter("y");
+    denied.wait_for(PASTE_PROMPT);
+    let link = first_link(&denied.shown()).expect("the removal's link is shown");
+    world.phone.deny_next("not me");
+    let response = world.phone.approve_link(&link).expect("the phone answers");
+    denied.enter(&response);
+    let (success, screen) = denied.finish();
+    assert!(!success, "{screen}");
+    assert!(
+        screen.contains("The approval was denied: not me"),
+        "{screen}"
+    );
+    assert!(world.still_needs_the_phone());
+    assert_eq!(
+        world.phone.asked(),
+        [
+            Operation::EnrollKey,
+            Operation::Unlock,
+            Operation::RemoveKey
+        ]
+    );
+
+    // The session still opens the vault for the commands it was given for.
+    world.run_ok(&["list"]);
 }
 
 #[test]

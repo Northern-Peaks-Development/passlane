@@ -106,16 +106,16 @@ export async function verifySenderSignature(envelope, cliSigPubSec1) {
 
 /**
  * Whether a request asks for a vault's key: to open a vault, to save
- * it, or to create the key. Those are answered by the Passlane app,
- * which holds the key; this page answers none of them.
+ * it, to create the key or to remove it. Those are answered by the
+ * Passlane app, which holds the key; this page answers none of them.
  */
 export function isKeyOperation(operation) {
-  return ["unlock", "save", "enroll_key"].includes(operation?.kind);
+  return ["unlock", "save", "enroll_key", "remove_key"].includes(operation?.kind);
 }
 
 /**
- * What the page says to a request for a vault's key, whichever of the
- * three it is. Fixed text: nothing of the request is shown, and nothing
+ * What the page says to a request for a vault's key, whichever of them
+ * it is. Fixed text: nothing of the request is shown, and nothing
  * is answered.
  */
 export function keyRequestMessage() {

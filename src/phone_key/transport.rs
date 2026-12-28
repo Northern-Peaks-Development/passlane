@@ -174,8 +174,8 @@ pub(crate) struct Shown<'a> {
 
 /// The approval block of an interactive run, as text: what
 /// [`RealTerminal::show`] prints around the QR code, in this order. One
-/// layout for the three approvals a phone-held key gives — open, save and
-/// create the key.
+/// layout for the approvals a phone-held key gives — open, save, create
+/// the key and remove the key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ApprovalBlock {
     /// "Approve on your phone: open vault 'work'" — the one emphasised
@@ -681,11 +681,25 @@ impl ResponseSource for LinkTransport {
     fn respond(&self, request: &PhoneRequest) -> Result<Answer, ResponseError> {
         let challenge_hex = request.challenge_hex();
 
+        // A removal is approved as a removal, by a person, each time: it
+        // is never answered from what is already held, and without a
+        // terminal to confirm it at and to paste the response at, no
+        // request is made.
+        let removal = request.operation == Operation::RemoveKey;
+        if removal && !self.interactive {
+            return Err(ResponseError::Unavailable(removal_needs_a_terminal(
+                &request.vault_name,
+            )));
+        }
+
         // An answer granted earlier — `unlock --session`, or an approval
         // deposited from another terminal — is used without asking again.
         // A timed session's deadline travels with the answer: it is
         // already held until then, and nothing may extend past it.
-        if let Some((response, held_until)) = self.store.take(&request.vault_name, &challenge_hex) {
+        if !removal
+            && let Some((response, held_until)) =
+                self.store.take(&request.vault_name, &challenge_hex)
+        {
             return Ok(Answer {
                 response,
                 origin: AnswerOrigin::SessionAgent,
@@ -699,7 +713,8 @@ impl ResponseSource for LinkTransport {
         // the approver may answer "once" as always, or grant the
         // window. A save's or an enrollment's answer belongs to the
         // write that asked for it (the deposit-offer's boundary,
-        // passlane#77), so those requests stay single-use.
+        // passlane#77), so those requests stay single-use — and so does
+        // a removal's, which belongs to the command that asked.
         let (scope, requested_timed) = match request.operation {
             Operation::Unlock => {
                 let secs = requested_session_secs();
@@ -807,6 +822,9 @@ impl ResponseSource for LinkTransport {
 
         let outcome = if self.interactive {
             match self.answered_at_the_terminal(request, &emitted) {
+                // A removal's answer stays with this command: nothing
+                // is held and nothing is offered.
+                Ok(answer) if removal => Ok(answer),
                 Ok(answer) => {
                     // The paste verified. A timed grant means the
                     // approver chose the hold themselves (passlane#94):
@@ -1323,7 +1341,7 @@ impl LinkTransport {
         // so only an open (or reveal) tells the owner to re-run; the
         // write-shaped ones wait, and their caller says until when.
         let resume = match request.operation {
-            Operation::Save | Operation::EnrollKey => "",
+            Operation::Save | Operation::EnrollKey | Operation::RemoveKey => "",
             _ => " and re-run this command",
         };
         format!(
@@ -1332,6 +1350,16 @@ impl LinkTransport {
             need(request, emitted)
         )
     }
+}
+
+/// What ends a removal that was started without a terminal: the phone is
+/// not asked at all.
+pub(crate) fn removal_needs_a_terminal(vault: &str) -> String {
+    format!(
+        "Removing the phone-held key from vault '{vault}' is confirmed and approved at a \
+         terminal. No request was made: run 'passlane --vault {vault} hwkey remove' in an \
+         interactive terminal."
+    )
 }
 
 /// Why no request was made: there is no terminal to take the answer at,
@@ -1343,6 +1371,9 @@ fn nowhere_to_answer(request: &PhoneRequest, why: &str) -> String {
         Operation::Unlock => format!("Vault '{vault}' needs its phone-held key to open."),
         Operation::Save => format!("Vault '{vault}' needs its phone-held key to save."),
         Operation::EnrollKey => format!("Creating the key for vault '{vault}' needs an approval."),
+        Operation::RemoveKey => {
+            format!("Removing the key from vault '{vault}' needs an approval.")
+        }
         Operation::Reveal { .. } => format!("Vault '{vault}' needs an approval."),
     };
     format!(
@@ -1367,6 +1398,9 @@ fn need(request: &PhoneRequest, emitted: &EmittedRequest) -> String {
         }
         Operation::EnrollKey => {
             format!("Creating the key for vault '{vault}' needs an approval (request {rid}…).")
+        }
+        Operation::RemoveKey => {
+            format!("Removing the key from vault '{vault}' needs an approval (request {rid}…).")
         }
         Operation::Reveal { .. } => {
             format!("Vault '{vault}' needs an approval (request {rid}…).")
@@ -4375,6 +4409,113 @@ pub(crate) mod tests {
         assert_eq!(rig.terminal().shown().len(), 2, "a fresh request");
         assert_eq!(rig.terminal().prompts(), 2, "a fresh paste prompt");
         assert_eq!(rig.agent().deposits(), 0, "still nothing held");
+    }
+
+    /// A removal is approved as a removal: the request says so, is
+    /// single-use, and its answer is neither offered for holding nor
+    /// held, whatever a session agent could do.
+    #[test]
+    fn a_removal_is_asked_as_one_and_its_answer_is_never_held() {
+        let rig = Rig::new(true, true, holding(true));
+        let answer = rig.ask(Operation::RemoveKey).unwrap();
+        assert_eq!(answer.response.as_slice(), ANSWER);
+        assert_eq!(answer.origin, AnswerOrigin::LinkTransport);
+
+        let shown = rig.terminal().shown();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(
+            shown[0].block.heading,
+            "Approve on your phone: remove the key from vault 'work'"
+        );
+        let pending = rig.pending();
+        assert_eq!(pending[0].kind, RequestKind::RemoveKey);
+        assert_eq!(pending[0].requested_timed, None, "a removal is single-use");
+        assert_eq!(pending[0].state, RequestState::Consumed);
+
+        assert_eq!(rig.terminal().confirmations(), 0, "no offer to hold it");
+        assert_eq!(rig.agent().deposits(), 0);
+        assert!(!rig.agent().holds("work", &"5a".repeat(32)));
+
+        // The approval log names the removal on both of its lines.
+        let log = rig.log_lines();
+        let fields: Vec<_> = log.iter().map(|l| l["field"].as_str().unwrap()).collect();
+        assert_eq!(fields, ["remove_key", "remove_key"]);
+        assert_eq!(log[1]["decision"], "approved");
+    }
+
+    /// An answer that is already held — a timed session, an approval
+    /// given from elsewhere — opens the vault for other commands. A
+    /// removal does not use it: the phone is asked, for the removal.
+    #[test]
+    fn a_removal_is_never_answered_from_a_held_answer() {
+        let rig = Rig::new(
+            true,
+            true,
+            pasting(|keys, shown| Some(phone_answer(keys, shown, Some(ANSWER)))),
+        );
+        rig.agent()
+            .deposit_timed("work", &"5a".repeat(32), [0x11; 20]);
+        let takes = rig.agent().takes();
+
+        let answer = rig.ask(Operation::RemoveKey).unwrap();
+        assert_eq!(answer.origin, AnswerOrigin::LinkTransport);
+        assert_eq!(answer.response.as_slice(), ANSWER, "the phone's own answer");
+        assert_eq!(rig.agent().takes(), takes, "the held answer was not read");
+        assert_eq!(rig.terminal().shown().len(), 1, "the phone was asked");
+
+        // The session is as it was, for the commands it serves.
+        let open = rig.ask(Operation::Unlock).unwrap();
+        assert_eq!(open.origin, AnswerOrigin::SessionAgent);
+    }
+
+    /// A removal granted with a reusable scope is not one the request
+    /// offered: the response is refused, and nothing is held.
+    #[test]
+    fn a_removal_answered_with_a_reusable_scope_is_refused() {
+        let rig = Rig::new(
+            true,
+            true,
+            pasting(|keys, shown| {
+                Some(phone_answer_scoped(
+                    keys,
+                    shown,
+                    Some(ANSWER),
+                    passlane_approval::message::Scope::Timed { seconds: 900 },
+                ))
+            }),
+        );
+        let err = rig.ask(Operation::RemoveKey).unwrap_err();
+        let ResponseError::Unavailable(message) = &err else {
+            panic!("{err:?}")
+        };
+        assert!(message.contains("reusable scope"), "{message}");
+        assert_eq!(rig.agent().deposits(), 0);
+    }
+
+    /// Without a terminal a removal makes no request at all: nothing is
+    /// shown, nothing is pending, and a held answer is not used.
+    #[test]
+    fn without_a_terminal_a_removal_asks_nobody() {
+        let rig = Rig::new(false, true, pasting(|_, _| None));
+        rig.agent()
+            .deposit_timed("work", &"5a".repeat(32), [0x11; 20]);
+        let err = rig.ask(Operation::RemoveKey).unwrap_err();
+        assert_eq!(
+            err,
+            ResponseError::Unavailable(removal_needs_a_terminal("work"))
+        );
+        let ResponseError::Unavailable(message) = &err else {
+            unreachable!()
+        };
+        assert!(message.contains("No request was made"), "{message}");
+        assert!(
+            message.contains("'passlane --vault work hwkey remove'"),
+            "{message}"
+        );
+        assert!(rig.terminal().shown().is_empty());
+        assert!(rig.pending().is_empty());
+        assert!(rig.log_lines().is_empty());
+        assert_eq!(rig.agent().takes(), 0);
     }
 
     /// A save's answer is never offered: it belongs to the save that

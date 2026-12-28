@@ -778,7 +778,8 @@ fn open_inner(
         &envelope.aad(),
         &envelope.ct,
     )?);
-    let body: Body = serde_json::from_slice(&plaintext)?;
+    let body: Body = serde_json::from_slice(&plaintext)
+        .map_err(|e| crate::message::unknown_operation(&plaintext).unwrap_or(Error::Json(e)))?;
     if body.message_type() as u8 != envelope.header.t {
         return Err(Error::MessageTypeMismatch(body.message_type()));
     }
