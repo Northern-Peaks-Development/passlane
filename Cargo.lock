@@ -2889,6 +2889,7 @@ dependencies = [
  "crossterm 0.25.0",
  "csv",
  "ctrlc",
+ "dbus-secret-service",
  "dirs",
  "env_logger",
  "erased-serde",

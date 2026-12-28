@@ -97,6 +97,12 @@ sha2 = "0.10"
 # ctrlc's `termination` feature and cargo builds one ctrlc for both, so a
 # ctrlc handler here would take SIGTERM and SIGHUP too. signal-hook is
 # already in the tree (crossterm uses it).
+# keyring's Secret Service client, named here only for its error type:
+# the keychain module reads it to tell "there is no Secret Service" from
+# a Secret Service that failed. The same crate instance keyring uses.
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))'.dependencies]
+dbus-secret-service = "4.2"
+
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.3"
 

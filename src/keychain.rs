@@ -47,16 +47,49 @@ fn keyring_error(e: keyring::Error) -> Error {
 
 /// Whether `error` says that there is no store to talk to, as opposed to
 /// a store that refused or failed. Only the Secret Service can be
-/// missing at run time: no session bus, or nothing on the bus that
-/// provides `org.freedesktop.secrets`, is a platform failure of the
-/// connection. A locked collection or a dismissed unlock prompt is
-/// `NoStorageAccess` and stays an error: the store is there.
+/// missing at run time, and it is missing in two ways: there is no
+/// session bus to reach it on, or nothing on the bus provides
+/// `org.freedesktop.secrets`. Every other failure — a daemon that
+/// crashed or did not reply, a bus that refused the call, a locked
+/// collection, a dismissed unlock prompt — is a store that is there, and
+/// stays the error it is.
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
 fn store_is_missing(error: &keyring::Error) -> bool {
-    store_is_missing_on(STORE_MAY_BE_ABSENT, error)
+    use dbus_secret_service::Error as SecretService;
+    let keyring::Error::PlatformFailure(cause) = error else {
+        return false;
+    };
+    match cause.downcast_ref::<SecretService>() {
+        Some(SecretService::Unavailable) => true,
+        Some(SecretService::Dbus(bus)) => bus_error_means_no_service(bus.name()),
+        _ => false,
+    }
 }
 
-fn store_is_missing_on(store_may_be_absent: bool, error: &keyring::Error) -> bool {
-    store_may_be_absent && matches!(error, keyring::Error::PlatformFailure(_))
+#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")))]
+fn store_is_missing(_error: &keyring::Error) -> bool {
+    false
+}
+
+/// The D-Bus errors of "no session bus" and of "no such service on the
+/// bus", by name.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")),
+    allow(dead_code)
+)]
+fn bus_error_means_no_service(name: Option<&str>) -> bool {
+    const PREFIX: &str = "org.freedesktop.DBus.Error.";
+    let Some(name) = name.and_then(|name| name.strip_prefix(PREFIX)) else {
+        return false;
+    };
+    matches!(
+        name,
+        // No session bus: no address and no way to start one, or an
+        // address nobody listens on.
+        "NotSupported" | "NoServer" | "FileNotFound"
+        // A bus, and nothing on it that provides the Secret Service.
+        | "ServiceUnknown" | "NameHasNoOwner" | "Spawn.ServiceNotFound"
+    )
 }
 
 fn entry(vault: &str) -> Result<Entry, Error> {
@@ -95,6 +128,12 @@ impl SaveError {
 /// Whether a password stored now is still there for the next command.
 /// Asks the store for an entry that does not exist: no write, and on
 /// macOS and Windows no question at all.
+///
+/// Without a terminal the question is given [`PROBE_TIMEOUT`]: a Secret
+/// Service that is waiting for someone to answer a prompt must not hold
+/// up a command nobody is watching. One that has not answered by then is
+/// there — a missing one fails at once — so the answer is yes, and the
+/// read or write that follows reports what it runs into.
 pub fn is_available() -> bool {
     if !STORE_IN_THIS_BUILD {
         return false;
@@ -102,6 +141,17 @@ pub fn is_available() -> bool {
     if !STORE_MAY_BE_ABSENT {
         return true;
     }
+    if crate::actions::at_a_terminal() {
+        probe_finds_a_store()
+    } else {
+        answer_within(PROBE_TIMEOUT, probe_finds_a_store).unwrap_or(true)
+    }
+}
+
+/// How long [`is_available`] waits for the store without a terminal.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn probe_finds_a_store() -> bool {
     let probe = match Entry::new(SERVICE_NAME, "passlane-availability-probe") {
         Ok(entry) => entry,
         Err(_) => return false,
@@ -291,18 +341,48 @@ mod tests {
     }
 
     #[test]
-    fn only_a_store_that_can_be_absent_is_reported_missing() {
-        // Linux and the BSDs: no session bus, or no Secret Service on it.
-        assert!(store_is_missing_on(true, &platform_failure()));
-        // A locked collection or a dismissed prompt: the store is there.
-        assert!(!store_is_missing_on(
-            true,
-            &keyring::Error::NoStorageAccess("locked".into())
-        ));
-        assert!(!store_is_missing_on(true, &keyring::Error::NoEntry));
-        // macOS and Windows always have their store: a failure there is
-        // a failure, never "no keychain".
-        assert!(!store_is_missing_on(false, &platform_failure()));
+    fn only_a_missing_bus_or_service_means_no_keychain() {
+        let named = |name: &str| {
+            bus_error_means_no_service(Some(&format!("org.freedesktop.DBus.Error.{name}")))
+        };
+        // No session bus (what a container gives), or an address nobody
+        // listens on.
+        assert!(named("NotSupported"));
+        assert!(named("NoServer"));
+        assert!(named("FileNotFound"));
+        // A bus without a Secret Service.
+        assert!(named("ServiceUnknown"));
+        assert!(named("NameHasNoOwner"));
+        assert!(named("Spawn.ServiceNotFound"));
+        // A service that is there and failed is a failure.
+        for failure in ["NoReply", "Timeout", "AccessDenied", "Disconnected", "Failed"] {
+            assert!(!named(failure), "{failure}");
+        }
+        assert!(!bus_error_means_no_service(Some("org.freedesktop.Secret.Error.IsLocked")));
+        assert!(!bus_error_means_no_service(Some("ServiceUnknown")));
+        assert!(!bus_error_means_no_service(None));
+    }
+
+    /// A platform failure that is not one of the Secret Service's "not
+    /// there" errors is never "no keychain" — on macOS and Windows no
+    /// failure is.
+    #[test]
+    fn a_store_that_failed_is_not_a_missing_store() {
+        assert!(!store_is_missing(&platform_failure()));
+        assert!(!store_is_missing(&keyring::Error::NoStorageAccess(
+            "locked".into()
+        )));
+        assert!(!store_is_missing(&keyring::Error::NoEntry));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+    #[test]
+    fn the_secret_services_own_errors_are_read_from_the_platform_failure() {
+        use dbus_secret_service::Error as SecretService;
+        let failure = |cause: SecretService| keyring::Error::PlatformFailure(Box::new(cause));
+        assert!(store_is_missing(&failure(SecretService::Unavailable)));
+        assert!(!store_is_missing(&failure(SecretService::Parse)));
+        assert!(!store_is_missing(&failure(SecretService::Locked)));
     }
 
     #[test]
