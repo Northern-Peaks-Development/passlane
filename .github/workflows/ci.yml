@@ -42,7 +42,7 @@ jobs:
     # The Windows build keeps master passwords and the approval identity
     # in Credential Manager (passlane#156). Nothing else builds the
     # workspace on Windows, and the store cannot run in a container: the
-    # real-store tests use the runner's Credential Manager, and so does
+    # two real-store tests use the runner's Credential Manager, and so does
     # the CLI check of `lock` (docs/features/keychain.md).
     #
     # The whole suite runs here too (passlane#161). --no-fail-fast: a

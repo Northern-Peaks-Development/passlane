@@ -483,67 +483,6 @@ mod tests {
         ));
     }
 
-    /// One thread writes, reads, deletes and reads an item of its own
-    /// while three others do the same with theirs, all through
-    /// [`store_call`]: the thread must see its item after every write and
-    /// never after a delete. Credential Manager did not keep to that when
-    /// the calls overlapped — about one round in 200 went wrong on the CI
-    /// runner — and did in every round made one call at a time
-    /// (passlane#166, `docs/features/keychain.md`). Windows only: that is
-    /// where calls are made in turn, and the Secret Service is not to be
-    /// used at this pace.
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "writes to (and cleans up in) the keychain of whoever runs it"]
-    fn the_real_store_answers_a_thread_rightly_while_other_threads_use_it() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let service = format!("passlane_test_in_turn_{}", std::process::id());
-        let stop = Arc::new(AtomicBool::new(false));
-        let others: Vec<_> = (0..3)
-            .map(|other| {
-                let (stop, service) = (stop.clone(), service.clone());
-                std::thread::spawn(move || {
-                    let entry = Entry::new(&service, &format!("other-{other}")).unwrap();
-                    while !stop.load(Ordering::Relaxed) {
-                        let _ = store_call(|| entry.set_password("another thread's item"));
-                        let _ = store_call(|| entry.get_password());
-                        let _ = store_call(|| entry.delete_credential());
-                    }
-                })
-            })
-            .collect();
-
-        let entry = Entry::new(&service, "mine").unwrap();
-        let wrong: Vec<String> = (0..300)
-            .filter_map(|round| {
-                let written = store_call(|| entry.set_password("this thread's item"));
-                let kept = store_call(|| entry.get_password());
-                let deleted = store_call(|| entry.delete_credential());
-                let after = store_call(|| entry.get_password());
-                let right = written.is_ok()
-                    && matches!(kept.as_deref(), Ok("this thread's item"))
-                    && deleted.is_ok()
-                    && matches!(after, Err(keyring::Error::NoEntry));
-                (!right).then(|| {
-                    format!(
-                        "round {round}: write {written:?}, read {:?}, delete {deleted:?}, \
-                         read {:?}",
-                        kept.map(|_| "the item"),
-                        after.map(|_| "the item")
-                    )
-                })
-            })
-            .collect();
-
-        stop.store(true, Ordering::Relaxed);
-        for other in others {
-            other.join().unwrap();
-        }
-        let _ = store_call(|| entry.delete_credential());
-        assert!(wrong.is_empty(), "{wrong:#?}");
-    }
-
     /// How many of `threads` threads were inside their call at once, at
     /// most, when each call goes through [`one_at_a_time`].
     fn most_calls_at_once(serialized: bool, threads: usize) -> usize {

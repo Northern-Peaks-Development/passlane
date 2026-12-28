@@ -104,8 +104,8 @@ CI runs `run.sh` on every push (the `linux-keychain` job).
 
 Credential Manager cannot run in a container on a Mac or Linux host,
 so Windows is covered by CI: the `windows` job builds the workspace on
-`windows-latest`, runs the whole test suite, and runs the real-store
-tests against the runner's Credential Manager.
+`windows-latest`, runs the whole test suite, and runs the two
+real-store tests against the runner's Credential Manager.
 
 ```bash
 cargo test --bin passlane the_real_ -- --ignored
@@ -113,8 +113,7 @@ cargo test --bin passlane the_real_ -- --ignored
 
 That command works on any system with a keychain. It writes items
 under names of its own (`passlane-test-<uuid>`,
-`passlane_test_identity_<pid>`, and on Windows
-`passlane_test_in_turn_<pid>`) and removes them at the end.
+`passlane_test_identity_<pid>`) and removes them at the end.
 
 ### One call at a time
 
@@ -139,9 +138,11 @@ So every call passlane makes to the store goes through
 `keychain::store_call`, which on Windows lets one call in at a time
 (1500 parallel runs of the two tests passed with it). On macOS and
 Linux the calls are not serialized: a Keychain read may be waiting on a
-permission dialog, and must not hold up the calls after it. The third
-real-store test, Windows only, repeats the measurement: one thread's
-300 rounds among three other threads.
+permission dialog, and must not hold up the calls after it. The two
+real-store tests run in parallel in CI, as they did when they failed.
+There is no test that keeps several threads in the store for longer:
+such a test waits on Credential Manager itself (see the end of this
+section) and holds up the tests beside it.
 
 `passlane lock` followed at once by another command is two processes,
 and was measured as such: an item deleted by one new process was never
