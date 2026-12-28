@@ -104,8 +104,10 @@ CI runs `run.sh` on every push (the `linux-keychain` job).
 
 Credential Manager cannot run in a container on a Mac or Linux host,
 so Windows is covered by CI: the `windows` job builds the workspace on
-`windows-latest`, runs the tests, and runs the two real-store tests
-against the runner's Credential Manager:
+`windows-latest`, runs the keychain and approval-identity unit tests,
+and runs the two real-store tests against the runner's Credential
+Manager. (The rest of the test suite does not pass on Windows yet and
+is not part of the job.)
 
 ```bash
 cargo test --bin passlane the_real_ -- --ignored
