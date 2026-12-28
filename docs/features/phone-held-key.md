@@ -275,6 +275,14 @@ needs it:
   approval page labels each response with the request it answers and
   expires it visually once that request lapses, so the current response
   is always identifiable on both ends.
+  An approval that ends without an answer — such a response, one that
+  does not verify, a denied or expired request, an empty paste — **ends
+  the command** with its own message and exit code 1 (passlane#146). It
+  says nothing about the master password, whichever source it came from
+  (the session agent, the keychain, the prompt): the password is not
+  asked for again and no second request is made. Run the command again
+  to ask again. A denied approval reads `The approval was denied:
+  <reason>`.
 - **Anywhere else** (`passlane approve --response` from another shell,
   an agent relaying over chat) — for a request made without a terminal,
   whose response key the session agent keeps: the answer is held **in memory by the

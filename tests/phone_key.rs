@@ -977,7 +977,7 @@ fn a_denied_enrollment_leaves_the_vault_unchanged() {
     assert!(!done.status.success(), "a denied enrollment must not succeed");
     let stderr = String::from_utf8_lossy(&done.stderr);
     assert!(
-        stderr.contains("refused by the approver"),
+        stderr.contains("The approval was denied: "),
         "the waiting command is told it was refused: {stderr}"
     );
     assert_eq!(
@@ -1102,7 +1102,7 @@ fn a_denied_save_waits_it_out_and_changes_nothing() {
     // The waiting command is told it was refused (the reason itself was
     // shown by the `approve --response` that recorded it).
     assert!(
-        String::from_utf8_lossy(&done.stderr).contains("refused by the approver"),
+        String::from_utf8_lossy(&done.stderr).contains("The approval was denied: "),
         "{}",
         String::from_utf8_lossy(&done.stderr)
     );

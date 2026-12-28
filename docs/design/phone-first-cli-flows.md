@@ -166,6 +166,28 @@ of the phone transport.
 The messages that guide a wrong paste (a recovery secret or a request link pasted at the prompt)
 keep their meaning and are reworded to the terms in section 2.
 
+An approval that ends without an answer ends the command there (passlane#146), with the approval's
+own message as the whole error and exit code 1, wherever the master password came from (the session
+agent, the keychain, the prompt). Nothing is said about the password, it is not asked for again, and
+no second request is made:
+
+| How it ended | The error |
+|---|---|
+| A response to another request was pasted | `That approval response answers request c5ecffce… (already approved and used); this prompt waits for request da0c18b4… (open vault 'work'). It was not used, and nothing was spent. Run the command again.` |
+| The response did not verify | `The approval response was not accepted: …` |
+| Denied on the phone | `The approval was denied: <reason>` (it read `refused by the approver: <reason>`) |
+| Expired | `The approval for open vault 'work' expired at 08:03. Run the command again.` |
+| Empty paste | `The approval was cancelled: nothing was pasted.` |
+
+Before, a master password from the keychain was followed by `Warning: the master password stored for
+vault 'work' could not be used (<the error above>); asking for it instead.`, the password prompt and
+a second approval block. That warning is now only for a stored password that could not be read or
+that the vault refused. In the second case, and in the `Incorrect key` error of a typed password, a
+sentence says that the password may still be right, since a KeePass file does not say which part of
+its key was refused: `… vault 'work' may need a second factor that is not recorded for it on this
+computer (a keyfile, a hardware key or a phone-held key that was set up on another computer).` Only
+the kinds of factor that the vault's registry entry does not record are named.
+
 ## 4. The web-page path
 
 ### Options

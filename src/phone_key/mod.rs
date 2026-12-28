@@ -110,7 +110,7 @@ pub(crate) enum ResponseError {
 impl std::fmt::Display for ResponseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Denied(reason) => write!(f, "refused by the approver: {reason}"),
+            Self::Denied(reason) => write!(f, "The approval was denied: {reason}"),
             Self::Unavailable(reason) => write!(f, "{reason}"),
         }
     }
@@ -207,27 +207,29 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-// Whether the link transport, on this thread, put a request out and
-// then refused with the guidance for it: there is no terminal to take
-// the answer at, so the person approves elsewhere and runs the command
-// again (passlane#120). keepass-ng hands the unlock chain only the
-// refusal's text; this tells the chain that the factors it tried were
-// not wrong — an approval is pending — so it stops there, and neither
-// blames those factors nor asks the phone again with the next source's.
+// Whether the approval step of this thread's last open or save ended
+// without an answer: a response for another request, one that did not
+// verify, a denied or expired request, a cancelled paste, or — without a
+// terminal — a request that is out with the guidance for it as the error
+// (passlane#120, passlane#146). keepass-ng hands the unlock chain only the
+// refusal's text, which looks like any other failed open; this tells the
+// chain that the master password it tried was not shown to be wrong, so
+// it stops there with that text as the whole error — it neither blames
+// the password's source nor asks the phone again with the next source's.
 thread_local! {
-    static APPROVAL_LEFT_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static APPROVAL_UNANSWERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Record that this thread's open ended with a request out and the
-/// guidance for it as its error.
-pub(crate) fn note_approval_left_pending() {
-    APPROVAL_LEFT_PENDING.with(|flag| flag.set(true));
+/// Record that the approval step on this thread ended without an answer.
+/// The responder does this for every refusal; nothing else needs to.
+pub(crate) fn note_approval_unanswered() {
+    APPROVAL_UNANSWERED.with(|flag| flag.set(true));
 }
 
-/// Whether the open that just failed on this thread left an approval
-/// pending. Reading clears it: it describes one open.
-pub(crate) fn take_approval_left_pending() -> bool {
-    APPROVAL_LEFT_PENDING.with(|flag| flag.replace(false))
+/// Whether the open that just failed on this thread failed in its
+/// approval step. Reading clears it: it describes one open.
+pub(crate) fn take_approval_unanswered() -> bool {
+    APPROVAL_UNANSWERED.with(|flag| flag.replace(false))
 }
 
 /// Take the answer that last opened a phone-gated vault on this thread.
@@ -468,7 +470,14 @@ struct PhoneResponder {
 }
 
 impl PhoneResponder {
+    /// The answer to keepass-ng's challenge. Every way this ends without
+    /// one is marked for the unlock chain (see [`take_approval_unanswered`]).
     fn respond(&self, seed: &[u8]) -> Result<Vec<u8>, ChallengeResponseKeyError> {
+        self.answer(seed)
+            .inspect_err(|_| note_approval_unanswered())
+    }
+
+    fn answer(&self, seed: &[u8]) -> Result<Vec<u8>, ChallengeResponseKeyError> {
         let challenge: [u8; CHALLENGE_LEN] = seed.try_into().map_err(|_| {
             ChallengeResponseKeyError::External(format!(
                 "the vault's challenge is {} bytes, not {CHALLENGE_LEN}",
@@ -779,10 +788,18 @@ pub(crate) mod tests {
         let key = open_key(&config, phone.clone()).unwrap();
         let err = open_failure(vault_path, Some(&key));
         assert!(
-            err.contains("refused by the approver: not from this device"),
+            err.contains("The approval was denied: not from this device"),
             "{}",
             err
         );
+
+        // The unlock chain is told that the approval step, not the
+        // vault's key, ended this open (passlane#146). Reading clears it.
+        assert!(take_approval_unanswered());
+        assert!(!take_approval_unanswered());
+        // An open that the vault itself refuses leaves no such mark.
+        assert!(open_failure(vault_path, None).contains("Incorrect key"));
+        assert!(!take_approval_unanswered());
 
         // A refused save leaves the file as it was.
         let mut vault = {
@@ -932,7 +949,7 @@ pub(crate) mod tests {
         assert_eq!(action_name(RequestKind::Save, "work"), "save vault 'work'");
         assert_eq!(
             ResponseError::Denied("no".into()).to_string(),
-            "refused by the approver: no"
+            "The approval was denied: no"
         );
         assert_eq!(
             ResponseError::Unavailable("nowhere".into()).to_string(),

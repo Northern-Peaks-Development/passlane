@@ -1387,7 +1387,7 @@ mod tests {
             panic!("a refused ceremony enrolls nothing");
         };
         assert!(
-            reason.message.contains("refused by the approver: not now"),
+            reason.message.contains("The approval was denied: not now"),
             "{}",
             reason.message
         );
@@ -2803,7 +2803,7 @@ mod tests {
         assert_eq!(log[6], "second factor (file written: true)");
         assert_eq!(log[7], "phone for work");
         assert!(
-            log[8].contains("refused by the approver: not now"),
+            log[8].contains("The approval was denied: not now"),
             "{log:?}"
         );
         assert_eq!(log[9], format!("note {NEW_FACTOR_AGAIN}"));
