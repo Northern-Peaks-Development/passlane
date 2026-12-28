@@ -27,6 +27,13 @@ const MAX_NAME_CHARS: usize = 64;
 /// lists its paired computers with.
 const SHORT_KEY_ID_CHARS: usize = 8;
 
+/// Whether a character cannot be part of a name, which is one line: a
+/// control character, or one of the two separators Unicode has for
+/// lines and paragraphs (they are not control characters).
+fn breaks_the_line(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
 /// A name a person chose for this computer (`--name`), trimmed — or why
 /// it cannot be one.
 pub fn valid_name(name: &str) -> Result<String, String> {
@@ -34,7 +41,7 @@ pub fn valid_name(name: &str) -> Result<String, String> {
     if name.is_empty() {
         return Err("the name cannot be empty".into());
     }
-    if name.chars().any(char::is_control) {
+    if name.chars().any(breaks_the_line) {
         return Err("the name cannot contain line breaks or other control characters".into());
     }
     if name.chars().count() > MAX_NAME_CHARS {
@@ -49,7 +56,7 @@ pub fn valid_name(name: &str) -> Result<String, String> {
 /// line of at most [`MAX_NAME_CHARS`] characters; `None` when nothing is
 /// left of it.
 fn tidy(text: &str) -> Option<String> {
-    let printable: String = text.chars().filter(|c| !c.is_control()).collect();
+    let printable: String = text.chars().filter(|c| !breaks_the_line(*c)).collect();
     let short: String = printable.trim().chars().take(MAX_NAME_CHARS).collect();
     let short = short.trim_end();
     (!short.is_empty()).then(|| short.to_string())
@@ -295,6 +302,10 @@ mod tests {
     fn a_name_from_the_variable_is_made_one_line() {
         let names = SystemNames::default;
         assert_eq!(resolve(None, Some(" Work\tlaptop\n"), names), "Worklaptop");
+        assert_eq!(
+            resolve(None, Some("Work\u{2028}laptop\u{2029}"), names),
+            "Worklaptop"
+        );
         let long = resolve(None, Some(&"y".repeat(100)), names);
         assert_eq!(long.chars().count(), MAX_NAME_CHARS);
     }
@@ -304,6 +315,11 @@ mod tests {
         assert_eq!(valid_name("  Study iMac ").unwrap(), "Study iMac");
         assert!(valid_name("   ").unwrap_err().contains("empty"));
         assert!(valid_name("a\nb").unwrap_err().contains("control"));
+        // Unicode's own line and paragraph separators break a line too.
+        for separator in ['\u{2028}', '\u{2029}'] {
+            let name = format!("Study{separator}iMac");
+            assert!(valid_name(&name).unwrap_err().contains("line breaks"));
+        }
         assert!(valid_name(&"n".repeat(MAX_NAME_CHARS)).is_ok());
         assert!(
             valid_name(&"n".repeat(MAX_NAME_CHARS + 1))
