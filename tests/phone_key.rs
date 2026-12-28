@@ -948,7 +948,11 @@ fn opening_without_a_terminal_is_approved_remotely_and_used_once() {
 
     // The re-run opens the vault and lists (an empty vault).
     world.run_ok(&["list"]);
-    assert_eq!(world.decisions_of(&asked), ["approved"], "the re-run adds none");
+    assert_eq!(
+        world.decisions_of(&asked),
+        ["approved"],
+        "the re-run adds none"
+    );
 
     // A single-use answer: presenting a fresh response for the same
     // request is refused — the request is already answered, and the
@@ -969,7 +973,11 @@ fn opening_without_a_terminal_is_approved_remotely_and_used_once() {
     let unanswered = world.last_request_id();
     assert_ne!(unanswered, asked);
     assert_eq!(world.decisions_of(&unanswered), Vec::<String>::new());
-    assert_eq!(world.decisions_of(&asked), ["approved"], "a refused replay adds none");
+    assert_eq!(
+        world.decisions_of(&asked),
+        ["approved"],
+        "a refused replay adds none"
+    );
 }
 
 #[test]

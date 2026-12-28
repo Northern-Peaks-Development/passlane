@@ -822,8 +822,8 @@ pub(crate) fn run_setup(
             }
             // Without a keychain there is nothing to ask: the summary
             // says once that the password is not stored.
-            let password_stored = !no_keychain
-                && env.ask_store_password(&command_for(&name, active, "unlock"));
+            let password_stored =
+                !no_keychain && env.ask_store_password(&command_for(&name, active, "unlock"));
             if password_stored {
                 env.store_master_password(&name, &password)?;
             }

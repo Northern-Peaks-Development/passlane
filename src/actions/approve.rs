@@ -288,12 +288,7 @@ impl Action for ApproveAction {
                         rid_short(&rid)
                     ));
                 }
-                log.log_challenge_decision(
-                    &rid,
-                    &vault,
-                    verified.kind.label(),
-                    Decision::Approved,
-                );
+                log.log_challenge_decision(&rid, &vault, verified.kind.label(), Decision::Approved);
                 Ok(approved_message(verified.kind, &vault, &rid))
             }
             ApproveOutcome::Denied {
@@ -312,12 +307,7 @@ impl Action for ApproveAction {
                         rid_short(&rid)
                     )));
                 }
-                log.log_challenge_decision(
-                    &rid,
-                    &vault,
-                    verified.kind.label(),
-                    Decision::Denied,
-                );
+                log.log_challenge_decision(&rid, &vault, verified.kind.label(), Decision::Denied);
                 let why = reason.map(|r| format!(" Reason: {r}.")).unwrap_or_default();
                 Err(Error::new(&denied_message(
                     verified.kind,
