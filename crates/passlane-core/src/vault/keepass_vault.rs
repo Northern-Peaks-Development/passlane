@@ -559,8 +559,8 @@ impl KeepassVault {
         let mut db = Database::new(DatabaseConfig::default());
         db.meta.database_name = Some("Passlane database".to_string());
         // As on every open: a delete removes the entry. With the recycle
-        // bin on, a vault deleted from in the process that created it
-        // would keep listing the entry, from the bin.
+        // bin on, an entry deleted in the process that created the vault
+        // would still be listed, from the bin.
         db.set_recycle_bin_enabled(false);
 
         if let Some(keyfile_path) = keyfile {
