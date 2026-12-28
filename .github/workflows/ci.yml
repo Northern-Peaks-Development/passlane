@@ -55,6 +55,35 @@ jobs:
       - run: cargo build --locked --workspace --all-targets
       - run: cargo test --locked --workspace --no-fail-fast
       - run: cargo test --locked --bin passlane the_real_ -- --ignored
+      # TEMPORARY (passlane#166), removed before review.
+      - name: probe166 in process
+        if: always()
+        run: cargo test --locked --bin passlane probe166_a -- --ignored --nocapture
+      - name: probe166 across processes
+        if: always()
+        run: cargo test --locked --bin passlane probe166_b -- --ignored --nocapture
+      - name: probe166 the two real tests, 400 times
+        if: always()
+        shell: bash
+        run: |
+          fails=0
+          for i in $(seq 400); do
+            if ! cargo test --locked --bin passlane the_real_ -- --ignored > out.txt 2>&1; then
+              fails=$((fails+1)); echo "--- run $i failed"; grep -v "^$" out.txt | tail -25
+            fi
+          done
+          echo "PROBE166 the_real_ x400: failures=$fails"
+      - name: probe166 the identity test alone, 400 times
+        if: always()
+        shell: bash
+        run: |
+          fails=0
+          for i in $(seq 400); do
+            if ! cargo test --locked --bin passlane the_real_keychain -- --ignored > out.txt 2>&1; then
+              fails=$((fails+1)); echo "--- run $i failed"; grep -v "^$" out.txt | tail -25
+            fi
+          done
+          echo "PROBE166 the_real_keychain alone x400: failures=$fails"
 
   linux-keychain:
     # The real CLI on Linux with and without a Secret Service
