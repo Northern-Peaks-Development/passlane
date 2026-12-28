@@ -298,6 +298,14 @@ SIM="$PWD/target/debug/examples/sim-app"; AG="$PWD/target/debug/passlane-agent" 
   vault is added, `Vault '<name>' now needs your phone 'simulator' to open and save.`
   after `hwkey add --phone`, `The approval was cancelled: nothing was pasted.` after an
   empty paste.
+- `hwkey remove` (any kind of key) is refused without a terminal and asks
+  `Remove the hardware key from vault '<name>'? (y/N)` (or `… the phone-held key …`) under
+  the pty: `expect` that question and send `y`. With no YubiKey, the removal that can be
+  run to its end is `hwkey remove --secret` on a vault created with a virtual key: after
+  the question, `expect "Enter the backed-up"` and send the 40 hex characters. A session
+  (`unlock --session`) that holds the key factor does not answer for it. The result is
+  `Second factor removed from vault '<name>'.` and a `key_removed` line in
+  `approvals.log`.
 - **An approval that fails ends the command** (exit code 1, one approval block, no
   password prompt after it): `That approval response answers request …` for a response
   to an earlier request (keep the response of a successful run and paste it again),

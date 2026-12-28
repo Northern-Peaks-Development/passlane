@@ -526,7 +526,9 @@ copy of the key: remove it there too (Phone Key).
 - **Denied on the phone**, the command ends with `The approval was
   denied: <reason>` and the vault keeps its key.
 - **The approval log** has the removal under its own name: the `request`
-  and `decision` lines carry `"field":"remove_key"`.
+  and `decision` lines carry `"field":"remove_key"`, and a `key_removed`
+  line follows once the vault is saved without the key (also for a
+  removal with the recovery sheet, where `by` is `recovery_secret`).
 - The app keeps its copy of the key until it is removed there; it opens
   nothing once the vault is saved without it.
 - A phone with a version of the app from before this operation answers

@@ -275,6 +275,10 @@ If the key is lost, recover using the backed-up slot secret printed by ykman:
 passlane hwkey remove --secret
 ```
 
+Both run at a terminal and ask `Remove the hardware key from vault '…'? (y/N)` first; the default is No. The key is
+touched, or the secret typed, for the removal itself, also while a session (`unlock --session`) holds the vault open.
+The removal is recorded in `~/.passlane/approvals.log` as a `key_removed` event.
+
 The secret is pasted or typed at a prompt that does not show it; spaces and line breaks in it are ignored, so a secret
 copied as two lines is pasted as it is (macOS and Linux; on Windows, paste it as one line).
 
