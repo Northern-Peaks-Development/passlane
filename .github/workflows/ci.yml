@@ -58,32 +58,48 @@ jobs:
       # TEMPORARY (passlane#166), removed before review.
       - name: probe166 in process
         if: always()
+        timeout-minutes: 6
         run: cargo test --locked --bin passlane probe166_a -- --ignored --nocapture
       - name: probe166 across processes
         if: always()
+        timeout-minutes: 6
         run: cargo test --locked --bin passlane probe166_b -- --ignored --nocapture
-      - name: probe166 the two real tests, 400 times
+      - name: probe166 the two real tests, 150 times
         if: always()
+        timeout-minutes: 10
         shell: bash
         run: |
+          exe=$(ls -t target/debug/deps/passlane-*.exe | head -1)
+          echo "test binary: $exe"
           fails=0
-          for i in $(seq 400); do
-            if ! cargo test --locked --bin passlane the_real_ -- --ignored > out.txt 2>&1; then
-              fails=$((fails+1)); echo "--- run $i failed"; grep -v "^$" out.txt | tail -25
+          for i in $(seq 150); do
+            code=0; timeout 60 "$exe" the_real_ --ignored > out.txt 2>&1 || code=$?
+            if [ $code != 0 ]; then
+              fails=$((fails+1)); echo "--- run $i failed (exit $code)"; grep -v "^$" out.txt | tail -25
             fi
+            if [ $((i % 25)) = 0 ]; then echo "run $i, failures so far: $fails"; fi
           done
-          echo "PROBE166 the_real_ x400: failures=$fails"
-      - name: probe166 the identity test alone, 400 times
+          echo "PROBE166 the two real tests x150: failures=$fails"
+      - name: probe166 the identity test alone, 150 times
         if: always()
+        timeout-minutes: 10
         shell: bash
         run: |
+          exe=$(ls -t target/debug/deps/passlane-*.exe | head -1)
+          echo "test binary: $exe"
           fails=0
-          for i in $(seq 400); do
-            if ! cargo test --locked --bin passlane the_real_keychain -- --ignored > out.txt 2>&1; then
-              fails=$((fails+1)); echo "--- run $i failed"; grep -v "^$" out.txt | tail -25
+          for i in $(seq 150); do
+            code=0; timeout 60 "$exe" the_real_keychain --ignored > out.txt 2>&1 || code=$?
+            if [ $code != 0 ]; then
+              fails=$((fails+1)); echo "--- run $i failed (exit $code)"; grep -v "^$" out.txt | tail -25
             fi
+            if [ $((i % 25)) = 0 ]; then echo "run $i, failures so far: $fails"; fi
           done
-          echo "PROBE166 the_real_keychain alone x400: failures=$fails"
+          echo "PROBE166 the identity test alone x150: failures=$fails"
+      - name: probe166 in process, with other threads using the store
+        if: always()
+        timeout-minutes: 6
+        run: cargo test --locked --bin passlane probe166_c -- --ignored --nocapture
 
   linux-keychain:
     # The real CLI on Linux with and without a Secret Service

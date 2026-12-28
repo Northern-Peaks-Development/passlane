@@ -4,6 +4,48 @@
 use keyring::Entry;
 use std::time::{Duration, Instant};
 
+/// What the probe is doing right now, for the watchdog.
+static PHASE: std::sync::Mutex<(String, Option<Instant>)> =
+    std::sync::Mutex::new((String::new(), None));
+static SLOWEST_CALL_MICROS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Run one store call, known to the watchdog while it runs.
+fn call<T>(what: &str, f: impl FnOnce() -> T) -> T {
+    *PHASE.lock().unwrap() = (what.to_string(), Some(Instant::now()));
+    let started = Instant::now();
+    let out = f();
+    let took = started.elapsed();
+    SLOWEST_CALL_MICROS.fetch_max(
+        took.as_micros() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    if took > Duration::from_secs(1) {
+        println!("    SLOW CALL: {what} took {took:?}");
+    }
+    PHASE.lock().unwrap().1 = None;
+    out
+}
+
+/// Ends the process, naming the call, when one store call has not
+/// returned in 20 seconds.
+fn watchdog() {
+    std::thread::spawn(|| {
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let (what, since) = PHASE.lock().unwrap().clone();
+            if let Some(since) = since {
+                if since.elapsed() > Duration::from_secs(20) {
+                    println!(
+                        "PROBE166 BLOCKED CALL: {what} has not returned in {:?}",
+                        since.elapsed()
+                    );
+                    std::process::exit(3);
+                }
+            }
+        }
+    });
+}
+
 fn service() -> String {
     format!("passlane_probe166_{}", std::process::id())
 }
@@ -16,7 +58,7 @@ enum Seen {
 }
 
 fn read(entry: &Entry) -> Seen {
-    match entry.get_password() {
+    match call("read", || entry.get_password()) {
         Ok(_) => Seen::Present,
         Err(keyring::Error::NoEntry) => Seen::Absent,
         Err(e) => {
@@ -75,13 +117,13 @@ fn round(tally: &mut Tally, service: &str, account: &str, threaded: bool) {
         }
     };
     tally.runs += 1;
-    entry.set_password("probe value 166").unwrap();
+    call("write", || entry.set_password("probe value 166")).unwrap();
     match look(&entry) {
         Seen::Present => {}
         Seen::Absent => tally.missing_after_set += 1,
         Seen::Failed => tally.read_failed += 1,
     }
-    match entry.delete_credential() {
+    match call("delete", || entry.delete_credential()) {
         Ok(()) => {}
         Err(keyring::Error::NoEntry) => tally.delete_said_no_entry += 1,
         Err(e) => {
@@ -95,9 +137,14 @@ fn round(tally: &mut Tally, service: &str, account: &str, threaded: bool) {
         Seen::Failed => tally.read_failed += 1,
         Seen::Present => {
             tally.stale_after_delete += 1;
+            if tally.stale_after_delete > 5 {
+                // Counted; only the first few are timed.
+                let _ = entry.delete_credential();
+                return;
+            }
             // How long does the item stay?
             let mut gone = false;
-            while deleted.elapsed() < Duration::from_secs(3) {
+            while deleted.elapsed() < Duration::from_millis(500) {
                 if look(&entry) == Seen::Absent {
                     gone = true;
                     break;
@@ -138,7 +185,16 @@ fn rounds(name: &str, n: u32, threaded: bool, same_account: bool, contention: bo
         })
         .collect();
     let mut tally = Tally::default();
+    let started = Instant::now();
+    println!("PROBE166 {name}: starting");
     for i in 0..n {
+        if started.elapsed() > Duration::from_secs(45) {
+            println!("PROBE166 {name}: out of time after {i} rounds");
+            break;
+        }
+        if i > 0 && i % 100 == 0 {
+            println!("    {name}: {i} rounds in {:?}", started.elapsed());
+        }
         let account = if same_account {
             format!("{name}-same")
         } else {
@@ -151,24 +207,36 @@ fn rounds(name: &str, n: u32, threaded: bool, same_account: bool, contention: bo
         t.join().unwrap();
     }
     tally.report(name);
+    println!(
+        "PROBE166 {name}: took {:?}; slowest store call so far {} us",
+        started.elapsed(),
+        SLOWEST_CALL_MICROS.load(std::sync::atomic::Ordering::Relaxed)
+    );
 }
 
 #[test]
 #[ignore = "temporary probe"]
 fn probe166_a_in_process() {
-    rounds("same-thread/own-account", 5000, false, false, false);
-    rounds("same-thread/same-account", 5000, false, true, false);
-    rounds("new-thread/own-account", 5000, true, false, false);
-    rounds("new-thread/same-account", 5000, true, true, false);
+    watchdog();
+    rounds("same-thread/own-account", 500, false, false, false);
+    rounds("same-thread/same-account", 500, false, true, false);
+    rounds("new-thread/own-account", 500, true, false, false);
+    rounds("new-thread/same-account", 500, true, true, false);
+}
+
+#[test]
+#[ignore = "temporary probe"]
+fn probe166_c_contention() {
+    watchdog();
     rounds(
         "same-thread/own-account/contention",
-        5000,
+        500,
         false,
         false,
         true,
     );
-    rounds("new-thread/own-account/contention", 5000, true, false, true);
-    rounds("new-thread/same-account/contention", 5000, true, true, true);
+    rounds("new-thread/own-account/contention", 500, true, false, true);
+    rounds("new-thread/same-account/contention", 500, true, true, true);
 }
 
 /// Child of the cross-process probe: does what PROBE166_DO says to the
@@ -213,8 +281,9 @@ fn child(what: &str, service: &str, account: &str) -> String {
 #[test]
 #[ignore = "temporary probe"]
 fn probe166_b_across_processes() {
+    watchdog();
     let service = service();
-    let n = 400;
+    let n = 150;
     // Deleted here, read by a child started at once.
     let (mut stale, mut other) = (0, 0);
     let mut spawn = Duration::ZERO;
