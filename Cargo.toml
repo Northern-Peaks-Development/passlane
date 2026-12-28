@@ -47,11 +47,19 @@ passlane-core = { path = "crates/passlane-core", version = "4.0.0", features = [
 # One store per system: the Keychain on macOS, Credential Manager on
 # Windows, the Secret Service (GNOME Keyring, KWallet, KeePassXC) on Linux
 # and the BSDs. keyring's dependencies are target-specific, so each
-# feature only costs anything on its own system. The Secret Service
-# client is the zbus one: pure Rust, so `cargo install` needs no libdbus
-# headers. Without a feature for the target, keyring falls back to a
-# store in the process's memory that forgets everything at exit.
-keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
+# feature only costs anything on its own system. Without a feature for
+# the target, keyring falls back to a store in the process's memory that
+# forgets everything at exit.
+#
+# The Secret Service client is the libdbus one, with libdbus built in
+# (`vendored`): building needs a C compiler and no system package, and
+# the binary starts on a system without libdbus — where it reports that
+# there is no keychain. keyring 3's other client (`async-secret-service`)
+# is built on zbus 4, which has an open advisory (RUSTSEC-2026-0724).
+# zbus is still listed in Cargo.lock, because keyring's `crypto-rust`
+# names it as a weak dependency feature and cargo locks those; it is not
+# compiled, which CI checks (see the audit job in ci.yml).
+keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust", "vendored"] }
 uuid = { version = "1.8.0", features = ["v4", "serde"] }
 percent-encoding = "2.3.1"
 rustyline-derive = "0.10.0"

@@ -15,8 +15,9 @@ kept in the same store.
 A master password is one item per vault: service `passlane_master_pwd`,
 account the vault's name. On Linux the item is in the default
 collection (the login keyring), which the desktop unlocks at login.
-Passlane talks to the Secret Service over D-Bus itself, so building it
-needs no `libdbus` headers.
+Passlane's D-Bus client (libdbus) is built into the binary: building it
+needs a C compiler and no system package, and the binary starts on a
+system that has no libdbus.
 
 ## A system without a keychain
 
@@ -62,10 +63,10 @@ whose default collection is locked and whose unlock prompt was
 dismissed, or a macOS login without a default keychain. `unlock` then
 ends with `The master password of vault 'work' could not be stored in
 the keychain (<reason>). The vault stays locked.`, and a command that
-could not read a stored password warns and asks for it. One exception:
-a GNOME Keyring that has to ask for its password and has no display to
-ask on (an SSH login into a machine with the daemon installed) fails
-the same way a missing service does, and is reported as no keychain.
+could not read a stored password warns and asks for it. A GNOME
+Keyring that has to ask for its password and has no display to ask on
+(an SSH login into a machine with the daemon installed) is this case
+too.
 
 ## Checking it on Linux
 

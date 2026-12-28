@@ -114,4 +114,20 @@ jobs:
           # env_logger and wraps chrono (RUSTSEC-2026-0542); fxhash by
           # inquire (RUSTSEC-2025-0057); proc-macro-error2 by a transitive
           # derive (RUSTSEC-2026-0173). Vulnerabilities stay loud.
-          ignore: RUSTSEC-2026-0543,RUSTSEC-2026-0542,RUSTSEC-2025-0057,RUSTSEC-2026-0173
+          #
+          # RUSTSEC-2026-0724 (zbus 4) is the one vulnerability here, and
+          # it is ignored because zbus is not compiled: it is in
+          # Cargo.lock only as a weak dependency feature of keyring's
+          # `crypto-rust` (the Secret Service client in use is the
+          # libdbus one, see Cargo.toml). The step below fails the day
+          # that stops being true.
+          ignore: RUSTSEC-2026-0543,RUSTSEC-2026-0542,RUSTSEC-2025-0057,RUSTSEC-2026-0173,RUSTSEC-2026-0724
+      - uses: dtolnay/rust-toolchain@stable
+      - name: zbus is in Cargo.lock but in no build
+        run: |
+          used=$(cargo tree --locked --workspace --all-features --target all --prefix none -i zbus 2>/dev/null || true)
+          if [ -n "$used" ]; then
+            echo "zbus is compiled now, so RUSTSEC-2026-0724 applies:"
+            echo "$used"
+            exit 1
+          fi
