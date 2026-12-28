@@ -534,6 +534,15 @@ fn requested_session_secs() -> u32 {
     passlane_approval::policy::Policy::default().max_session_secs as u32
 }
 
+/// `text` as a sentence that another can follow: a full stop is added
+/// unless it already ends in `.`, `!` or `?`.
+fn as_sentence(mut text: String) -> String {
+    if !text.ends_with(['.', '!', '?']) {
+        text.push('.');
+    }
+    text
+}
+
 /// The message that ends the command after one rejected paste
 /// (passlane#72): the verifier's precise reason, and — when the blob is
 /// an envelope at all — that it does answer this command's request even
@@ -547,11 +556,8 @@ fn rejected_paste_message(
     request: &PhoneRequest,
     expected_rid: &str,
 ) -> String {
-    let mut message = format!("The approval response was not accepted: {reason}");
     // The verifier's reasons are not sentences; more sentences follow.
-    if !message.ends_with(['.', '!', '?']) {
-        message.push('.');
-    }
+    let mut message = as_sentence(format!("The approval response was not accepted: {reason}"));
     match answered_request(blob) {
         Some(answered) => {
             message.push_str(&format!(
@@ -1928,6 +1934,20 @@ pub(crate) mod tests {
         let err = rig.ask(Operation::Unlock).unwrap_err();
         assert_eq!(err, ResponseError::Denied("not while I am away".into()));
         assert_eq!(rig.pending()[0].state, RequestState::Denied);
+    }
+
+    #[test]
+    fn a_reason_ends_its_sentence_once() {
+        // passlane#153: a reason gets a full stop before the sentences
+        // that follow it, and one that ends its own sentence gets none.
+        for (reason, sentence) in [
+            ("bad magic", "bad magic."),
+            ("bad magic.", "bad magic."),
+            ("is that a response?", "is that a response?"),
+            ("not a response!", "not a response!"),
+        ] {
+            assert_eq!(as_sentence(reason.to_string()), sentence, "{reason:?}");
+        }
     }
 
     #[test]
