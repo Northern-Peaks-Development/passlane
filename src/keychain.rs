@@ -92,6 +92,109 @@ fn bus_error_means_no_service(name: Option<&str>) -> bool {
     )
 }
 
+/// Whether the store of this build must be used by one thread at a time.
+///
+/// Credential Manager gives wrong answers to calls that overlap in one
+/// process (passlane#166, measured on GitHub's `windows-latest`): with
+/// several threads in the store at once, a thread that used an item of
+/// its own read it back after its delete had succeeded, or did not find
+/// it after its write had succeeded — about one round of write, read,
+/// delete, read in 200. The two real-store tests failed that way when
+/// they ran in parallel (2 runs in 200) and never in turn or alone (600
+/// runs). With one call at a time no round went wrong in 3000 and the
+/// tests passed 1500 parallel runs. Calls of other processes did not
+/// have this effect: an item deleted by one process was never there for
+/// the next (1291 rounds, with a third process using the store all the
+/// while).
+const STORE_TAKES_ONE_CALL_AT_A_TIME: bool = cfg!(target_os = "windows");
+
+/// Make one call to the store. Every use of `keyring` in this program
+/// goes through here, so that calls never overlap where the store cannot
+/// take that ([`STORE_TAKES_ONE_CALL_AT_A_TIME`]); a new call to
+/// `keyring` belongs inside one too.
+///
+/// A call waits for the one before it at most [`TURN_TIMEOUT`] and then
+/// fails, without having reached the store: a read that
+/// [`answer_within`] gave up on is left behind on its thread, and if the
+/// store never answers it, the calls after it must end with an error and
+/// not wait with it.
+///
+/// On the other systems the calls are not held up by each other: a
+/// Keychain read can wait on a permission dialog for as long as nobody
+/// answers it, and that is no reason to fail the calls after it.
+pub(crate) fn store_call<T>(call: impl FnOnce() -> keyring::Result<T>) -> keyring::Result<T> {
+    static TURNS: Turns = Turns::new();
+    one_at_a_time(STORE_TAKES_ONE_CALL_AT_A_TIME, &TURNS, TURN_TIMEOUT, call)
+}
+
+/// How long a call waits for the call before it to come back from the
+/// store. A call to Credential Manager takes milliseconds; the longest
+/// one measured on a store under load took 0.2 seconds.
+const TURN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Whose turn it is in the store: one call's, or nobody's.
+struct Turns {
+    taken: std::sync::Mutex<bool>,
+    given_back: std::sync::Condvar,
+}
+
+/// A turn in the store, given back when the call ends — also when it
+/// panics: it did not leave the store half-used, and the next call goes
+/// ahead.
+struct Turn<'a>(&'a Turns);
+
+impl Turns {
+    const fn new() -> Self {
+        Self {
+            taken: std::sync::Mutex::new(false),
+            given_back: std::sync::Condvar::new(),
+        }
+    }
+
+    /// The turn, or `None` when the call that has it did not give it
+    /// back within `patience`.
+    fn take(&self, patience: Duration) -> Option<Turn<'_>> {
+        let taken = self.taken.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut taken, _) = self
+            .given_back
+            .wait_timeout_while(taken, patience, |taken| *taken)
+            .unwrap_or_else(|e| e.into_inner());
+        if *taken {
+            return None;
+        }
+        *taken = true;
+        Some(Turn(self))
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        *self.0.taken.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.0.given_back.notify_one();
+    }
+}
+
+fn one_at_a_time<T>(
+    serialized: bool,
+    turns: &Turns,
+    patience: Duration,
+    call: impl FnOnce() -> keyring::Result<T>,
+) -> keyring::Result<T> {
+    if !serialized {
+        return call();
+    }
+    let Some(_turn) = turns.take(patience) else {
+        return Err(keyring::Error::PlatformFailure(
+            format!(
+                "an earlier call to the keychain has not returned after {} seconds",
+                patience.as_secs()
+            )
+            .into(),
+        ));
+    };
+    call()
+}
+
 fn entry(vault: &str) -> Result<Entry, Error> {
     Entry::new(SERVICE_NAME, vault).map_err(keyring_error)
 }
@@ -153,7 +256,7 @@ fn probe_finds_a_store() -> bool {
         Ok(entry) => entry,
         Err(_) => return false,
     };
-    match probe.get_password() {
+    match store_call(|| probe.get_password()) {
         Err(error) if store_is_missing(&error) => {
             debug!("No keychain: {error}");
             false
@@ -169,7 +272,7 @@ pub fn store_master_password(vault: &str, pwd: &str) -> Result<(), SaveError> {
         return Err(SaveError::NoKeychain);
     }
     let entry = entry(vault).map_err(SaveError::Failed)?;
-    entry.set_password(pwd).map_err(|error| {
+    store_call(|| entry.set_password(pwd)).map_err(|error| {
         if store_is_missing(&error) {
             debug!("No keychain: {error}");
             SaveError::NoKeychain
@@ -243,7 +346,7 @@ fn read_stored_password(vault: &str) -> PasswordLookup {
         Ok(entry) => entry,
         Err(error) => return PasswordLookup::Failed(error),
     };
-    match entry.get_password() {
+    match store_call(|| entry.get_password()) {
         Ok(password) => PasswordLookup::Found(Zeroizing::new(password)),
         Err(keyring::Error::NoEntry) => PasswordLookup::Absent,
         Err(e) if store_is_missing(&e) => {
@@ -290,7 +393,8 @@ pub fn delete_master_password_if_stored(vault: &str) -> Result<bool, Error> {
     if !STORE_IN_THIS_BUILD {
         return Ok(false);
     }
-    match entry(vault)?.delete_credential() {
+    let entry = entry(vault)?;
+    match store_call(|| entry.delete_credential()) {
         Ok(()) => Ok(true),
         Err(keyring::Error::NoEntry) => Ok(false),
         Err(e) if store_is_missing(&e) => {
@@ -312,17 +416,16 @@ pub(crate) fn migrate_legacy_password(from_service: &str, to_vault: &str) -> Res
         return Ok(false);
     }
     let legacy = Entry::new(from_service, LEGACY_USERNAME).map_err(keyring_error)?;
-    let password = match legacy.get_password() {
+    let password = match store_call(|| legacy.get_password()) {
         Ok(pwd) => pwd,
         Err(keyring::Error::NoEntry) => return Ok(false),
         // No keychain, so no old entry either: nothing to move.
         Err(e) if store_is_missing(&e) => return Ok(false),
         Err(e) => return Err(keyring_error(e)),
     };
-    entry(to_vault)?
-        .set_password(&password)
-        .map_err(keyring_error)?;
-    match legacy.delete_credential() {
+    let moved = entry(to_vault)?;
+    store_call(|| moved.set_password(&password)).map_err(keyring_error)?;
+    match store_call(|| legacy.delete_credential()) {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(true),
         Err(e) => Err(keyring_error(e)),
     }
@@ -440,6 +543,115 @@ mod tests {
             lookup_master_password(&vault, Some(Duration::from_secs(5))),
             PasswordLookup::Absent
         ));
+    }
+
+    /// How many of `threads` threads were inside their call at once, at
+    /// most, when each call goes through [`one_at_a_time`].
+    fn most_calls_at_once(serialized: bool, threads: usize) -> usize {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+        let turns = Arc::new(Turns::new());
+        let inside = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        // Every thread is inside its call before any leaves it, unless
+        // the calls are made one at a time.
+        let all_inside = Arc::new(Barrier::new(threads));
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                let (turns, inside, most, all_inside) = (
+                    turns.clone(),
+                    inside.clone(),
+                    most.clone(),
+                    all_inside.clone(),
+                );
+                std::thread::spawn(move || {
+                    one_at_a_time(serialized, &turns, Duration::from_secs(30), || {
+                        most.fetch_max(inside.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                        if serialized {
+                            std::thread::sleep(Duration::from_millis(20));
+                        } else {
+                            all_inside.wait();
+                        }
+                        inside.fetch_sub(1, Ordering::SeqCst);
+                        Ok(())
+                    })
+                    .unwrap()
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        most.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[test]
+    fn calls_to_a_store_that_takes_one_at_a_time_never_overlap() {
+        assert_eq!(most_calls_at_once(true, 4), 1);
+        // Where the store takes them, calls are not held up by each other
+        // (a Keychain read may be waiting on a dialog).
+        assert_eq!(most_calls_at_once(false, 4), 4);
+    }
+
+    #[test]
+    fn a_call_that_panicked_does_not_close_the_store() {
+        let turns = Turns::new();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            one_at_a_time(
+                true,
+                &turns,
+                Duration::from_secs(30),
+                || -> keyring::Result<()> { panic!("a store call that panics") },
+            )
+        }));
+        assert!(panicked.is_err());
+        let next = one_at_a_time(true, &turns, Duration::from_millis(10), || Ok(42));
+        assert_eq!(next.unwrap(), 42);
+    }
+
+    /// A read that was given up on stays in the store on its thread. The
+    /// call after it fails when its patience runs out — it neither waits
+    /// as long as the store takes nor goes in beside the first.
+    #[test]
+    fn a_call_behind_one_that_does_not_return_fails_instead_of_waiting() {
+        use std::sync::{Arc, mpsc};
+        let turns = Arc::new(Turns::new());
+        let (inside, is_inside) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let stuck = {
+            let turns = turns.clone();
+            std::thread::spawn(move || {
+                one_at_a_time(true, &turns, Duration::from_secs(30), || {
+                    inside.send(()).unwrap();
+                    // The store answers only when the test lets it.
+                    let _ = released.recv();
+                    Ok(())
+                })
+            })
+        };
+        is_inside.recv().unwrap();
+
+        let started = Instant::now();
+        let mut reached_the_store = false;
+        let behind = one_at_a_time(true, &turns, Duration::from_millis(100), || {
+            reached_the_store = true;
+            Ok(())
+        });
+        let error = behind.unwrap_err().to_string();
+        assert!(error.contains("has not returned"), "{error}");
+        assert!(!reached_the_store);
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        // Once the first call is back, the store is open again.
+        release.send(()).unwrap();
+        stuck.join().unwrap().unwrap();
+        assert!(one_at_a_time(true, &turns, Duration::from_millis(100), || Ok(())).is_ok());
+    }
+
+    #[test]
+    fn this_build_serializes_store_calls_on_windows_only() {
+        assert_eq!(STORE_TAKES_ONE_CALL_AT_A_TIME, cfg!(windows));
+        assert_eq!(store_call(|| Ok(7)).unwrap(), 7);
     }
 
     #[test]
