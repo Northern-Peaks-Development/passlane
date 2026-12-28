@@ -151,6 +151,18 @@ the file replaced by its public form; one line on stderr says so, and
 later runs change nothing. If the keychain cannot take them, the
 command stops with the reason and the file is left as it was.
 
+The commands that need the identity, and so make it or move it, are
+the ones that pair, enroll or ask: `passlane approvals pair` and
+`passlane approvals enroll`, which give the other side this
+computer's public keys, and every command that makes an approval
+request, which is signed with the private key — a reveal of an `ask` entry, an open or a save of a vault
+with a phone-held key, the enrollment of such a key. No other command
+moves the keys or asks the keychain for them: `approvals list` reads
+the public keys in the file for its `This computer` line and nothing
+else, and `approvals pending`, `rename` and `remove`, `passlane
+approve` and a command that opens a vault without a request do not
+read the identity at all.
+
 - **A Linux system without a Secret Service** (a server, a container,
   an SSH login without a session bus) has no keychain, so the private
   keys stay in `approval_identity.json`, readable by the owner only
@@ -161,11 +173,14 @@ command stops with the reason and the file is left as it was.
 - **Choosing the file:** `PASSLANE_APPROVAL_IDENTITY_STORE=file`
   keeps (or moves) the private keys in the file, for a login without
   a usable keychain — a headless login, a scratch `HOME`. The variable
-  names where the keys live, and passlane moves them there: set it and
-  run `passlane approvals list` to take an identity out of the
-  keychain, for example before copying the approval state to another
-  computer; unset it there and the next command moves the keys into
-  that computer's keychain.
+  names where the keys live, and the next command that needs the
+  identity (see above) moves them there. To take an identity out of
+  the keychain, for example before copying the approval state to
+  another computer, set the variable, run `passlane approvals pair`
+  and end it with Ctrl+C when it shows the QR code: the keys are in
+  the file by then, the line on stderr says so, and nothing is paired.
+  Unset it on the other computer, and the next such command there
+  moves the keys into that computer's keychain.
 - **Without a terminal** a keychain read waits at most five seconds.
   macOS may ask for permission in a dialog — after passlane was
   upgraded, for instance — and nobody answers one from a script: the

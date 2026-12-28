@@ -2915,11 +2915,17 @@ mod tests {
     }
 
     /// A binary that cannot exec — a script whose interpreter is
-    /// missing — surfaces as a *launch* error, promptly: the pre-exec
-    /// sweep marks descriptors close-on-exec instead of closing them,
-    /// so the exec-failure pipe std relies on survives, and `spawn`
-    /// reports the failure instead of leaving an aborted child and a
-    /// socket that never answers.
+    /// missing — surfaces as a *launch* error, before any polling: the
+    /// pre-exec sweep marks descriptors close-on-exec instead of
+    /// closing them, so the exec-failure pipe std relies on survives,
+    /// and `spawn` reports the failure instead of leaving an aborted
+    /// child and a socket that never answers.
+    ///
+    /// Which error came back is the whole assertion. There is no
+    /// wall-clock bound: the two messages belong to two code paths (the
+    /// failed spawn returns before the poll loop is entered, and only
+    /// the poll loop says "did not serve"), and a bound of a second on
+    /// a fork and a failed exec fails on a loaded machine (passlane#169).
     #[cfg(unix)]
     #[test]
     fn a_broken_binary_fails_the_launch_promptly_not_as_a_timeout() {
@@ -2935,12 +2941,7 @@ mod tests {
         std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _bin = EnvVar::set(AGENT_BIN_ENV, &broken);
 
-        let started = std::time::Instant::now();
         let err = connect_or_start(900).unwrap_err();
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(1),
-            "a launch failure is reported promptly, not after the poll budget"
-        );
         assert!(
             err.message.contains("could not start the session agent"),
             "the launch error itself is reported: {}",

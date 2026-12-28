@@ -830,24 +830,37 @@ mod tests {
             let Ok((stream, _)) = listener.accept() else {
                 return;
             };
-            std::thread::sleep(Duration::from_secs(10));
+            std::thread::sleep(SILENCE);
             drop(stream);
         });
         (dir, path)
     }
+
+    /// How long the peers of these tests stay silent, or busy: far
+    /// longer than [`SHORT_TIMEOUT`]. A wait that ends at its bound is
+    /// over long before this, and a wait that is not bounded lasts this
+    /// long — so the tests compare against it, with a margin that a
+    /// loaded machine does not use up (passlane#169), instead of
+    /// against a few multiples of the timeout.
+    const SILENCE: Duration = Duration::from_secs(20);
+
+    /// The longest a bounded wait may take in a test: half of
+    /// [`SILENCE`], a hundred times the timeout.
+    const BOUNDED: Duration = Duration::from_secs(10);
 
     #[test]
     fn a_wait_is_bounded_even_when_the_work_never_answers() {
         let started = Instant::now();
         assert_eq!(
             answer_within(SHORT_TIMEOUT, || {
-                std::thread::sleep(SHORT_TIMEOUT * 20);
+                std::thread::sleep(SILENCE);
             }),
             None
         );
         assert!(
-            started.elapsed() < SHORT_TIMEOUT * 5,
-            "the wait ends at the bound"
+            started.elapsed() < BOUNDED,
+            "the wait ends at the bound, not when the work does: {:?}",
+            started.elapsed()
         );
     }
 
@@ -875,13 +888,20 @@ mod tests {
             let mut answer = Vec::new();
             write_frame(&mut answer, &pong).unwrap();
             // Drip it out: a byte every so often, far past the deadline,
-            // always within a single read's timeout.
+            // always within a single read's timeout. The last byte is
+            // held back for as long as a silent agent stays silent, so
+            // the whole frame takes longer than the test allows however
+            // short the frame is.
             let _ = frame;
-            for byte in answer {
-                let _ = stream.write_all(&[byte]);
+            let (last, head) = answer.split_last().unwrap();
+            let dripping = Instant::now();
+            for byte in head {
+                let _ = stream.write_all(&[*byte]);
                 let _ = stream.flush();
                 std::thread::sleep(SHORT_TIMEOUT / 2);
             }
+            std::thread::sleep(SILENCE.saturating_sub(dripping.elapsed()));
+            let _ = stream.write_all(&[*last]);
         });
 
         let mut client = AgentClient::connect(&path).unwrap();
@@ -895,8 +915,8 @@ mod tests {
             other => panic!("expected the deadline, got {other:?}"),
         }
         assert!(
-            started.elapsed() < SHORT_TIMEOUT * 4,
-            "the wait ends at the deadline: {:?}",
+            started.elapsed() < BOUNDED,
+            "the wait ends at the deadline, not with the frame: {:?}",
             started.elapsed()
         );
     }
@@ -912,8 +932,9 @@ mod tests {
             other => panic!("expected TimedOut, got {other:?}"),
         }
         assert!(
-            started.elapsed() < SHORT_TIMEOUT + Duration::from_secs(2),
-            "the wait must end at the bound"
+            started.elapsed() < BOUNDED,
+            "the wait ends at the bound, not when the agent hangs up: {:?}",
+            started.elapsed()
         );
     }
 
