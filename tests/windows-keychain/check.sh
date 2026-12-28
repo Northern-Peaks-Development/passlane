@@ -32,7 +32,7 @@ fi
 out=$(mktemp)
 mkdir -p "$HOME/.passlane"
 # The vault's file is never opened: the lock state is the keychain's.
-printf '[{"name":"%s","path":"C:\\\\lock-check\\\\none.kdbx"}]' "$vault" > "$HOME/.passlane/vaults.json"
+printf '{"version":1,"vaults":[{"name":"%s","path":"C:\\\\lock-check\\\\none.kdbx"}]}' "$vault" > "$HOME/.passlane/vaults.json"
 printf '%s' "$vault" > "$HOME/.passlane/.active_vault"
 
 # Through cmd: cmdkey's arguments start with a slash, which Git Bash
