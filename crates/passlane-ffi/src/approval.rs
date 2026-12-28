@@ -477,7 +477,8 @@ pub struct ApprovalRequestView {
     pub vault_name: String,
     /// What is being asked.
     pub operation: ApprovalOperation,
-    /// Who is asking (user@host for the CLI).
+    /// Who is asking: free text. The CLI sends the name the computer
+    /// declares, `<user> on <host>` unless another was set.
     pub requester: String,
     /// How long the requester suggests the approval be reusable.
     pub scope: ApprovalScope,
