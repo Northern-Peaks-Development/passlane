@@ -161,7 +161,7 @@ no second request is made:
 | How it ended | The error |
 |---|---|
 | A response to another request was pasted | `That approval response answers request c5ecffce… (already approved and used); this prompt waits for request da0c18b4… (open vault 'work'). It was not used, and nothing was spent. Run the command again.` |
-| The response did not verify | `The approval response was not accepted: …` |
+| The response did not verify | `The approval response was not accepted: <reason>. This prompt waits for request da0c18b4… (open vault 'work'). Run the command again.` |
 | Denied on the phone | `The approval was denied: <reason>` (it read `refused by the approver: <reason>`) |
 | Expired | `The approval for open vault 'work' expired at 08:03. Run the command again.` |
 | Empty paste | `The approval was cancelled: nothing was pasted.` |
@@ -224,9 +224,12 @@ link points at and are unchanged.
 
 Notes:
 
-- **Narrow terminal.** The QR code for a request is about 105 columns wide and 55 rows tall. When
+- **Narrow terminal.** The QR code's width depends on the size of the request, which grows with
+  the vault's name. It was about 105 columns wide and 55 rows tall when this was designed; the CLI
+  built for #153 drew a pairing code 113 columns wide and the code of an open, a save or a new key
+  117 columns wide (121 for a vault with a 47-character name). When
   the terminal is narrower, a wrapped code cannot be scanned, so it is not drawn:
-  `The terminal is 80 columns wide and the QR code needs 105. Widen the window and run the command
+  `The terminal is 80 columns wide and the QR code needs 117. Widen the window and run the command
   again, or open this link:` followed by the link. The fallback is automatic so that nobody is
   stuck in the middle of `vault add`.
 - **The approval page is no holder (#149).** The page approves reveals (`ask` entries) and holds no
@@ -325,6 +328,9 @@ Vault 'work' added.
 Tip: a save always asks. To skip the open in later commands, choose a time limit when you
   approve it.
 ```
+
+On a system without a keychain (passlane#156: Linux with no Secret Service) question 9 is not asked and the
+row reads `Keychain       no keychain on this system: the password is not stored`.
 
 The commands in the block carry `--vault <name>` unless the vault was made the active one: a plain
 `passlane unlock` or `passlane hwkey remove` works on the active vault. (Corrected in #121: the
@@ -1207,8 +1213,9 @@ Bugs found while reading and running the code, independent of the design. One is
 
 ## 12. Out of scope, and notes
 
-- **The QR code's size** follows from the approval envelope (about 830 characters of link, a code
-  of about 105 × 55 character cells). Making it smaller is a protocol question: a shorter envelope,
+- **The QR code's size** follows from the approval envelope (about 830 characters of link and a
+  code of about 105 × 55 character cells when this was written; 1030 to 1115 characters and a code
+  117 to 121 columns wide in the CLI built for #153). Making it smaller is a protocol question: a shorter envelope,
   or a short link that the phone resolves. Not solved here; the narrow-terminal fallback is the
   mitigation.
 - **The iOS app's screens**, including what the app calls an approval with a time limit. The CLI's

@@ -9,6 +9,10 @@
 //! demanding the recovery sheet be scanned back) at enrollment. Every
 //! secret stays inside the mock; the CLI only ever sees 20-byte answers.
 
+// The session agent listens on a Unix socket: there is none of it on
+// Windows, and neither are these tests.
+#![cfg(unix)]
+
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read as _};
 use std::path::{Path, PathBuf};
@@ -522,6 +526,36 @@ impl World {
             .expect("the passlane binary starts")
     }
 
+    /// The lines of the approval log, oldest first.
+    fn log_events(&self) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(self.approvals.join("approvals.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    /// The id of the request the log recorded last.
+    fn last_request_id(&self) -> String {
+        self.log_events()
+            .iter()
+            .rev()
+            .find(|e| e["event"] == "request")
+            .and_then(|e| e["id"].as_str().map(str::to_string))
+            .expect("a request is in the approval log")
+    }
+
+    /// What the log's decision lines say about request `id`: one value
+    /// per line, so a line written twice shows.
+    fn decisions_of(&self, id: &str) -> Vec<String> {
+        self.log_events()
+            .iter()
+            .filter(|e| e["event"] == "decision" && e["id"] == id)
+            .map(|e| e["decision"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
     fn registry(&self) -> serde_json::Value {
         serde_json::from_slice(
             &std::fs::read(self.home.join(".passlane").join("vaults.json")).unwrap(),
@@ -899,14 +933,22 @@ fn opening_without_a_terminal_is_approved_remotely_and_used_once() {
     assert!(stderr.contains("re-run this command"), "{stderr}");
     assert!(stderr.contains("phone-held key"), "{stderr}");
 
+    // The request is out and nobody has answered it: the log has its
+    // request line and no decision (passlane#155). It is not "denied".
+    let asked = world.last_request_id();
+    assert_eq!(world.decisions_of(&asked), Vec::<String>::new());
+
     // The owner approves from anywhere; the answer is kept in memory by
     // the session agent — nowhere else.
     let approved = world.approve_ok(&link);
     assert!(approved.contains("Approved: open vault "), "{approved}");
     assert!(approved.contains("held in memory"), "{approved}");
+    // The one decision line is the approval.
+    assert_eq!(world.decisions_of(&asked), ["approved"]);
 
     // The re-run opens the vault and lists (an empty vault).
     world.run_ok(&["list"]);
+    assert_eq!(world.decisions_of(&asked), ["approved"], "the re-run adds none");
 
     // A single-use answer: presenting a fresh response for the same
     // request is refused — the request is already answered, and the
@@ -923,6 +965,11 @@ fn opening_without_a_terminal_is_approved_remotely_and_used_once() {
     // And the next command asks again, by name of what it wants.
     let (stdout, _) = world.run_refused(&["list"]);
     assert!(first_link(&stdout).is_some());
+    // That request is left unanswered, and stays in the log as asked.
+    let unanswered = world.last_request_id();
+    assert_ne!(unanswered, asked);
+    assert_eq!(world.decisions_of(&unanswered), Vec::<String>::new());
+    assert_eq!(world.decisions_of(&asked), ["approved"], "a refused replay adds none");
 }
 
 #[test]
@@ -962,6 +1009,9 @@ fn saving_without_a_terminal_waits_for_its_approval() {
         "{}",
         String::from_utf8_lossy(&done.stdout)
     );
+    // One decision line for the save: `approve` wrote it, and the
+    // command that waited does not write it again (passlane#155).
+    assert_eq!(world.decisions_of(&world.last_request_id()), ["approved"]);
 
     // The seed rotated with the save: reading it needs a fresh approval,
     // and the imported entry is there.
@@ -1005,6 +1055,8 @@ fn a_denied_save_waits_it_out_and_changes_nothing() {
     assert!(denied_out.contains("Denied: save vault "), "{denied_out}");
     assert!(denied_out.contains("not now"), "{denied_out}");
     assert_eq!(std::fs::read(&world.vault_path).unwrap(), before);
+    // The phone's refusal is the one decision line of the save.
+    assert_eq!(world.decisions_of(&world.last_request_id()), ["denied"]);
 }
 
 /// Every file under `root`, read whole.

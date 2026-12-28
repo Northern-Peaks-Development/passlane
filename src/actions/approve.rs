@@ -17,7 +17,7 @@ use passlane_approval::message::Scope;
 use passlane_core::vault::entities::{AgentPolicy, Error};
 
 use crate::actions::Action;
-use crate::agent::ApprovalLog;
+use crate::agent::{ApprovalLog, Decision};
 use crate::approvals::pending::RequestKind;
 use crate::approvals::{ApproveOutcome, Disposition, ResponseHandoff};
 
@@ -288,7 +288,12 @@ impl Action for ApproveAction {
                         rid_short(&rid)
                     ));
                 }
-                log.log_challenge_decision(&rid, &vault, verified.kind.label(), true);
+                log.log_challenge_decision(
+                    &rid,
+                    &vault,
+                    verified.kind.label(),
+                    Decision::Approved,
+                );
                 Ok(approved_message(verified.kind, &vault, &rid))
             }
             ApproveOutcome::Denied {
@@ -307,7 +312,12 @@ impl Action for ApproveAction {
                         rid_short(&rid)
                     )));
                 }
-                log.log_challenge_decision(&rid, &vault, verified.kind.label(), false);
+                log.log_challenge_decision(
+                    &rid,
+                    &vault,
+                    verified.kind.label(),
+                    Decision::Denied,
+                );
                 let why = reason.map(|r| format!(" Reason: {r}.")).unwrap_or_default();
                 Err(Error::new(&denied_message(
                     verified.kind,
