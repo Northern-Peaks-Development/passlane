@@ -2,32 +2,23 @@
 //! with an item that was just deleted. Removed before review.
 
 use keyring::Entry;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// What the probe is doing right now, for the watchdog.
 static PHASE: std::sync::Mutex<(String, Option<Instant>)> =
     std::sync::Mutex::new((String::new(), None));
-static SLOWEST_CALL_MICROS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Run one store call, known to the watchdog while it runs.
 fn call<T>(what: &str, f: impl FnOnce() -> T) -> T {
     *PHASE.lock().unwrap() = (what.to_string(), Some(Instant::now()));
-    let started = Instant::now();
     let out = f();
-    let took = started.elapsed();
-    SLOWEST_CALL_MICROS.fetch_max(
-        took.as_micros() as u64,
-        std::sync::atomic::Ordering::Relaxed,
-    );
-    if took > Duration::from_secs(1) {
-        println!("    SLOW CALL: {what} took {took:?}");
-    }
     PHASE.lock().unwrap().1 = None;
     out
 }
 
-/// Ends the process, naming the call, when one store call has not
-/// returned in 20 seconds.
+/// Ends the process, naming the call, when one store call of the
+/// measuring thread has not returned in 20 seconds.
 fn watchdog() {
     std::thread::spawn(|| {
         loop {
@@ -35,10 +26,7 @@ fn watchdog() {
             let (what, since) = PHASE.lock().unwrap().clone();
             if let Some(since) = since {
                 if since.elapsed() > Duration::from_secs(20) {
-                    println!(
-                        "PROBE166 BLOCKED CALL: {what} has not returned in {:?}",
-                        since.elapsed()
-                    );
+                    println!("PROBE166 BLOCKED CALL: {what}, {:?}", since.elapsed());
                     std::process::exit(3);
                 }
             }
@@ -50,197 +38,260 @@ fn service() -> String {
     format!("passlane_probe166_{}", std::process::id())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Seen {
-    Present,
-    Absent,
-    Failed,
-}
-
-fn read(entry: &Entry) -> Seen {
+/// 'P' present, 'A' absent, 'E' error.
+fn read(entry: &Entry) -> char {
     match call("read", || entry.get_password()) {
-        Ok(_) => Seen::Present,
-        Err(keyring::Error::NoEntry) => Seen::Absent,
+        Ok(_) => 'P',
+        Err(keyring::Error::NoEntry) => 'A',
         Err(e) => {
             println!("    read failed: {e:?}");
-            Seen::Failed
+            'E'
         }
     }
 }
 
-fn read_on_thread(service: &str, account: &str) -> Seen {
-    let (service, account) = (service.to_string(), account.to_string());
-    std::thread::spawn(move || read(&Entry::new(&service, &account).unwrap()))
-        .join()
-        .unwrap()
-}
-
-#[derive(Default)]
-struct Tally {
-    runs: u32,
-    stale_after_delete: u32,
-    missing_after_set: u32,
-    delete_said_no_entry: u32,
-    delete_failed: u32,
-    read_failed: u32,
-    longest_lag: Duration,
-    never_went_away: u32,
-}
-
-impl Tally {
-    fn report(&self, name: &str) {
-        println!(
-            "PROBE166 {name}: runs={} stale_after_delete={} missing_after_set={} \
-             delete_said_no_entry={} delete_failed={} read_failed={} longest_lag={:?} \
-             never_went_away={}",
-            self.runs,
-            self.stale_after_delete,
-            self.missing_after_set,
-            self.delete_said_no_entry,
-            self.delete_failed,
-            self.read_failed,
-            self.longest_lag,
-            self.never_went_away
-        );
-    }
-}
-
-/// One round: write, (read), delete, read. `threaded` reads on a new
-/// thread, as `answer_within` does.
-fn round(tally: &mut Tally, service: &str, account: &str, threaded: bool) {
-    let entry = Entry::new(service, account).unwrap();
-    let look = |entry: &Entry| {
-        if threaded {
-            read_on_thread(service, account)
-        } else {
-            read(entry)
-        }
-    };
-    tally.runs += 1;
-    call("write", || entry.set_password("probe value 166")).unwrap();
-    match look(&entry) {
-        Seen::Present => {}
-        Seen::Absent => tally.missing_after_set += 1,
-        Seen::Failed => tally.read_failed += 1,
-    }
+/// 'D' deleted, 'N' no entry, 'E' error.
+fn delete(entry: &Entry) -> char {
     match call("delete", || entry.delete_credential()) {
-        Ok(()) => {}
-        Err(keyring::Error::NoEntry) => tally.delete_said_no_entry += 1,
+        Ok(()) => 'D',
+        Err(keyring::Error::NoEntry) => 'N',
         Err(e) => {
             println!("    delete failed: {e:?}");
-            tally.delete_failed += 1;
-        }
-    }
-    let deleted = Instant::now();
-    match look(&entry) {
-        Seen::Absent => {}
-        Seen::Failed => tally.read_failed += 1,
-        Seen::Present => {
-            tally.stale_after_delete += 1;
-            if tally.stale_after_delete > 5 {
-                // Counted; only the first few are timed.
-                let _ = entry.delete_credential();
-                return;
-            }
-            // How long does the item stay?
-            let mut gone = false;
-            while deleted.elapsed() < Duration::from_millis(500) {
-                if look(&entry) == Seen::Absent {
-                    gone = true;
-                    break;
-                }
-            }
-            let lag = deleted.elapsed();
-            tally.longest_lag = tally.longest_lag.max(lag);
-            if !gone {
-                tally.never_went_away += 1;
-                println!(
-                    "    item still there after {lag:?}; a second delete says {:?}",
-                    entry.delete_credential()
-                );
-            } else {
-                println!("    stale read; gone after {lag:?}");
-            }
+            'E'
         }
     }
 }
 
-fn rounds(name: &str, n: u32, threaded: bool, same_account: bool, contention: bool) {
-    let service = service();
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let noise: Vec<_> = (0..if contention { 3 } else { 0 })
-        .map(|t| {
-            let stop = stop.clone();
-            let service = format!("{service}_noise_{name}_{t}");
-            std::thread::spawn(move || {
-                let mut i = 0u32;
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    let entry = Entry::new(&service, &format!("n{}", i % 8)).unwrap();
-                    let _ = entry.set_password("noise");
-                    let _ = entry.get_password();
-                    let _ = entry.delete_credential();
-                    i += 1;
-                }
-            })
-        })
-        .collect();
-    let mut tally = Tally::default();
+/// Reads at 0, 2, 10, 50, 200 and 500 ms from now.
+fn watch(entry: &Entry) -> String {
     let started = Instant::now();
-    println!("PROBE166 {name}: starting");
-    for i in 0..n {
-        if started.elapsed() > Duration::from_secs(45) {
-            println!("PROBE166 {name}: out of time after {i} rounds");
-            break;
+    [0u64, 2, 10, 50, 200, 500]
+        .iter()
+        .map(|&at| {
+            let at = Duration::from_millis(at);
+            if started.elapsed() < at {
+                std::thread::sleep(at - started.elapsed());
+            }
+            read(entry)
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Noise {
+    None,
+    /// Threads of this process that write, read and delete other items.
+    Threads,
+    /// Threads of this process that only read (items that do not exist).
+    ReadingThreads,
+    /// Other processes that write, read and delete other items.
+    Processes,
+}
+
+fn noise_loop(service: &str, reads_only: bool, stop: impl Fn() -> bool) {
+    let mut i = 0u32;
+    while !stop() {
+        let entry = Entry::new(service, &format!("n{}", i % 8)).unwrap();
+        if !reads_only {
+            let _ = entry.set_password("noise");
         }
-        if i > 0 && i % 100 == 0 {
-            println!("    {name}: {i} rounds in {:?}", started.elapsed());
+        let _ = entry.get_password();
+        if !reads_only {
+            let _ = entry.delete_credential();
         }
+        i += 1;
+    }
+}
+
+struct Racket {
+    stop: Arc<AtomicBool>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+    children: Vec<std::process::Child>,
+}
+
+fn start(noise: Noise, name: &str) -> Racket {
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut racket = Racket {
+        stop: stop.clone(),
+        threads: vec![],
+        children: vec![],
+    };
+    for t in 0..3 {
+        let service = format!("{}_noise_{name}_{t}", service());
+        match noise {
+            Noise::None => {}
+            Noise::Threads | Noise::ReadingThreads => {
+                let stop = stop.clone();
+                racket.threads.push(std::thread::spawn(move || {
+                    noise_loop(&service, noise == Noise::ReadingThreads, || {
+                        stop.load(Ordering::Relaxed)
+                    })
+                }));
+            }
+            Noise::Processes => racket.children.push(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["probe166_child", "--ignored", "--exact", "--nocapture"])
+                    .arg("probe166::probe166_child")
+                    .env("PROBE166_DO", "noise")
+                    .env("PROBE166_SERVICE", &service)
+                    .env("PROBE166_ACCOUNT", "-")
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            ),
+        }
+    }
+    if noise == Noise::Processes {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    racket
+}
+
+impl Racket {
+    fn end(self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for t in self.threads {
+            t.join().unwrap();
+        }
+        for mut c in self.children {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+/// Every store call of the rounds is made on this one thread. A round:
+/// write, read, delete, read. Anything but "present, deleted, absent" is
+/// printed with what the item did afterwards.
+fn rounds(name: &str, noise: Noise, same_account: bool) {
+    let racket = start(noise, name);
+    let service = service();
+    let started = Instant::now();
+    let (mut n, mut odd, mut lost_write, mut stale) = (0u32, 0u32, 0u32, 0u32);
+    while n < 20000 && started.elapsed() < Duration::from_secs(40) {
         let account = if same_account {
             format!("{name}-same")
         } else {
-            format!("{name}-{i}")
+            format!("{name}-{n}")
         };
-        round(&mut tally, &service, &account, threaded);
+        let entry = Entry::new(&service, &account).unwrap();
+        call("write", || entry.set_password("probe value 166")).unwrap();
+        let (r1, d, r2) = (read(&entry), delete(&entry), read(&entry));
+        n += 1;
+        if (r1, d, r2) != ('P', 'D', 'A') {
+            odd += 1;
+            lost_write += (r1 == 'A') as u32;
+            stale += (r2 == 'P') as u32;
+            if odd <= 12 {
+                let then = watch(&entry);
+                let d2 = delete(&entry);
+                let after = watch(&entry);
+                println!(
+                    "    round {n}: read={r1} delete={d} read={r2}; then {then}; \
+                     second delete={d2}; then {after}"
+                );
+            }
+            let _ = entry.delete_credential();
+        }
     }
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    for t in noise {
-        t.join().unwrap();
-    }
-    tally.report(name);
+    racket.end();
     println!(
-        "PROBE166 {name}: took {:?}; slowest store call so far {} us",
-        started.elapsed(),
-        SLOWEST_CALL_MICROS.load(std::sync::atomic::Ordering::Relaxed)
+        "PROBE166 {name}: rounds={n} in {:?}; odd={odd} write_not_seen={lost_write} \
+         present_after_delete={stale}",
+        started.elapsed()
+    );
+}
+
+/// What a fix would do: delete, and delete again until the item has been
+/// read absent twice. Then: is it still absent 5, 50 and 300 ms later?
+fn checked_delete_rounds(name: &str, noise: Noise) {
+    let racket = start(noise, name);
+    let service = service();
+    let started = Instant::now();
+    let (mut n, mut retried, mut gave_up, mut back) = (0u32, 0u32, 0u32, 0u32);
+    while n < 20000 && started.elapsed() < Duration::from_secs(40) {
+        let entry = Entry::new(&service, &format!("{name}-{n}")).unwrap();
+        // Written until it is seen, so that the delete has something to do.
+        let mut writes = 0;
+        loop {
+            call("write", || entry.set_password("probe value 166")).unwrap();
+            writes += 1;
+            if read(&entry) == 'P' || writes == 5 {
+                break;
+            }
+        }
+        let mut deletes = 0;
+        let gone = loop {
+            delete(&entry);
+            deletes += 1;
+            if read(&entry) == 'A' && read(&entry) == 'A' {
+                break true;
+            }
+            if deletes == 5 {
+                break false;
+            }
+        };
+        n += 1;
+        retried += (deletes > 1) as u32;
+        gave_up += (!gone) as u32;
+        // Sampled, or the rounds would be few.
+        if gone && (deletes > 1 || n % 50 == 0) {
+            let later: String = [5u64, 45, 250]
+                .iter()
+                .map(|&ms| {
+                    std::thread::sleep(Duration::from_millis(ms));
+                    read(&entry)
+                })
+                .collect();
+            if later != "AAA" {
+                back += 1;
+                println!("    round {n}: {deletes} delete(s), read absent twice, then {later}");
+            }
+        }
+        let _ = entry.delete_credential();
+    }
+    racket.end();
+    println!(
+        "PROBE166 {name}: rounds={n} in {:?}; needed_a_second_delete={retried} \
+         never_gone={gave_up} came_back_after_checked_absent={back}",
+        started.elapsed()
     );
 }
 
 #[test]
 #[ignore = "temporary probe"]
-fn probe166_a_in_process() {
+fn probe166_a_quiet() {
     watchdog();
-    rounds("same-thread/own-account", 500, false, false, false);
-    rounds("same-thread/same-account", 500, false, true, false);
-    rounds("new-thread/own-account", 500, true, false, false);
-    rounds("new-thread/same-account", 500, true, true, false);
+    rounds("quiet/own-account", Noise::None, false);
+    rounds("quiet/same-account", Noise::None, true);
 }
 
 #[test]
 #[ignore = "temporary probe"]
-fn probe166_c_contention() {
+fn probe166_c_noise_threads() {
     watchdog();
-    rounds(
-        "same-thread/own-account/contention",
-        500,
-        false,
-        false,
-        true,
-    );
-    rounds("new-thread/own-account/contention", 500, true, false, true);
-    rounds("new-thread/same-account/contention", 500, true, true, true);
+    rounds("noise-threads/own-account", Noise::Threads, false);
+    rounds("noise-threads/same-account", Noise::Threads, true);
+    rounds("reading-threads/own-account", Noise::ReadingThreads, false);
 }
 
-/// Child of the cross-process probe: does what PROBE166_DO says to the
-/// item PROBE166_SERVICE/PROBE166_ACCOUNT and prints what it saw.
+#[test]
+#[ignore = "temporary probe"]
+fn probe166_d_noise_processes() {
+    watchdog();
+    rounds("noise-processes/own-account", Noise::Processes, false);
+    rounds("noise-processes/same-account", Noise::Processes, true);
+}
+
+#[test]
+#[ignore = "temporary probe"]
+fn probe166_e_checked_delete() {
+    watchdog();
+    checked_delete_rounds("checked/noise-threads", Noise::Threads);
+    checked_delete_rounds("checked/noise-processes", Noise::Processes);
+}
+
+/// Child of the cross-process probes.
 #[test]
 #[ignore = "temporary probe"]
 fn probe166_child() {
@@ -251,13 +302,18 @@ fn probe166_child() {
     ) else {
         return;
     };
+    if what == "noise" {
+        // Killed by the parent; ends by itself if the parent is gone.
+        let started = Instant::now();
+        noise_loop(&service, false, || {
+            started.elapsed() > Duration::from_secs(60)
+        });
+        return;
+    }
     let entry = Entry::new(&service, &account).unwrap();
     match what.as_str() {
-        "read" => println!("CHILD {:?}", read(&entry)),
-        "delete" => println!(
-            "CHILD {:?}",
-            entry.delete_credential().map_err(|e| e.to_string())
-        ),
+        "read" => println!("CHILD {}", read(&entry)),
+        "delete" => println!("CHILD {}", delete(&entry)),
         _ => unreachable!(),
     }
 }
@@ -277,57 +333,40 @@ fn child(what: &str, service: &str, account: &str) -> String {
         .unwrap_or_else(|| format!("no answer: {text}"))
 }
 
-/// `passlane lock` and the next command are two processes.
+/// `passlane lock` and the next command are two processes; here with
+/// other processes using the store at the same time.
 #[test]
 #[ignore = "temporary probe"]
 fn probe166_b_across_processes() {
     watchdog();
+    let racket = start(Noise::Processes, "xp");
     let service = service();
-    let n = 150;
-    // Deleted here, read by a child started at once.
-    let (mut stale, mut other) = (0, 0);
-    let mut spawn = Duration::ZERO;
-    for i in 0..n {
-        let account = format!("xp-read-{i}");
+    let started = Instant::now();
+    let (mut n, mut stale, mut other) = (0u32, 0u32, 0u32);
+    while n < 2000 && started.elapsed() < Duration::from_secs(60) {
+        let account = format!("xp-{n}");
         let entry = Entry::new(&service, &account).unwrap();
-        entry.set_password("probe value 166").unwrap();
-        entry.delete_credential().unwrap();
-        let started = Instant::now();
-        match child("read", &service, &account).as_str() {
-            "Absent" => {}
-            "Present" => {
-                stale += 1;
-                let _ = entry.delete_credential();
-            }
-            answer => {
-                other += 1;
-                println!("    child: {answer}");
-            }
-        }
-        spawn += started.elapsed();
-    }
-    println!(
-        "PROBE166 parent-deletes/child-reads: runs={n} stale={stale} other={other} \
-         mean_child_time={:?}",
-        spawn / n
-    );
-    // Deleted by a child (the `lock` process), read here when it exits.
-    let (mut stale, mut other) = (0, 0);
-    for i in 0..n {
-        let account = format!("xp-delete-{i}");
-        let entry = Entry::new(&service, &account).unwrap();
-        entry.set_password("probe value 166").unwrap();
-        let answer = child("delete", &service, &account);
-        let seen = read(&entry);
-        if answer != "Ok(())" {
+        call("write", || entry.set_password("probe value 166")).unwrap();
+        let r1 = read(&entry);
+        // Deleted by a child (the `lock` process), read by another (the
+        // next command).
+        let d = child("delete", &service, &account);
+        let r2 = child("read", &service, &account);
+        n += 1;
+        if (r1, d.as_str(), r2.as_str()) != ('P', "D", "A") {
             other += 1;
-            println!("    child: {answer}");
-        }
-        if seen != Seen::Absent {
-            stale += 1;
-            println!("    after the child's delete: {seen:?}");
+            stale += (r2 == "P") as u32;
+            println!(
+                "    round {n}: read={r1} child delete={d} child read={r2}; then {}",
+                watch(&entry)
+            );
             let _ = entry.delete_credential();
         }
     }
-    println!("PROBE166 child-deletes/parent-reads: runs={n} stale={stale} other={other}");
+    racket.end();
+    println!(
+        "PROBE166 lock-process/next-process, noise processes: rounds={n} in {:?}; odd={other} \
+         present_after_delete={stale}",
+        started.elapsed()
+    );
 }
