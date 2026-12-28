@@ -124,8 +124,9 @@ pub fn decide(policy: AgentPolicy, context: RevealContext) -> RevealDecision {
 struct ApprovalEvent<'a> {
     /// RFC 3339 timestamp.
     ts: String,
-    /// `request`, `decision`, `blocked`, `session` (a reveal served from
-    /// a live agent session) or `session_granted` (the owner chose
+    /// `request`, `decision`, `blocked`, `grant` (a reveal served from
+    /// the approval `passlane approve` took), `session` (a reveal served
+    /// from a live agent session) or `session_granted` (the owner chose
     /// "Approve for this session").
     event: &'a str,
     /// Correlates a `decision` with its `request`.
@@ -147,13 +148,39 @@ struct ApprovalEvent<'a> {
     /// response key a sealed request adds to it (see [`logged`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     request: Option<serde_json::Value>,
-    /// `approved` or `denied` on decisions.
+    /// On decisions: `approved`, `denied`, or `expired` for a request
+    /// that ran out of time while its command still waited. A request
+    /// that nobody answered has no decision line.
     #[serde(skip_serializing_if = "Option::is_none")]
     decision: Option<&'a str>,
     /// On `session`/`session_granted`: when the covering session expires,
     /// unix seconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     session_until: Option<u64>,
+}
+
+/// How a request ended, as a `decision` line of the approval log says
+/// it. There is no value for "pending": a request that nobody answered
+/// has its `request` line and no `decision` line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    /// The phone, or the owner at the prompt, approved.
+    Approved,
+    /// The phone, or the owner at the prompt, refused.
+    Denied,
+    /// Nobody answered in time, and the command that asked was still
+    /// waiting when the time ran out.
+    Expired,
+}
+
+impl Decision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Approved => "approved",
+            Self::Denied => "denied",
+            Self::Expired => "expired",
+        }
+    }
 }
 
 /// The local approval log: `~/.passlane/approvals.log` by default, plain
@@ -309,8 +336,11 @@ impl ApprovalLog {
         });
     }
 
-    /// Record how a challenge-bearing request ended.
-    pub fn log_challenge_decision(&self, id: &str, vault: &str, kind: &str, approved: bool) {
+    /// Record how a challenge-bearing request was answered, or that it
+    /// ran out of time. Written once, by the process that learns it: the
+    /// command that takes the response at its prompt, or `passlane
+    /// approve`. A request that is left pending gets no line here.
+    pub fn log_challenge_decision(&self, id: &str, vault: &str, kind: &str, decision: Decision) {
         self.append(&ApprovalEvent {
             ts: Utc::now().to_rfc3339(),
             event: "decision",
@@ -322,7 +352,38 @@ impl ApprovalLog {
             policy: "phone-key",
             requester: requester(),
             request: None,
-            decision: Some(if approved { "approved" } else { "denied" }),
+            decision: Some(decision.as_str()),
+            session_until: None,
+        });
+    }
+
+    /// Record that an agent-facing reveal was served from the approval
+    /// of request `id`, which `passlane approve` took and recorded as
+    /// that request's decision. This is the use of the approval and not
+    /// a second decision (passlane#155), so the line has no `decision`:
+    /// an approval that may be used until a deadline gets one line here
+    /// per reveal, and one `decision` line.
+    pub fn log_grant_reveal(
+        &self,
+        id: &str,
+        vault: &str,
+        entry_id: &str,
+        entry: &str,
+        field: &str,
+        policy: AgentPolicy,
+    ) {
+        self.append(&ApprovalEvent {
+            ts: Utc::now().to_rfc3339(),
+            event: "grant",
+            id: Some(id),
+            vault,
+            entry,
+            entry_id: Some(entry_id),
+            field,
+            policy: policy.as_str(),
+            requester: requester(),
+            request: None,
+            decision: None,
             session_until: None,
         });
     }
@@ -786,7 +847,9 @@ where
                 if let Some(rid) =
                     crate::approvals::consume_grant(approvals_dir, &vault, entry_id, field)
                 {
-                    log.log_decision_with(&rid, &vault, Some(entry_id), entry, field, policy, true);
+                    // The decision is already in the log, written by
+                    // `passlane approve`: this is its use.
+                    log.log_grant_reveal(&rid, &vault, entry_id, entry, field, policy);
                     return Ok(());
                 }
 
@@ -1501,10 +1564,20 @@ mod tests {
             || panic!("a grant must not prompt"),
         )
         .expect("the grant releases the reveal");
-        // The log records the approving decision, correlated by rid.
+        // The log records the reveal as the use of that approval,
+        // correlated by rid. It is no second decision (passlane#155):
+        // the decision line is the one `passlane approve` writes.
         let events = lines(&log);
-        assert_eq!(events.last().unwrap()["decision"], "approved");
-        assert_eq!(events.last().unwrap()["id"].as_str().unwrap(), rid);
+        let last = events.last().unwrap();
+        assert_eq!(last["event"], "grant");
+        assert_eq!(last["id"].as_str().unwrap(), rid);
+        assert_eq!(last["entry"], "Stripe test key");
+        assert_eq!(last["entry_id"], "uuid-stripe");
+        assert!(last.get("decision").is_none(), "{last}");
+        assert!(
+            !events.iter().any(|e| e["event"] == "decision"),
+            "the gate decides nothing: {events:?}"
+        );
 
         // Once granted, once only: the second reveal is withheld again.
         let result = ask_flow(
@@ -1541,6 +1614,28 @@ mod tests {
         assert_eq!(events[0]["event"], "request");
         assert_eq!(events[1]["event"], "decision");
         assert_eq!(events[1]["decision"], "approved");
+    }
+
+    /// passlane#155: the decision line of a phone-held key's request
+    /// says what happened, and "expired" is not "denied".
+    #[test]
+    fn a_challenge_decision_line_says_how_the_request_ended() {
+        for (decision, word) in [
+            (Decision::Approved, "approved"),
+            (Decision::Denied, "denied"),
+            (Decision::Expired, "expired"),
+        ] {
+            let (log, _dir) = log_in_tempdir();
+            log.log_challenge_decision("rid-1", "work", "unlock", decision);
+            let events = lines(&log);
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["event"], "decision");
+            assert_eq!(events[0]["id"], "rid-1");
+            assert_eq!(events[0]["vault"], "work");
+            assert_eq!(events[0]["field"], "unlock");
+            assert_eq!(events[0]["policy"], "phone-key");
+            assert_eq!(events[0]["decision"], word);
+        }
     }
 
     #[test]
