@@ -733,9 +733,10 @@ fn dispatch(shared: &Shared, request: Request) -> Response {
 /// holds the response-key map across a session change.
 fn handle(shared: &Shared, request: Request) -> Response {
     match request {
-        Request::RedeemResponseKey { .. } => {
-            error_response(ErrorCode::Protocol, "internal: redeem is handled by dispatch")
-        }
+        Request::RedeemResponseKey { .. } => error_response(
+            ErrorCode::Protocol,
+            "internal: redeem is handled by dispatch",
+        ),
         Request::Ping => {
             let sessions = shared.inner.lock().map(|s| s.len()).unwrap_or(0);
             Response::Pong {
@@ -1375,7 +1376,11 @@ mod tests {
             Response::SessionCreated { .. }
         ));
         assert_eq!(sessions(&shared), 1);
-        assert_eq!(held(&shared, &rid), None, "the key went with the redemption");
+        assert_eq!(
+            held(&shared, &rid),
+            None,
+            "the key went with the redemption"
+        );
         // The same request cannot be redeemed twice.
         assert!(matches!(
             redeem(&shared, &rid, "work", Scope::Once),
@@ -1403,7 +1408,11 @@ mod tests {
                     ..
                 }
             ));
-            assert_eq!(sessions(&shared), 0, "no session appears after the clearing");
+            assert_eq!(
+                sessions(&shared),
+                0,
+                "no session appears after the clearing"
+            );
         }
     }
 

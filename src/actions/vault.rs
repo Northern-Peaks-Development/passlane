@@ -630,9 +630,7 @@ pub(crate) fn run_setup(
                         &phone.holder_kid,
                         phone.source,
                     )?);
-                    protection = Protection::Phone {
-                        label: phone.label,
-                    };
+                    protection = Protection::Phone { label: phone.label };
                 }
             }
             break;
@@ -758,9 +756,7 @@ pub(crate) fn run_setup(
                         );
                         match outcome {
                             Ok(Enrollment::Done(_)) => {
-                                return Ok(Protection::Phone {
-                                    label: phone.label,
-                                });
+                                return Ok(Protection::Phone { label: phone.label });
                             }
                             // Refused, expired, cancelled: the file is
                             // as it was written, so the question can be
@@ -826,8 +822,8 @@ pub(crate) fn run_setup(
             }
             // Without a keychain there is nothing to ask: the summary
             // says once that the password is not stored.
-            let password_stored = !no_keychain
-                && env.ask_store_password(&command_for(&name, active, "unlock"));
+            let password_stored =
+                !no_keychain && env.ask_store_password(&command_for(&name, active, "unlock"));
             if password_stored {
                 env.store_master_password(&name, &password)?;
             }
@@ -1050,9 +1046,7 @@ fn recovery_warning(name: &str, active: bool, protection: &Protection) -> Option
     let recover = command_for(name, active, "hwkey remove --secret");
     match protection {
         Protection::None => None,
-        Protection::Phone { .. } => {
-            Some(crate::actions::hwkey::recovery_sheet_warning(&recover))
-        }
+        Protection::Phone { .. } => Some(crate::actions::hwkey::recovery_sheet_warning(&recover)),
         Protection::HardwareKey { .. } => Some(format!(
             "Keep a copy of the slot's secret offline. Without your hardware key it is the only \
              way into\n  this vault ('{recover}')."

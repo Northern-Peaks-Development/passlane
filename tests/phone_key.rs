@@ -688,10 +688,7 @@ impl World {
         assert!(out.contains("Tip: a save always asks."), "{out}");
         assert!(!out.contains("do not ask again"), "{out}");
         let stderr = String::from_utf8_lossy(&rest.stderr);
-        assert!(
-            stderr.contains("Using your phone 'iPhone'."),
-            "{stderr}"
-        );
+        assert!(stderr.contains("Using your phone 'iPhone'."), "{stderr}");
         for announcement in ["will hold the key", "Asking '", "one approval"] {
             assert!(
                 !out.contains(announcement) && !stderr.contains(announcement),
@@ -835,11 +832,9 @@ fn enrollment_rekeys_the_vault_through_one_remote_approval() {
             .iter()
             .any(|e| e["field"] == "enroll_key" && e["event"] == "request")
     );
-    assert!(
-        events.iter().any(|e| e["field"] == "enroll_key"
-            && e["event"] == "decision"
-            && e["decision"] == "approved")
-    );
+    assert!(events.iter().any(|e| e["field"] == "enroll_key"
+        && e["event"] == "decision"
+        && e["decision"] == "approved"));
     assert!(
         !events.iter().any(|e| e["field"] == "save"),
         "the re-key never asked for a save approval: {:?}",
@@ -905,7 +900,10 @@ fn a_denied_enrollment_leaves_the_vault_unchanged() {
     // The waiting command sees the refusal and stops; the file is as it
     // was, and nothing was recorded.
     let done = finish(child, reader);
-    assert!(!done.status.success(), "a denied enrollment must not succeed");
+    assert!(
+        !done.status.success(),
+        "a denied enrollment must not succeed"
+    );
     let stderr = String::from_utf8_lossy(&done.stderr);
     assert!(
         stderr.contains("The approval was denied: "),
@@ -950,7 +948,11 @@ fn opening_without_a_terminal_is_approved_remotely_and_used_once() {
 
     // The re-run opens the vault and lists (an empty vault).
     world.run_ok(&["list"]);
-    assert_eq!(world.decisions_of(&asked), ["approved"], "the re-run adds none");
+    assert_eq!(
+        world.decisions_of(&asked),
+        ["approved"],
+        "the re-run adds none"
+    );
 
     // A single-use answer: presenting a fresh response for the same
     // request is refused — the request is already answered, and the
@@ -971,7 +973,11 @@ fn opening_without_a_terminal_is_approved_remotely_and_used_once() {
     let unanswered = world.last_request_id();
     assert_ne!(unanswered, asked);
     assert_eq!(world.decisions_of(&unanswered), Vec::<String>::new());
-    assert_eq!(world.decisions_of(&asked), ["approved"], "a refused replay adds none");
+    assert_eq!(
+        world.decisions_of(&asked),
+        ["approved"],
+        "a refused replay adds none"
+    );
 }
 
 #[test]
@@ -1068,7 +1074,9 @@ fn every_file_under(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(&dir).unwrap().flatten() {
             let path = entry.path();
-            let Ok(kind) = entry.file_type() else { continue };
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
             if kind.is_dir() {
                 dirs.push(path);
             } else if kind.is_file() {
@@ -1082,7 +1090,9 @@ fn every_file_under(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|window| window == needle)
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
 }
 
 /// HPKE open of an envelope's ciphertext with a raw scalar, straight from
@@ -1274,8 +1284,14 @@ fn when_the_agent_is_gone_the_pending_requests_response_cannot_be_opened() {
     assert!(!refused.status.success());
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(stderr.contains("cannot be opened"), "{stderr}");
-    assert!(stderr.contains("the session agent is not running"), "{stderr}");
-    assert!(stderr.contains("run the command that asked again"), "{stderr}");
+    assert!(
+        stderr.contains("the session agent is not running"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("run the command that asked again"),
+        "{stderr}"
+    );
 
     // A new agent does not bring the key back.
     world.agent = Agent::start(&world.keeper.path().join("agent.sock"));
@@ -1515,7 +1531,10 @@ fn a_vault_whose_key_was_on_the_approval_page_is_told_the_way_back() {
             )),
             "{command:?}: {stderr}"
         );
-        assert!(!stderr.contains("approve.html"), "no request is made: {stderr}");
+        assert!(
+            !stderr.contains("approve.html"),
+            "no request is made: {stderr}"
+        );
         assert!(out.stdout.is_empty(), "{command:?}");
     }
     assert!(world.phone.asked().is_empty(), "the page is asked nothing");
@@ -1523,7 +1542,8 @@ fn a_vault_whose_key_was_on_the_approval_page_is_told_the_way_back() {
     let status = world.run(&["hwkey", "status"]);
     let status = String::from_utf8_lossy(&status.stdout);
     assert!(
-        status.contains("was held by the approval page 'approval-page', which no longer holds keys"),
+        status
+            .contains("was held by the approval page 'approval-page', which no longer holds keys"),
         "{status}"
     );
     assert!(
@@ -1720,8 +1740,8 @@ fn transcript(world: &World, screen: &str) -> String {
     {
         let line = line.trim_end();
         // The code's quiet zone is rows of spaces: part of the code.
-        let is_qr = !line.trim().is_empty()
-            && line.chars().all(|c| matches!(c, ' ' | '█' | '▀' | '▄'));
+        let is_qr =
+            !line.trim().is_empty() && line.chars().all(|c| matches!(c, ' ' | '█' | '▀' | '▄'));
         let after_qr = lines.last().is_some_and(|l| l == QR);
         if is_qr || (after_qr && line.trim().is_empty()) {
             if !after_qr {
@@ -1861,7 +1881,11 @@ Vault 'work' now needs your phone 'iPhone' to open and save.\n\
     // second approval. The offer to skip the approver is declined, so
     // the save block carries the advice.
     let csv = world.keeper.path().join("entries.csv");
-    std::fs::write(&csv, "username,password,title\nalice,synthetic-pw,example.com\n").unwrap();
+    std::fs::write(
+        &csv,
+        "username,password,title\nalice,synthetic-pw,example.com\n",
+    )
+    .unwrap();
     let mut run = AtATerminal::start(&world, &["csv", csv.to_str().unwrap(), "--link"], false);
     run.approve_on(&world.phone);
     run.wait_for("for 60 minutes");
@@ -1904,9 +1928,7 @@ Received N characters.
         "the open comes first: {save}"
     );
     assert!(
-        save.contains(
-            "Skip the phone for vault 'work' for 60 minutes, or until the next save?"
-        ),
+        save.contains("Skip the phone for vault 'work' for 60 minutes, or until the next save?"),
         "{save}"
     );
     for gone in ["(request ", "accepted until", "Tip:", "Approval needed"] {
@@ -1944,7 +1966,10 @@ Received N characters.
         "> Paste the approval response (empty to cancel) [input is not shown]:",
         "{prompt:?}"
     );
-    assert!(screen.contains("example.com"), "the vault was listed: {screen}");
+    assert!(
+        screen.contains("example.com"),
+        "the vault was listed: {screen}"
+    );
 
     // An empty paste cancels, in one sentence, with nothing from
     // keepass-ng in front of it.
@@ -2267,7 +2292,9 @@ fn without_a_terminal_the_link_is_on_stdout_whatever_the_options_say() {
             "{args:?}: the guidance ends the output: {stderr}"
         );
         assert_eq!(
-            stderr.matches("give the response to 'passlane approve'").count(),
+            stderr
+                .matches("give the response to 'passlane approve'")
+                .count(),
             1,
             "{args:?}: the guidance is printed once: {stderr}"
         );

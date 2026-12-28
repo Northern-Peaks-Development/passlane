@@ -352,10 +352,18 @@ mod tests {
         assert!(named("NameHasNoOwner"));
         assert!(named("Spawn.ServiceNotFound"));
         // A service that is there and failed is a failure.
-        for failure in ["NoReply", "Timeout", "AccessDenied", "Disconnected", "Failed"] {
+        for failure in [
+            "NoReply",
+            "Timeout",
+            "AccessDenied",
+            "Disconnected",
+            "Failed",
+        ] {
             assert!(!named(failure), "{failure}");
         }
-        assert!(!bus_error_means_no_service(Some("org.freedesktop.Secret.Error.IsLocked")));
+        assert!(!bus_error_means_no_service(Some(
+            "org.freedesktop.Secret.Error.IsLocked"
+        )));
         assert!(!bus_error_means_no_service(Some("ServiceUnknown")));
         assert!(!bus_error_means_no_service(None));
     }
@@ -388,7 +396,8 @@ mod tests {
         assert!(none.message.contains(NO_KEYCHAIN), "{}", none.message);
         assert!(none.message.contains("stays locked"), "{}", none.message);
         assert!(
-            none.message.contains("passlane --vault work unlock --session"),
+            none.message
+                .contains("passlane --vault work unlock --session"),
             "{}",
             none.message
         );

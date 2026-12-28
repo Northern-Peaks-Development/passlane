@@ -75,18 +75,14 @@ fn hold_phone_answer(
         crate::phone_key::AnswerGrant::Timed { until } => {
             let remaining = until.saturating_sub(crate::approvals::now_secs());
             if remaining == 0 {
-                return Held::Refused(
-                    "the approval's reuse window had already passed".into(),
-                );
+                return Held::Refused("the approval's reuse window had already passed".into());
             }
             secs.min(remaining)
         }
         // A live session already holds it — with its own deadline, which
         // nothing here may extend. Re-depositing would only add a second
         // session for the same answer.
-        crate::phone_key::AnswerGrant::HeldUntil(until) => {
-            return Held::AlreadyKept(until)
-        }
+        crate::phone_key::AnswerGrant::HeldUntil(until) => return Held::AlreadyKept(until),
     }
     .min(u32::MAX as u64) as u32;
     match hold(
@@ -118,7 +114,9 @@ impl Action for UnlockAction {
         // applied — instead of an automatic deposit plus an explicit
         // one, and it is never told to approve with a timed session it
         // is already using.
-        let _explicit_hold = self.session_secs.map(|_| crate::session_agent::ExplicitHold::mark());
+        let _explicit_hold = self
+            .session_secs
+            .map(|_| crate::session_agent::ExplicitHold::mark());
         let unlocked = unlock_reporting_factors()?;
         match self.session_secs {
             None => {
