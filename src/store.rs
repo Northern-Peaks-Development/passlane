@@ -223,20 +223,21 @@ fn create_export_file(file_path: &str) -> Result<std::fs::File, Error> {
 /// that fails at its last step has by then written "approved" lines to
 /// the approval log for secrets that went nowhere.
 ///
-/// A file that exists is opened for writing and left as it is: it is
-/// truncated only when the export writes it. A file that does not exist
-/// is created owner-only, as the export will create it, and removed
-/// again, so an export that ends early leaves nothing behind. The error
-/// is the one the export itself would give.
+/// A file that exists is opened for writing and made owner-only, which
+/// are the export's own two steps on it and can each be refused (a file
+/// that a group may write is not one this user may chmod). Its content
+/// is left as it is: it is truncated only when the export writes it. A
+/// file that does not exist is created owner-only, as the export will
+/// create it, and removed again, so an export that ends early leaves
+/// nothing behind. The error is the one the export itself would give.
 pub(crate) fn check_export_target(file_path: &str) -> Result<(), Error> {
     let path = Path::new(file_path);
     let refused = |e: std::io::Error| Error::new(&format!("Could not write '{file_path}': {e}"));
-    let mut options = OpenOptions::new();
-    options.write(true);
     if path.exists() {
-        return options.open(path).map(|_| ()).map_err(refused);
+        return check_existing_export_target(path).map_err(refused);
     }
-    options.create_new(true);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -250,13 +251,24 @@ pub(crate) fn check_export_target(file_path: &str) -> Result<(), Error> {
         }
         // Another process created it since the look above: it exists, so
         // it is checked as an existing file.
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => OpenOptions::new()
-            .write(true)
-            .open(path)
-            .map(|_| ())
-            .map_err(refused),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            check_existing_export_target(path).map_err(refused)
+        }
         Err(e) => Err(refused(e)),
     }
+}
+
+/// What [`create_private_file`] does to a file that exists, without the
+/// truncation.
+fn check_existing_export_target(path: &Path) -> std::io::Result<()> {
+    let file = OpenOptions::new().write(true).open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    drop(file);
+    Ok(())
 }
 
 pub fn read_from_csv(file_path: &str) -> anyhow::Result<Vec<Credential>> {
@@ -953,6 +965,22 @@ mod tests {
         std::fs::write(&old, "kept").unwrap();
         check_export_target(old.to_str().unwrap()).unwrap();
         assert_eq!(std::fs::read_to_string(&old).unwrap(), "kept");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_export_target_check_makes_an_existing_file_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        // The export's own chmod, done early: where it is refused, the
+        // export is refused before anything is asked.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.csv");
+        std::fs::write(&path, "kept").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        check_export_target(path.to_str().unwrap()).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept");
     }
 
     #[cfg(unix)]

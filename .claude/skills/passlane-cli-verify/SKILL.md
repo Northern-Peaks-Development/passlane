@@ -215,8 +215,9 @@ active vault is the test vault), wait for `passlane> ` before each line:
 - Afterwards read the files: the `n` export holds only the `allow` entry, both are mode
   `0600`, and `PASSLANE_APPROVAL_LOG` has a `request` line for the `ask` entry per export
   (plus a `decision … approved` line for the `y` one) and nothing for the other two.
-- Importing the same file twice adds its entries twice: recreate the vault between runs
-  when the counts matter.
+- Importing the same file twice adds its entries once (the second run skips them), so the
+  counts of a rerun are those of the table. After an `import otp --duplicates` run the
+  vault holds the entries twice: recreate it when the counts matter.
 
 ## Phone-keyed vaults: the simulated phone
 
