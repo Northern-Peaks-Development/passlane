@@ -246,10 +246,32 @@ timely decision; replays are refused exactly once.
 `~/.passlane/approvals.log` — append-only JSONL, created owner-only
 (0600). One line per event:
 
-- `request` — an `ask` reveal was attempted (in either context); carries
-  the vault, entry title, field, the requester, and the protocol approval
-  request body.
-- `decision` — how an owner resolved a request (`approved`/`denied`).
+- `request` — an `ask` reveal was attempted (in either context), or a
+  vault's phone-held key was asked to open or save the vault or to create
+  the key (`policy` is `phone-key`, `field` is `unlock`, `save` or
+  `enroll_key`, and there is no entry); carries the vault, entry title,
+  field, the requester, and the protocol approval request body.
+- `decision` — how a request ended, with the request's `id`. `decision`
+  is one of:
+  - `approved` — the owner approved, on the phone, on the approval page
+    or at the prompt.
+  - `denied` — the owner refused. Nothing else is written as `denied`.
+  - `expired` — nobody answered a phone-held key's request in time, and
+    the command that asked was still waiting: at its prompt, or a save
+    without a terminal that waits for `passlane approve`. A command that
+    cannot tell how its request ended writes no line.
+
+  There is one `decision` line per decision, written by the command that
+  verifies the response: the one that asked, for a response pasted at its
+  prompt, and `passlane approve` otherwise. A request that nobody
+  answered has its `request` line and no `decision` line. That is a
+  command without a terminal that printed its link and ended, whether or
+  not the request later ran out of time, and also a prompt that was
+  cancelled or given something that is no response.
+- `grant` — an agent-facing reveal was served from an approval that
+  `passlane approve` took; carries the `id` of the request. It is the use
+  of the approval, and the approval itself is the request's `decision`
+  line.
 - `blocked` — an agent-facing reveal of a `never` entry was attempted and
   refused (logged for single-entry reveals, so the owner can see what an
   agent tried to take).

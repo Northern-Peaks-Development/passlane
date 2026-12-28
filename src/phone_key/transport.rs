@@ -854,14 +854,35 @@ impl ResponseSource for LinkTransport {
             }
         };
 
-        let approved = outcome.is_ok();
-        self.log
-            .log_challenge_decision(&emitted.rid, &request.vault_name, kind.label(), approved);
+        // No decision line is written here (passlane#155): that this
+        // command got no answer is not a denial. The line is written
+        // where the answer is verified, or where the wait runs out.
         outcome
     }
 }
 
 impl LinkTransport {
+    /// The approval log's decision line of a request this command made
+    /// (passlane#155). It is written by the one process that learns how
+    /// the request ended: this one for a response pasted at its own
+    /// prompt and for a wait that ran out of time, `passlane approve`
+    /// for a response that arrives there. A request that is left
+    /// pending, cancelled or answered with something that is no
+    /// response gets no line: nobody decided anything.
+    fn log_decision(
+        &self,
+        request: &PhoneRequest,
+        emitted: &EmittedRequest,
+        decision: crate::agent::Decision,
+    ) {
+        self.log.log_challenge_decision(
+            &emitted.rid,
+            &request.vault_name,
+            RequestKind::from_operation(&request.operation).label(),
+            decision,
+        );
+    }
+
     /// The deposit-offer (passlane#77): after an interactive approval is
     /// pasted and verified, offer to hold the answer in the session agent
     /// so it outlives this process — the "one approval per command"
@@ -1000,6 +1021,7 @@ impl LinkTransport {
             // expiry — an in-time decision stays redeemable past it
             // (SPEC §4, passlane#73).
             if crate::approvals::now_secs() >= emitted.redeem_until {
+                self.log_decision(request, emitted, crate::agent::Decision::Expired);
                 return Err(ResponseError::Unavailable(expired_message(
                     request,
                     emitted.exp,
@@ -1010,8 +1032,19 @@ impl LinkTransport {
             // zeroized: a refused paste is scrubbed on retry, a
             // verified one at scope exit, and neither lingers in freed
             // memory (the recovery prompt's own protection).
-            let Some(blob) = self.terminal.read_response(PASTE_PROMPT).map(Zeroizing::new)
-            else {
+            let pasted = self.terminal.read_response(PASTE_PROMPT).map(Zeroizing::new);
+            // The prompt may have stood open past the last moment a
+            // response could be redeemed. Whatever was entered then, the
+            // request ran out of time while this command waited: it ends
+            // as the check above ends it, and the log says so.
+            if crate::approvals::now_secs() >= emitted.redeem_until {
+                self.log_decision(request, emitted, crate::agent::Decision::Expired);
+                return Err(ResponseError::Unavailable(expired_message(
+                    request,
+                    emitted.exp,
+                )));
+            }
+            let Some(blob) = pasted else {
                 return Err(ResponseError::Unavailable(CANCELLED.into()));
             };
             if looks_like_sheet_secret(&blob) {
@@ -1067,6 +1100,7 @@ impl LinkTransport {
                             "the approved response carried no answer".into(),
                         ));
                     };
+                    self.log_decision(request, emitted, crate::agent::Decision::Approved);
                     Ok(Answer {
                         response,
                         origin: AnswerOrigin::LinkTransport,
@@ -1082,9 +1116,12 @@ impl LinkTransport {
                         },
                     })
                 }
-                ApproveOutcome::Denied { reason, .. } => Err(ResponseError::Denied(
-                    reason.unwrap_or_else(|| "no reason given".into()),
-                )),
+                ApproveOutcome::Denied { reason, .. } => {
+                    self.log_decision(request, emitted, crate::agent::Decision::Denied);
+                    Err(ResponseError::Denied(
+                        reason.unwrap_or_else(|| "no reason given".into()),
+                    ))
+                }
             },
             Err(e) => Err(ResponseError::Unavailable(rejected_paste_message(
                 &e,
@@ -1203,6 +1240,52 @@ impl LinkTransport {
                 )));
             }
             if Instant::now() >= deadline {
+                // `passlane approve` may have taken a response between
+                // this round's look and now. It verifies, hands the
+                // answer over and records the request's state under the
+                // pending store's lock, and writes the decision line
+                // itself, so the state is read under that lock before
+                // anything is said about expiry: a response that was
+                // accepted wins, and its line stays the only one.
+                let state = PendingStore::transaction(&self.dir, |pending| {
+                    pending.find(&emitted.rid).map(|record| record.state.clone())
+                });
+                match state {
+                    Ok(Some(RequestState::Denied)) => {
+                        return Err(ResponseError::Denied(
+                            "the reason, if one was given, is in the output of 'passlane approve'"
+                                .into(),
+                        ));
+                    }
+                    Ok(Some(RequestState::Granted { .. } | RequestState::Consumed)) => {
+                        if let Some((response, held_until)) = self
+                            .store
+                            .take(&request.vault_name, &request.challenge_hex())
+                        {
+                            return Ok(Answer {
+                                response,
+                                origin: AnswerOrigin::SessionAgent,
+                                grant: held_until
+                                    .map_or(AnswerGrant::Once, AnswerGrant::HeldUntil),
+                            });
+                        }
+                    }
+                    // Still pending: nobody answered, and no later
+                    // response is accepted, because the wait ends where
+                    // the window for redeeming one does. `passlane
+                    // approve` wrote no line for this request, so the
+                    // one that says how it ended is written here.
+                    Ok(Some(RequestState::Pending)) => {
+                        self.log_decision(request, emitted, crate::agent::Decision::Expired);
+                    }
+                    // The record is gone, or the store could not be
+                    // read: how the request ended is not known. A record
+                    // is dropped once it is past redeeming whatever its
+                    // state was, an approved one included, so nothing is
+                    // claimed here. A line too few is the lesser fault
+                    // next to one that contradicts `approved`.
+                    Ok(None) | Err(_) => {}
+                }
                 return Err(ResponseError::Unavailable(format!(
                     "no response arrived for request {}… in time; re-run the command to ask \
                      again",
@@ -3328,6 +3411,61 @@ pub(crate) mod tests {
         );
         assert!(err.to_string().starts_with("The approval for save vault 'work' expired at "));
         assert_eq!(rig.terminal().prompts(), 0, "nothing was asked");
+        // The log says the request ran out of time, not that it was
+        // denied (passlane#155).
+        let events = rig.log_lines();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["event"], "decision");
+        assert_eq!(events[0]["id"], emitted.rid.as_str());
+        assert_eq!(events[0]["field"], "save");
+        assert_eq!(events[0]["decision"], "expired");
+    }
+
+    /// A prompt that stood open until the request could no longer be
+    /// redeemed ends as expired, whatever is pasted then, and the log
+    /// says so (passlane#155).
+    #[test]
+    fn interactive_a_paste_after_the_redemption_deadline_is_logged_as_expired() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let rig = Rig::new(true, false, {
+            let reads = reads.clone();
+            pasting(move |_, _| {
+                // The first prompt is cancelled at once. The second is
+                // answered after its request's deadline.
+                if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(2100));
+                Some("anything".into())
+            })
+        });
+        // The scripted terminal reads a paste only once a request has
+        // been shown: this one is, and is cancelled.
+        rig.ask(Operation::Unlock).unwrap_err();
+        assert_eq!(rig.log_lines().len(), 1, "that request, and no decision");
+        let request = request_to(Operation::Unlock);
+        let now = crate::approvals::now_secs();
+        let emitted = EmittedRequest {
+            rid: "0123456789abcdef0123456789abcdef".into(),
+            link: LINK.into(),
+            envelope: String::new(),
+            exp: now - 300,
+            redeem_until: now + 1,
+            response_key: None,
+        };
+        let err = rig
+            .transport
+            .answered_at_the_terminal(&request, &emitted)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            ResponseError::Unavailable(expired_message(&request, emitted.exp))
+        );
+        assert_eq!(rig.terminal().prompts(), 2, "it was asked once more");
+        let events = rig.log_lines();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[1]["id"], emitted.rid.as_str());
+        assert_eq!(events[1]["decision"], "expired");
     }
 
     #[test]
@@ -3654,6 +3792,13 @@ pub(crate) mod tests {
         let answer = rig.ask(Operation::Save).unwrap();
         assert_eq!(answer.response.as_slice(), ANSWER);
         assert_eq!(answer.origin, AnswerOrigin::SessionAgent);
+        // The decision line of an answer that arrives through `passlane
+        // approve` is written there (the verifier of this test writes
+        // none): the command that waited adds no second one
+        // (passlane#155).
+        let events = rig.log_lines();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["event"], "request");
         let shown = rig.terminal().shown();
         assert!(shown[0].link_on_stdout);
         assert!(
@@ -3776,6 +3921,11 @@ pub(crate) mod tests {
         let started = Instant::now();
         let err = rig.ask(Operation::Save).unwrap_err();
         assert!(matches!(err, ResponseError::Denied(_)), "{err:?}");
+        // `passlane approve` writes the denial's line; the command that
+        // waited does not write it again (passlane#155).
+        let events = rig.log_lines();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["event"], "request");
         // The refusal was seen on the very first look, not after a wait:
         // one check before the request went out, one after.
         assert_eq!(
@@ -3787,6 +3937,63 @@ pub(crate) mod tests {
             started.elapsed() < Duration::from_secs(5),
             "a denial ends the wait instead of letting it time out"
         );
+    }
+
+    /// A response that `passlane approve` accepted wins over the end of
+    /// the wait: the command that waited writes no `expired` line next
+    /// to the line `approve` writes (passlane#155).
+    #[test]
+    fn non_interactive_save_does_not_call_an_accepted_response_expired() {
+        // The response is verified and recorded while the command
+        // waits, and its answer never reaches the store this command
+        // looks in: the wait runs out on a request that was approved.
+        let mut rig = Rig::new(
+            false,
+            true,
+            reacting(|keys, dir, _agent, shown| {
+                let blob = phone_answer(keys, shown, Some(ANSWER));
+                approvals::verify_response(
+                    dir,
+                    &blob,
+                    Disposition::Grant,
+                    &crate::approvals::TestKeys,
+                    &|_| Ok(()),
+                )
+                .unwrap();
+            }),
+        );
+        rig.transport.max_wait = Some(Duration::from_millis(60));
+        let err = rig.ask(Operation::Save).unwrap_err();
+        assert!(
+            matches!(err, ResponseError::Unavailable(ref m) if m.contains("in time")),
+            "{err:?}"
+        );
+        let events = rig.log_lines();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["event"], "request");
+    }
+
+    /// A request whose record is gone at the end of the wait may have
+    /// been approved before it was dropped: nothing is claimed about it
+    /// (passlane#155).
+    #[test]
+    fn non_interactive_save_claims_nothing_about_a_request_that_is_gone() {
+        let mut rig = Rig::new(
+            false,
+            true,
+            reacting(|_keys, dir, _agent, _shown| {
+                std::fs::remove_file(dir.join("approval_pending.json")).unwrap();
+            }),
+        );
+        rig.transport.max_wait = Some(Duration::from_millis(60));
+        let err = rig.ask(Operation::Save).unwrap_err();
+        assert!(
+            matches!(err, ResponseError::Unavailable(ref m) if m.contains("in time")),
+            "{err:?}"
+        );
+        let events = rig.log_lines();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["event"], "request");
     }
 
     #[test]
@@ -3892,6 +4099,19 @@ pub(crate) mod tests {
             matches!(err, ResponseError::Unavailable(ref m) if m.contains("in time")),
             "{err:?}"
         );
+        // Nobody answered while the command waited: the request's one
+        // decision line says it expired (passlane#155).
+        let events: Vec<serde_json::Value> =
+            std::fs::read_to_string(state.path().join("approvals.log"))
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[0]["event"], "request");
+        assert_eq!(events[1]["event"], "decision");
+        assert_eq!(events[1]["id"], events[0]["id"]);
+        assert_eq!(events[1]["decision"], "expired");
         // It waited and kept looking — more than the one check an answer
         // already held would have needed.
         assert!(
@@ -4014,7 +4234,41 @@ pub(crate) mod tests {
         );
         rig.ask(Operation::Unlock).unwrap_err();
         let events = rig.log_lines();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[1]["id"], events[0]["id"]);
         assert_eq!(events[1]["decision"], "denied");
+    }
+
+    /// passlane#155: a request that nobody answered is in the log as
+    /// asked, with no decision line. `denied` is the phone's word, and
+    /// the decision of a request answered through `passlane approve` is
+    /// written there, once.
+    #[test]
+    fn a_request_without_an_answer_gets_no_decision_line() {
+        let only_the_request = |rig: &Rig, kind: &str| {
+            let events = rig.log_lines();
+            assert_eq!(events.len(), 1, "{kind}: {events:?}");
+            assert_eq!(events[0]["event"], "request");
+            assert_eq!(events[0]["field"], kind);
+            assert!(events[0].get("decision").is_none(), "{events:?}");
+        };
+
+        // Without a terminal an open prints its link and ends, to be
+        // run again after `passlane approve`: left pending.
+        let rig = Rig::new(false, true, pasting(|_, _| None));
+        rig.ask(Operation::Unlock).unwrap_err();
+        assert_eq!(rig.pending()[0].state, RequestState::Pending);
+        only_the_request(&rig, "unlock");
+
+        // At a terminal, an empty paste cancels: nobody decided.
+        let rig = Rig::new(true, false, pasting(|_, _| None));
+        rig.ask(Operation::Unlock).unwrap_err();
+        only_the_request(&rig, "unlock");
+
+        // And a paste that is no response decides nothing either.
+        let rig = Rig::new(true, false, pasting(|_, _| Some("not an envelope".into())));
+        rig.ask(Operation::Unlock).unwrap_err();
+        only_the_request(&rig, "unlock");
     }
 
     /// A terminal that pastes a valid unlock answer and then answers the
