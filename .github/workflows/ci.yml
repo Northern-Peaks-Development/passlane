@@ -55,43 +55,11 @@ jobs:
       - run: cargo build --locked --workspace --all-targets
       - run: cargo test --locked --workspace --no-fail-fast
       - run: cargo test --locked --bin passlane the_real_ -- --ignored
-      # TEMPORARY (passlane#166), removed before review. The real tests
-      # come first: the store of this runner is as it was found.
-      - name: probe166 the two real tests through the gate, 1500 times
+      # TEMPORARY (passlane#166), removed before review.
+      - name: probe166 processes
         if: always()
-        timeout-minutes: 12
-        shell: bash
-        run: |
-          exe=""
-          for candidate in $(find target -name 'passlane-*.exe'); do
-            if "$candidate" --list --ignored 2>/dev/null | grep -q the_real_store; then exe=$candidate; fi
-          done
-          echo "test binary: $exe"
-          fails=0
-          for i in $(seq 1500); do
-            code=0; timeout 60 "$exe" the_real_ --ignored > out.txt 2>&1 || code=$?
-            if [ $code != 0 ]; then
-              fails=$((fails+1)); echo "--- run $i failed (exit $code)"; grep -v "^$" out.txt | grep -v "^test result\|^failures:\|^running\|RUST_BACKTRACE\|^---- \|^    [a-z_:]*$" | cut -c1-400 | tail -6
-            fi
-            if [ $((i % 100)) = 0 ]; then echo "run $i, failures so far: $fails"; fi
-          done
-          echo "PROBE166 the two real tests through the gate x1500: failures=$fails"
-      - name: probe166 one process among others
-        if: always()
-        timeout-minutes: 4
-        run: cargo test --locked --bin passlane probe166_a -- --ignored --nocapture
-      - name: probe166 lock then the next command
-        if: always()
-        timeout-minutes: 4
-        run: cargo test --locked --bin passlane probe166_b -- --ignored --nocapture
-      - name: probe166 threads through the gate
-        if: always()
-        timeout-minutes: 4
-        run: cargo test --locked --bin passlane probe166_c -- --ignored --nocapture
-      - name: probe166 threads calling directly
-        if: always()
-        timeout-minutes: 4
-        run: cargo test --locked --bin passlane probe166_d -- --ignored --nocapture
+        timeout-minutes: 5
+        run: cargo test --locked --bin passlane probe166_processes -- --ignored --nocapture
 
   linux-keychain:
     # The real CLI on Linux with and without a Secret Service

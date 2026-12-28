@@ -474,6 +474,68 @@ mod tests {
         ));
     }
 
+    /// How many of `threads` threads were inside their call at once, at
+    /// most, when each call goes through [`one_at_a_time`].
+    fn most_calls_at_once(serialized: bool, threads: usize) -> usize {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier, Mutex};
+        let in_the_store = Arc::new(Mutex::new(()));
+        let inside = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        // Every thread is inside its call before any leaves it, unless
+        // the calls are made one at a time.
+        let all_inside = Arc::new(Barrier::new(threads));
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                let (in_the_store, inside, most, all_inside) = (
+                    in_the_store.clone(),
+                    inside.clone(),
+                    most.clone(),
+                    all_inside.clone(),
+                );
+                std::thread::spawn(move || {
+                    one_at_a_time(serialized, &in_the_store, || {
+                        most.fetch_max(inside.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                        if serialized {
+                            std::thread::sleep(Duration::from_millis(20));
+                        } else {
+                            all_inside.wait();
+                        }
+                        inside.fetch_sub(1, Ordering::SeqCst);
+                    })
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        most.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[test]
+    fn calls_to_a_store_that_takes_one_at_a_time_never_overlap() {
+        assert_eq!(most_calls_at_once(true, 4), 1);
+        // Where the store takes them, calls are not held up by each other
+        // (a Keychain read may be waiting on a dialog).
+        assert_eq!(most_calls_at_once(false, 4), 4);
+    }
+
+    #[test]
+    fn a_call_that_panicked_does_not_close_the_store() {
+        let in_the_store = std::sync::Mutex::new(());
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            one_at_a_time(true, &in_the_store, || panic!("a store call that panics"))
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(one_at_a_time(true, &in_the_store, || 42), 42);
+    }
+
+    #[test]
+    fn this_build_serializes_store_calls_on_windows_only() {
+        assert_eq!(STORE_TAKES_ONE_CALL_AT_A_TIME, cfg!(windows));
+        assert_eq!(store_call(|| 7), 7);
+    }
+
     #[test]
     fn a_bounded_wait_returns_the_answer_when_it_comes_in_time() {
         assert_eq!(answer_within(Duration::from_secs(5), || 42), Some(42));
