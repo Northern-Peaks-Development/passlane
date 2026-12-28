@@ -532,28 +532,67 @@ pub fn ask_vault_master_password() -> String {
     ask_master_password(Some(VAULT_SETUP_PASSWORD_QUESTION))
 }
 
+/// The answer to a "row number from the table above" prompt that also
+/// takes "all" (see [`ask_index_or_all`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowAnswer {
+    /// One row of the table.
+    Row(usize),
+    /// Every row of the table: the answer `a`.
+    All,
+}
+
+const QUITTING: &str = "Quitting";
+const INVALID_INDEX: &str = "Invalid index";
+
+/// Ask for one row of the table above. `q` quits; any other answer that
+/// is not a row number, `a` included, is an invalid index.
 pub fn ask_index(
     question: &str,
     max_index: i16,
     help_message: Option<&str>,
 ) -> Result<usize, String> {
-    let answer = ask_with_initial(question, None, help_message);
+    parse_index(&ask_with_initial(question, None, help_message), max_index)
+}
+
+/// [`ask_index`] for a prompt where "all rows" has a meaning: the answer
+/// `a` is [`RowAnswer::All`]. The help message must name that answer.
+pub fn ask_index_or_all(
+    question: &str,
+    max_index: i16,
+    help_message: &str,
+) -> Result<RowAnswer, String> {
+    parse_index_or_all(
+        &ask_with_initial(question, None, Some(help_message)),
+        max_index,
+    )
+}
+
+fn parse_index(answer: &str, max_index: i16) -> Result<usize, String> {
     if answer == "q" {
-        return Err(String::from("Quitting"));
+        return Err(String::from(QUITTING));
     }
+    match answer.parse::<usize>() {
+        Ok(num) if i16::try_from(num).is_ok_and(|num| num <= max_index) => Ok(num),
+        _ => Err(String::from(INVALID_INDEX)),
+    }
+}
+
+fn parse_index_or_all(answer: &str, max_index: i16) -> Result<RowAnswer, String> {
     if answer == "a" {
-        return Ok(usize::MAX);
+        return Ok(RowAnswer::All);
     }
-    match answer.parse::<i16>() {
-        Ok(num) => {
-            if num >= 0 && num <= max_index as i16 {
-                Ok(num.try_into().unwrap())
-            } else {
-                Err(String::from("Invalid index"))
-            }
-        }
-        Err(_) => Err(String::from("Invalid index")),
-    }
+    parse_index(answer, max_index).map(RowAnswer::Row)
+}
+
+/// The confirmation of the answer `a` of the delete prompt: it states
+/// how many entries go, and No is the default.
+pub fn ask_delete_all_listed(question: &str) -> bool {
+    Confirm::new(question)
+        .with_default(false)
+        .with_help_message("Only the entries in the table above are deleted.")
+        .prompt()
+        .or_cancel()
 }
 
 fn ask_address() -> Address {
@@ -980,6 +1019,39 @@ pub fn ask_with_options(question: &str, options: Vec<&str>) -> String {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn a_row_number_within_the_table_is_the_answer() {
+        assert_eq!(parse_index("0", 2), Ok(0));
+        assert_eq!(parse_index("2", 2), Ok(2));
+        assert_eq!(parse_index_or_all("1", 2), Ok(RowAnswer::Row(1)));
+    }
+
+    #[test]
+    fn q_quits_and_anything_else_is_an_invalid_index() {
+        assert_eq!(parse_index("q", 2), Err("Quitting".to_string()));
+        assert_eq!(parse_index_or_all("q", 2), Err("Quitting".to_string()));
+        for answer in ["3", "-1", "", "x", "all", "A", " 1", "99999999999"] {
+            assert_eq!(
+                parse_index(answer, 2),
+                Err("Invalid index".to_string()),
+                "{answer:?}"
+            );
+            assert_eq!(
+                parse_index_or_all(answer, 2),
+                Err("Invalid index".to_string()),
+                "{answer:?}"
+            );
+        }
+    }
+
+    /// 'a' means "all" only where the prompt offers it (passlane#151):
+    /// to 'show' and 'edit' it is any other text.
+    #[test]
+    fn a_is_all_only_for_the_prompt_that_offers_it() {
+        assert_eq!(parse_index_or_all("a", 2), Ok(RowAnswer::All));
+        assert_eq!(parse_index("a", 2), Err("Invalid index".to_string()));
+    }
 
     #[test]
     fn a_path_error_is_the_line_shown_under_the_prompt() {

@@ -130,13 +130,8 @@ impl<'a> MatchHandlerTemplate for EditNoteTemplate<'a> {
             Some("Press q to exit without editing"),
         ) {
             Ok(index) => {
-                if index == usize::MAX {
-                    // ignore
-                    Ok(None)
-                } else {
-                    println!("Editing card with title '{}'...", matches[index].title());
-                    self.edit_and_save_note(&matches[index])
-                }
+                println!("Editing card with title '{}'...", matches[index].title());
+                self.edit_and_save_note(&matches[index])
             }
             Err(message) => Err(Error { message }),
         }
@@ -184,13 +179,8 @@ impl<'a> MatchHandlerTemplate for EditPaymentTemplate<'a> {
             Some("Press q to exit without editing"),
         ) {
             Ok(index) => {
-                if index == usize::MAX {
-                    // ignore
-                    Ok(None)
-                } else {
-                    println!("Editing card with title '{}'...", matches[index].name());
-                    self.edit_and_save(&matches[index])
-                }
+                println!("Editing card with title '{}'...", matches[index].name());
+                self.edit_and_save(&matches[index])
             }
             Err(message) => Err(Error { message }),
         }
@@ -239,13 +229,8 @@ impl<'a> MatchHandlerTemplate for EditTotpTemplate<'a> {
             Some("Press q to exit without editing"),
         ) {
             Ok(index) => {
-                if index == usize::MAX {
-                    // ignore
-                    Ok(None)
-                } else {
-                    println!("Editing TOTP with label '{}'...", matches[index].label());
-                    self.edit_and_save(&matches[index])
-                }
+                println!("Editing TOTP with label '{}'...", matches[index].label());
+                self.edit_and_save(&matches[index])
             }
             Err(message) => Err(Error { message }),
         }
