@@ -463,7 +463,7 @@ pub(crate) fn ask_modified_totp<'a>(the_match: &'a Totp) -> Totp {
         .unwrap();
     let algorithm = ask_with_initial("Algorithm", Some(the_match.algorithm()), None);
     let website = ask_with_initial_optional(
-        "Enter website (optional)",
+        "Enter website (optional):",
         the_match.stored_website(),
         Some("Press enter to keep current value, or type clear to remove"),
         true,
