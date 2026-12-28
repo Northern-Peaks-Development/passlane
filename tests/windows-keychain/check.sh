@@ -35,10 +35,10 @@ mkdir -p "$HOME/.passlane"
 printf '[{"name":"%s","path":"C:\\\\lock-check\\\\none.kdbx"}]' "$vault" > "$HOME/.passlane/vaults.json"
 printf '%s' "$vault" > "$HOME/.passlane/.active_vault"
 
-# cmdkey's arguments start with a slash, which Git Bash would rewrite.
+# Through cmd: cmdkey's arguments start with a slash, which Git Bash
+# would rewrite as paths if it were given them one by one.
 store_password() {
-    MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' \
-        cmdkey "/generic:$item" "/user:$vault" "/pass:a stored master password" > /dev/null
+    cmd //c "cmdkey /generic:$item /user:$vault /pass:a-stored-master-password" > "$out" 2>&1
 }
 
 run() {
