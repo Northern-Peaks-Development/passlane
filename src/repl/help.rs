@@ -94,7 +94,10 @@ import [otp] <file> — Import credentials, or TOTP entries, from a CSV file
   A credentials file should have columns: username, password, title
   (older exports with a 'service' column are also accepted)
   A TOTP file should have columns: label, secret
-  (issuer, algorithm, period, digits and website are optional)"#
+  (issuer, algorithm, period, digits and website are optional)
+
+  The file is the rest of the line: '~' is your home folder, and a name
+  with spaces can be typed as it is, in quotes, or with '\ '."#
         ),
         "export" => println!(
             r#"
@@ -103,7 +106,10 @@ export [type] <file> — Export entries to a CSV file
   export output.csv             Export all credentials
   export cards cards.csv        Export payment cards
   export notes notes.csv        Export secure notes
-  export otp codes.csv          Export TOTP entries, with their secrets"#
+  export otp codes.csv          Export TOTP entries, with their secrets
+
+  The file is the rest of the line: '~' is your home folder, and a name
+  with spaces can be typed as it is, in quotes, or with '\ '."#
         ),
         "lock" => println!(
             r#"
