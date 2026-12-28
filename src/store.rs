@@ -266,8 +266,9 @@ const TOTP_ALGORITHMS: [&str; 3] = ["SHA1", "SHA256", "SHA512"];
 /// Read TOTP entries from a CSV file with the columns `label` and
 /// `secret`, and optionally `issuer`, `algorithm`, `period`, `digits` and
 /// `website` (`url` is accepted for it). Every row must give working
-/// codes: one that does not ends the import with its row number, and
-/// nothing is returned, so a file is imported whole or not at all.
+/// codes. A row that gives none ends the import with an error that names
+/// its row number, and nothing is returned: a file is imported whole or
+/// not at all.
 pub fn read_totp_from_csv(file_path: &str) -> anyhow::Result<Vec<Totp>> {
     let in_file = OpenOptions::new()
         .read(true)
