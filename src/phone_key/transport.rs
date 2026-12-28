@@ -1032,8 +1032,19 @@ impl LinkTransport {
             // zeroized: a refused paste is scrubbed on retry, a
             // verified one at scope exit, and neither lingers in freed
             // memory (the recovery prompt's own protection).
-            let Some(blob) = self.terminal.read_response(PASTE_PROMPT).map(Zeroizing::new)
-            else {
+            let pasted = self.terminal.read_response(PASTE_PROMPT).map(Zeroizing::new);
+            // The prompt may have stood open past the last moment a
+            // response could be redeemed. Whatever was entered then, the
+            // request ran out of time while this command waited: it ends
+            // as the check above ends it, and the log says so.
+            if crate::approvals::now_secs() >= emitted.redeem_until {
+                self.log_decision(request, emitted, crate::agent::Decision::Expired);
+                return Err(ResponseError::Unavailable(expired_message(
+                    request,
+                    emitted.exp,
+                )));
+            }
+            let Some(blob) = pasted else {
                 return Err(ResponseError::Unavailable(CANCELLED.into()));
             };
             if looks_like_sheet_secret(&blob) {
@@ -1259,18 +1270,21 @@ impl LinkTransport {
                             });
                         }
                     }
-                    // Still pending, or already dropped as past
-                    // redeeming: nobody answered, and no later response
-                    // is accepted, because the wait ends where the
-                    // window for redeeming one does. `passlane approve`
-                    // wrote no line for this request, so the one that
-                    // says how it ended is written here.
-                    Ok(Some(RequestState::Pending) | None) => {
+                    // Still pending: nobody answered, and no later
+                    // response is accepted, because the wait ends where
+                    // the window for redeeming one does. `passlane
+                    // approve` wrote no line for this request, so the
+                    // one that says how it ended is written here.
+                    Ok(Some(RequestState::Pending)) => {
                         self.log_decision(request, emitted, crate::agent::Decision::Expired);
                     }
-                    // The store could not be read: what happened to the
-                    // request is not known, so nothing is claimed.
-                    Err(_) => {}
+                    // The record is gone, or the store could not be
+                    // read: how the request ended is not known. A record
+                    // is dropped once it is past redeeming whatever its
+                    // state was, an approved one included, so nothing is
+                    // claimed here. A line too few is the lesser fault
+                    // next to one that contradicts `approved`.
+                    Ok(None) | Err(_) => {}
                 }
                 return Err(ResponseError::Unavailable(format!(
                     "no response arrived for request {}… in time; re-run the command to ask \
@@ -3407,6 +3421,53 @@ pub(crate) mod tests {
         assert_eq!(events[0]["decision"], "expired");
     }
 
+    /// A prompt that stood open until the request could no longer be
+    /// redeemed ends as expired, whatever is pasted then, and the log
+    /// says so (passlane#155).
+    #[test]
+    fn interactive_a_paste_after_the_redemption_deadline_is_logged_as_expired() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let rig = Rig::new(true, false, {
+            let reads = reads.clone();
+            pasting(move |_, _| {
+                // The first prompt is cancelled at once. The second is
+                // answered after its request's deadline.
+                if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(2100));
+                Some("anything".into())
+            })
+        });
+        // The scripted terminal reads a paste only once a request has
+        // been shown: this one is, and is cancelled.
+        rig.ask(Operation::Unlock).unwrap_err();
+        assert_eq!(rig.log_lines().len(), 1, "that request, and no decision");
+        let request = request_to(Operation::Unlock);
+        let now = crate::approvals::now_secs();
+        let emitted = EmittedRequest {
+            rid: "0123456789abcdef0123456789abcdef".into(),
+            link: LINK.into(),
+            envelope: String::new(),
+            exp: now - 300,
+            redeem_until: now + 1,
+            response_key: None,
+        };
+        let err = rig
+            .transport
+            .answered_at_the_terminal(&request, &emitted)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            ResponseError::Unavailable(expired_message(&request, emitted.exp))
+        );
+        assert_eq!(rig.terminal().prompts(), 2, "it was asked once more");
+        let events = rig.log_lines();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[1]["id"], emitted.rid.as_str());
+        assert_eq!(events[1]["decision"], "expired");
+    }
+
     #[test]
     fn interactive_a_cancelled_paste_says_so_in_one_sentence() {
         let rig = Rig::new(true, false, pasting(|_, _| None));
@@ -3899,6 +3960,29 @@ pub(crate) mod tests {
                     &|_| Ok(()),
                 )
                 .unwrap();
+            }),
+        );
+        rig.transport.max_wait = Some(Duration::from_millis(60));
+        let err = rig.ask(Operation::Save).unwrap_err();
+        assert!(
+            matches!(err, ResponseError::Unavailable(ref m) if m.contains("in time")),
+            "{err:?}"
+        );
+        let events = rig.log_lines();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["event"], "request");
+    }
+
+    /// A request whose record is gone at the end of the wait may have
+    /// been approved before it was dropped: nothing is claimed about it
+    /// (passlane#155).
+    #[test]
+    fn non_interactive_save_claims_nothing_about_a_request_that_is_gone() {
+        let mut rig = Rig::new(
+            false,
+            true,
+            reacting(|_keys, dir, _agent, _shown| {
+                std::fs::remove_file(dir.join("approval_pending.json")).unwrap();
             }),
         );
         rig.transport.max_wait = Some(Duration::from_millis(60));

@@ -258,7 +258,8 @@ timely decision; replays are refused exactly once.
   - `denied` — the owner refused. Nothing else is written as `denied`.
   - `expired` — nobody answered a phone-held key's request in time, and
     the command that asked was still waiting: at its prompt, or a save
-    without a terminal that waits for `passlane approve`.
+    without a terminal that waits for `passlane approve`. A command that
+    cannot tell how its request ended writes no line.
 
   There is one `decision` line per decision, written by the command that
   verifies the response: the one that asked, for a response pasted at its
