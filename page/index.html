@@ -30,23 +30,21 @@
         (<code>passlane hwkey add --phone</code> on the computer) is held by
         the Passlane app, and requests to open or save such a vault are
         answered there.</li>
-      <li><code>/pair.html#…</code> — no page is served here: that link pairs
-        the iOS app (<code>passlane approvals pair</code> on the computer), and
-        iOS routes it to the app through this domain's
-        <code>apple-app-site-association</code>. The pairing secret and the
-        request envelope ride the fragment all the same.</li>
+      <li><code>/pair.html#…</code> — that link pairs the Passlane app
+        (<code>passlane approvals pair</code> on the computer), and iOS routes
+        it to the app through this domain's
+        <code>apple-app-site-association</code>. In a browser it is a fixed
+        page without any script, which says to open the link in the app: the
+        pairing secret in the fragment is for the app alone.</li>
     </ul>
     <p>
       No secrets reach this site's server: everything sensitive travels in the
       URL fragment and inside end-to-end encrypted envelopes whose keys are
-      pinned between your terminal and this device at enrollment.
+      pinned between your terminal and this device at enrollment. The
+      enrollment and the approval page take the fragment out of their address
+      as soon as they have read it.
     </p>
   </main>
-  <script type="module">
-    // Vault keys an earlier version of this page stored in this browser
-    // are deleted on load, with a notice that names their vaults.
-    import { showRemovedKeysNotice } from "./js/retired-keys.js";
-    showRemovedKeysNotice();
-  </script>
+  <script type="module" src="./js/index.js"></script>
 </body>
 </html>

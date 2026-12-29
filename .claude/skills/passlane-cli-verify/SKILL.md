@@ -395,7 +395,13 @@ SIM="$PWD/target/debug/examples/sim-app"; AG="$PWD/target/debug/passlane-agent" 
   `page/` locally over https, open it in a headless browser with a virtual passkey
   authenticator, enroll with `$P approvals enroll --page <local URL>`, and approve the link
   an `ask` entry's refused read prints. Never the deployed page. Its unit tests are
-  `cd page && node tests/run.mjs`.
+  `cd page && node tests/run.mjs`. Serve it with the deployment's response headers:
+  `page/tests/serve.mjs` exports `handler` (plain http when run directly; for https wrap
+  it in `node:https` with a throwaway `openssl` certificate for `localhost`, and start
+  Chrome with `--ignore-certificate-errors`, which WebAuthn accepts). A script or a style
+  the content policy refuses then fails here as it would in production; the browser's
+  log (CDP `Log.entryAdded`) shows the refusal. `enroll` copies its link to the real
+  clipboard at a pty: save and restore the clipboard around it.
 
 ## Gotchas
 

@@ -1,7 +1,8 @@
 // The enrollment page (SPEC §6): one-time, at the computer.
 //
 // Fragment: #n=<enrollment nonce hex>&c=<CLI encryption public key hex>
-// (everything stays in the fragment; the server never sees it).
+// (everything stays in the fragment; the server never sees it, and the
+// page removes it from its address as soon as it is read).
 //
 // Ceremony:
 //   1. generate the page's ECDH encryption identity (non-extractable);
@@ -17,6 +18,7 @@
 // key id (the `rkid` of future requests).
 
 import { decode as cborDecode, parseAttestationObject } from "./cbor.js";
+import { takeFragment } from "./fragment.js";
 import { kid } from "./hpke.js";
 import {
   generateEnrollmentKey,
@@ -63,7 +65,8 @@ export function parseEnrollFragment(hash) {
   const s = params.get("s");
   if (!n || !c || !s) {
     throw new Error(
-      "the link is incomplete: it needs the nonce (n=…), the CLI encryption key (c=…) and the CLI verifying key (s=…)",
+      "the link is incomplete: it needs the nonce (n=…), the CLI encryption key (c=…) and the CLI verifying key (s=…). " +
+        "Open the page through the link passlane printed; after a reload, open the link again",
     );
   }
   const nonce = fromHex(n);
@@ -191,12 +194,15 @@ function requireSecureContext() {
 }
 
 async function main() {
+  // The link's material is read out of the address and taken out of it,
+  // before anything else happens on the page (js/fragment.js).
+  const hash = takeFragment();
   // Vault keys an earlier version of this page stored in this browser
   // are deleted on load, with a notice that names their vaults —
   // before an enrollment can write its record over one of them.
   await showRemovedKeysNotice();
   try {
-    const parsed = parseEnrollFragment(location.hash);
+    const parsed = parseEnrollFragment(hash);
     $("link-ok").hidden = false;
     // The first 8 hex chars of the enrollment nonce: the terminal prints
     // the same value, so a stale tab (a link from an earlier enroll run)

@@ -29,7 +29,7 @@ function makeElement() {
   };
 }
 
-function installDom({ withLinkId = true, hash = "" } = {}) {
+function installDom({ withLinkId = true, hash = "", pathname = "/enroll.html" } = {}) {
   const elements = {
     "link-ok": makeElement(),
     start: makeElement(),
@@ -41,7 +41,18 @@ function installDom({ withLinkId = true, hash = "" } = {}) {
     createElement: makeElement,
   };
   globalThis.window = { isSecureContext: true };
-  globalThis.location = { hostname: "page.test", hash };
+  globalThis.location = { hostname: "page.test", pathname, search: "", hash };
+  // The address as a browser keeps it: replaceState rewrites it in
+  // place, and the tests read back what is left of the fragment.
+  globalThis.history = {
+    state: null,
+    replaced: [],
+    replaceState(_state, _unused, url) {
+      this.replaced.push(url);
+      const at = url.indexOf("#");
+      globalThis.location.hash = at < 0 ? "" : url.slice(at);
+    },
+  };
   return elements;
 }
 
@@ -49,6 +60,7 @@ function uninstallDom() {
   delete globalThis.document;
   delete globalThis.window;
   delete globalThis.location;
+  delete globalThis.history;
 }
 
 export async function runDomTests() {
@@ -111,6 +123,44 @@ export async function runDomTests() {
       "the fragment error must be visible",
     );
     assert(elements.start.disabled === true, "start must stay disabled on a bad link");
+    uninstallDom();
+  });
+
+  // The link's material leaves the address as soon as the page has read
+  // it (js/fragment.js): the page still works from what it read, and
+  // the address, which the browser keeps, holds the bare path.
+  await test("dom: the enrollment page takes the fragment out of its address", async () => {
+    const elements = installDom({ withLinkId: true, hash });
+    const { location, history } = globalThis;
+    await import(`../js/enroll.js?dom=${Date.now()}-${Math.random()}`);
+    assert(location.hash === "", `the address still carries '${location.hash}'`);
+    assert(
+      history.replaced.length === 1 && history.replaced[0] === "/enroll.html",
+      `replaced with: ${JSON.stringify(history.replaced)}`,
+    );
+    assert(elements["link-id"].textContent === "0a0b0c0d", "the link was read first");
+    assert(elements.start.disabled === false, "and the enrollment can start");
+    uninstallDom();
+  });
+
+  await test("dom: the approval page takes the fragment out of its address", async () => {
+    const elements = installDom({ hash: "#not-an-envelope", pathname: "/approve.html" });
+    const { location, history } = globalThis;
+    await import(`../js/approve.js?dom=${Date.now()}-${Math.random()}`);
+    assert(location.hash === "", `the address still carries '${location.hash}'`);
+    assert(
+      history.replaced.length === 1 && history.replaced[0] === "/approve.html",
+      `replaced with: ${JSON.stringify(history.replaced)}`,
+    );
+    // main() goes on with what it read: this fragment is no envelope,
+    // and the page says so once its first await has passed.
+    for (let i = 0; i < 20 && elements.status.textContent === ""; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert(
+      elements.status.textContent.includes("does not carry a valid request envelope"),
+      `status: '${elements.status.textContent}'`,
+    );
     uninstallDom();
   });
 
