@@ -11,8 +11,8 @@
 [Individual Contributor License Agreement, version 2.2](https://www.apache.org/licenses/icla.pdf).
 Sections 1 to 8 follow it. The changes: the party is Northern Peaks Development Oy instead of the Foundation;
 section 2 says in words that the licence covers licensing under other terms and distribution through
-application stores; sections 9 to 11 are added (the owner's promise to keep the contribution free
-software, moral rights, how the agreement is signed).
+application stores; sections 9 to 12 are added (the owner's promise to keep the contribution free
+software, moral rights, how the agreement is signed, the governing law).
 
 ---
 
@@ -117,9 +117,8 @@ make these representations inaccurate in any respect.
 
 ## 9. The Owner's Promise
 
-`[OWNER: keep or delete this section. The Apache agreement has no such promise; agreements in the
-style of Project Harmony do. It costs nothing while the Project stays GPL and makes the agreement
-easier to sign.]`
+This section is not in the Apache agreement; agreements in the style of Project Harmony carry such a
+promise.
 
 If the Owner includes Your Contribution in a release of the Project, the Owner will also make that
 Contribution available under the GNU General Public License, version 3 or any later version, as
@@ -127,8 +126,8 @@ part of that release. Nothing in this agreement obliges the Owner to use a Contr
 
 ## 10. Moral Rights
 
-`[OWNER: keep or delete this section. The Apache agreement is silent on moral rights; in Finland and
-other European countries they cannot be transferred, and a waiver is valid only within limits.]`
+This section is not in the Apache agreement, which is silent on moral rights. It asks for a promise
+about how they are used, not for their transfer.
 
 To the extent the law allows, You agree not to assert Your moral rights in a Contribution in a way
 that would prevent the Owner or its licensees from using the Contribution as this agreement
@@ -141,7 +140,13 @@ comment on a pull request of the Project that says that You have read this agree
 version, states that You agree to it, and gives Your full name. The agreement then covers that
 Contribution and Your later ones. The Owner keeps a record of the comment.
 
-`[OWNER: decide whether to name a governing law and a venue. The Apache agreement names none.]`
+## 12. Governing Law
+
+`[OWNER: confirm Finnish law and the courts of Finland. The Apache agreement names no law and no
+venue.]`
+
+This agreement is governed by the laws of Finland, excluding its rules on the choice of law. Disputes
+that arise from it are settled by the courts of Finland.
 
 `[OWNER: this agreement is for individuals. A company that contributes as a company would need a
 corporate version (the Apache Corporate CLA is the matching template); none is drafted.]`

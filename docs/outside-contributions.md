@@ -25,6 +25,10 @@ Every commit that touches the three crates was authored by the project's maintai
 Peaks Development Oy, the copyright holder. Some carry `Co-Authored-By` lines of the AI tools the
 maintainer worked with; no commit there has an outside author or co-author.
 
+`[OWNER: confirm. The commits are authored by a person; that the company is the copyright holder of
+that code rests on an arrangement between the two (employment or an assignment), which this
+repository cannot show.]`
+
 ### How to check this again
 
 ```bash
