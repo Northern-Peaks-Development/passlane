@@ -54,13 +54,41 @@ done
 while [[ "$PAGE_DIR" == */ ]]; do PAGE_DIR="${PAGE_DIR%/}"; done
 # The upload decides what stays in the bucket, so a directory that is not
 # the page must stop here, before anything is uploaded or removed.
-for required in index.html approve.html enroll.html pair.html headers.json \
-                .well-known/apple-app-site-association; do
+for required in index.html approve.html enroll.html pair.html test.html style.css \
+                headers.json .well-known/apple-app-site-association; do
   if [[ ! -f "$PAGE_DIR/$required" ]]; then
     echo "$PAGE_DIR is not the page directory: it has no $required" >&2
     exit 2
   fi
 done
+# The same for what the pages load: every script and stylesheet a page
+# names, and every module a script imports, has to be in the directory.
+# A site with a page whose script is missing must not replace a whole one.
+if ! python3 - "$PAGE_DIR" <<'PYEOF'
+import os, re, sys
+root = sys.argv[1]
+missing = []
+def need(path, by):
+    if not os.path.isfile(os.path.join(root, path)):
+        missing.append(f"{path} (loaded by {by})")
+pages = sorted(n for n in os.listdir(root) if n.endswith(".html"))
+for name in pages:
+    html = open(os.path.join(root, name), encoding="utf-8").read()
+    for ref in re.findall(r'<(?:script|link)\b[^>]*\b(?:src|href)="\./([^"#?]+)"', html):
+        need(ref, name)
+js = os.path.join(root, "js")
+for name in sorted(os.listdir(js)) if os.path.isdir(js) else []:
+    if name.endswith(".js"):
+        text = open(os.path.join(js, name), encoding="utf-8").read()
+        for ref in re.findall(r'(?:from|import)\s*\(?\s*"\./([^"]+\.js)"', text):
+            need("js/" + ref, "js/" + name)
+for m in missing:
+    print(f"{root} is not a whole page directory: it has no {m}", file=sys.stderr)
+sys.exit(1 if missing else 0)
+PYEOF
+then
+  exit 2
+fi
 # Scratch files of this run (lists, CloudFront configurations).
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -126,6 +154,9 @@ site_files() {
   find "$PAGE_DIR/js" -maxdepth 1 -type f -name '*.js' -print0
   find "$PAGE_DIR/.well-known" -maxdepth 1 -type f -name 'apple-app-site-association' -print0
 }
+# Listed before the first upload: a directory the list cannot be made
+# for ends the run here, with the bucket as it was.
+site_files > "$WORK/site-files"
 # The page is versionless: keep everything short-lived so fixes propagate.
 HTML_CACHE="no-cache"
 ASSET_CACHE="max-age=300"
@@ -139,7 +170,7 @@ while IFS= read -r -d '' f; do
                # content type, served without a redirect.
                upload "$f" "application/json" "$ASSET_CACHE" ;;
   esac
-done < <(site_files)
+done < "$WORK/site-files"
 
 # What the bucket holds beyond the files just uploaded is removed: a
 # file that left the tree, a generated file an earlier run uploaded.
