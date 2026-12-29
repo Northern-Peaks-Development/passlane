@@ -21,9 +21,9 @@ Both are licensed under GPL-3.0-or-later like the rest of the repository, and ne
 agreement. `passlane-agent` depends on `passlane-approval`, not the other way round, so nothing of
 `afeac93` is compiled into the three crates.
 
-Every commit that touches the three crates was authored by the project owner. Some carry
-`Co-Authored-By` lines of the AI tools the owner worked with; no commit there has an outside author
-or co-author.
+Every commit that touches the three crates was authored by the project's maintainer, for Northern
+Peaks Development Oy, the copyright holder. Some carry `Co-Authored-By` lines of the AI tools the
+maintainer worked with; no commit there has an outside author or co-author.
 
 ### How to check this again
 

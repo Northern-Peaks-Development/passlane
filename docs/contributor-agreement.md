@@ -9,7 +9,7 @@
 
 **Source of the template:** the Apache Software Foundation's
 [Individual Contributor License Agreement, version 2.2](https://www.apache.org/licenses/icla.pdf).
-Sections 1 to 8 follow it. The changes: the party is the project owner instead of the Foundation;
+Sections 1 to 8 follow it. The changes: the party is Northern Peaks Development Oy instead of the Foundation;
 section 2 says in words that the licence covers licensing under other terms and distribution through
 application stores; sections 9 to 11 are added (the owner's promise to keep the contribution free
 software, moral rights, how the agreement is signed).
@@ -17,8 +17,7 @@ software, moral rights, how the agreement is signed).
 ---
 
 Thank you for your interest in Passlane ("the Project"), which is maintained by
-`[OWNER: the legal name of the copyright holder — the person, or the company behind Northern Peaks
-Development — and its country]` ("the Owner").
+Northern Peaks Development Oy, a Finnish limited company ("the Owner").
 
 The Passlane iOS app is distributed under terms other than the GNU General Public License that the
 Project is published under. For that the Owner needs, for every contribution to the code the app

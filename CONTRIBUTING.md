@@ -53,20 +53,21 @@ The Passlane iOS app links three crates of this repository:
 | `passlane-ffi` | `crates/passlane-ffi/` |
 
 The app is distributed through the App Store under its own licence. That is possible only because
-the code of these crates has one copyright holder, who can license it under terms other than the GPL.
+the code of these crates has one copyright holder, Northern Peaks Development Oy, which can license it
+under terms other than the GPL.
 Code that somebody else contributed under GPL-3.0-or-later alone could not be shipped in the app.
 
 So a pull request from outside the organization that changes a file under these three paths can be
 merged only after its author has signed the
 [contributor agreement](docs/contributor-agreement.md). The same holds for any file that these crates
 compile in, should one ever live outside the three paths. In the agreement you keep the copyright of
-your contribution and grant the project owner a licence that allows relicensing it.
+your contribution and grant Northern Peaks Development Oy a licence that allows relicensing it.
 
 **Everything else needs no agreement**: the CLI (`src/`), `crates/passlane-agent`, the binding
 generators (`crates/uniffi-bindgen*`), the approval page (`page/`), tests, documentation and CI. Those
 contributions stay GPL-3.0-or-later like the rest.
 
-> The agreement is a **draft** that the project owner has not adopted yet (see the notice at its top).
+> The agreement is a **draft** that Northern Peaks Development Oy has not adopted yet (see the notice at its top).
 > Until it is adopted, it cannot be signed, and outside changes to the three crates wait. If your
 > change can be made in the CLI alone, it does not have to wait.
 
