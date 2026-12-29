@@ -1,6 +1,7 @@
 use crate::actions::Action;
 use crate::completion_cache;
 use crate::keychain;
+use crate::session_agent::RevokeOutcome;
 use crate::vault_registry;
 use passlane_core::vault::entities::Error;
 
@@ -50,33 +51,94 @@ fn lock_vault(name: &str) -> String {
     message
 }
 
+/// What `lock --all` says about the sessions the agent held for vaults
+/// that are not registered (any more), after everything was revoked.
+fn unregistered_sessions_line(outcome: RevokeOutcome) -> Option<String> {
+    match outcome {
+        RevokeOutcome::Revoked(strays) if strays > 0 => Some(format!(
+            "Revoked {strays} agent session(s) of unregistered vaults"
+        )),
+        RevokeOutcome::Failed => {
+            Some("WARNING: agent sessions may still be live (see the warning above)".to_string())
+        }
+        RevokeOutcome::Revoked(_) | RevokeOutcome::AgentAbsent => None,
+    }
+}
+
+/// The result of `lock --all`: one line per registered vault (or that
+/// there is none), then what the agent held beyond those.
+fn lock_all_summary(mut lines: Vec<String>, agent: RevokeOutcome) -> String {
+    if lines.is_empty() {
+        lines.push("No vaults configured".to_string());
+    }
+    lines.extend(unregistered_sessions_line(agent));
+    lines.join("\n")
+}
+
 impl Action for LockAction {
     fn run(&self) -> Result<String, Error> {
         if self.all {
             let vaults = vault_registry::load()?;
-            if vaults.is_empty() {
-                return Ok("No vaults configured".to_string());
-            }
             let lines: Vec<String> = vaults.iter().map(|v| lock_vault(&v.name)).collect();
-            // Also drop any agent session left for unregistered vaults.
-            let mut summary = lines.join("\n");
-            match crate::session_agent::revoke_all_sessions() {
-                crate::session_agent::RevokeOutcome::Revoked(strays) if strays > 0 => {
-                    summary.push_str(&format!(
-                        "\nRevoked {strays} agent session(s) of unregistered vaults"
-                    ));
-                }
-                crate::session_agent::RevokeOutcome::Failed => {
-                    summary.push_str(
-                        "\nWARNING: agent sessions may still be live (see the warning above)",
-                    );
-                }
-                _ => {}
-            }
-            Ok(summary)
+            // The agent is asked whatever the registry holds: a session
+            // can outlive the registration of its vault, and "everything"
+            // includes it.
+            Ok(lock_all_summary(
+                lines,
+                crate::session_agent::revoke_all_sessions(),
+            ))
         } else {
             let config = vault_registry::current()?;
             Ok(lock_vault(&config.name))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_all_reports_each_vault_and_then_the_agents_other_sessions() {
+        let vaults = || {
+            vec![
+                "Vault 'a' locked".to_string(),
+                "Vault 'b' locked".to_string(),
+            ]
+        };
+        assert_eq!(
+            lock_all_summary(vaults(), RevokeOutcome::AgentAbsent),
+            "Vault 'a' locked\nVault 'b' locked"
+        );
+        assert_eq!(
+            lock_all_summary(vaults(), RevokeOutcome::Revoked(0)),
+            "Vault 'a' locked\nVault 'b' locked"
+        );
+        assert_eq!(
+            lock_all_summary(vaults(), RevokeOutcome::Revoked(2)),
+            "Vault 'a' locked\nVault 'b' locked\n\
+             Revoked 2 agent session(s) of unregistered vaults"
+        );
+        assert!(
+            lock_all_summary(vaults(), RevokeOutcome::Failed)
+                .ends_with("WARNING: agent sessions may still be live (see the warning above)")
+        );
+    }
+
+    #[test]
+    fn lock_all_with_no_vault_registered_still_reports_the_agent() {
+        assert_eq!(
+            lock_all_summary(Vec::new(), RevokeOutcome::AgentAbsent),
+            "No vaults configured"
+        );
+        assert_eq!(
+            lock_all_summary(Vec::new(), RevokeOutcome::Revoked(1)),
+            "No vaults configured\nRevoked 1 agent session(s) of unregistered vaults"
+        );
+        assert_eq!(
+            lock_all_summary(Vec::new(), RevokeOutcome::Failed),
+            "No vaults configured\n\
+             WARNING: agent sessions may still be live (see the warning above)"
+        );
     }
 }

@@ -53,6 +53,12 @@ pub(crate) trait AnswerStore: Send + Sync {
     /// Whether anything is running that could hold an answer at all.
     fn is_running(&self) -> bool;
 
+    /// The vault's file carries this challenge now (lower-case hex), as
+    /// read when the vault is opened: timed answers held for an earlier
+    /// version of the file can go. Stores that hold nothing across
+    /// commands have nothing to do.
+    fn vault_challenge(&self, _vault: &str, _challenge_hex: &str) {}
+
     /// Hold an answer for later commands (the deposit-offer,
     /// passlane#77; a timed-scoped approval, passlane#94): starts an
     /// agent when none is running and that is allowed, and holds for
@@ -118,6 +124,10 @@ impl AnswerStore for FreshAnswerStore {
 
     fn is_running(&self) -> bool {
         self.inner.is_running()
+    }
+
+    fn vault_challenge(&self, vault: &str, challenge_hex: &str) {
+        self.inner.vault_challenge(vault, challenge_hex)
     }
 
     fn deposit(
@@ -690,6 +700,15 @@ impl ResponseSource for LinkTransport {
             return Err(ResponseError::Unavailable(removal_needs_a_terminal(
                 &request.vault_name,
             )));
+        }
+
+        // An open's challenge is the file's own, read from its header:
+        // whoever holds answers across commands learns that answers for
+        // an earlier version of the file are of no use. A save's
+        // challenge says nothing of the kind until the save is done.
+        if request.operation == Operation::Unlock {
+            self.store
+                .vault_challenge(&request.vault_name, &challenge_hex);
         }
 
         // An answer granted earlier — `unlock --session`, or an approval
@@ -1483,6 +1502,8 @@ pub(crate) mod tests {
         answers: Mutex<HashMap<(String, String), Held>>,
         takes: AtomicUsize,
         deposits: AtomicUsize,
+        /// Every (vault, challenge) the store was told is a file's own.
+        named: Mutex<Vec<(String, String)>>,
     }
 
     impl MemoryStore {
@@ -1512,6 +1533,11 @@ pub(crate) mod tests {
         /// How many times the deposit-offer's acceptance reached the store.
         pub(crate) fn deposits(&self) -> usize {
             self.deposits.load(Ordering::SeqCst)
+        }
+
+        /// The challenges the store was told are a vault file's own.
+        pub(crate) fn named_challenges(&self) -> Vec<(String, String)> {
+            self.named.lock().unwrap().clone()
         }
 
         /// Whether an answer is held for exactly this vault and challenge.
@@ -1558,6 +1584,21 @@ pub(crate) mod tests {
 
         fn is_running(&self) -> bool {
             true
+        }
+
+        fn vault_challenge(&self, vault: &str, challenge_hex: &str) {
+            self.named
+                .lock()
+                .unwrap()
+                .push((vault.to_string(), challenge_hex.to_string()));
+            // The agent's own semantics: the vault's timed answers for
+            // another challenge end, single-use ones are left.
+            self.answers
+                .lock()
+                .unwrap()
+                .retain(|(held_vault, held_challenge), (_, expiry)| {
+                    held_vault != vault || held_challenge == challenge_hex || expiry.is_none()
+                });
         }
 
         fn deposit(
@@ -3321,6 +3362,44 @@ pub(crate) mod tests {
         assert_eq!(answer.origin, AnswerOrigin::SessionAgent);
         assert!(rig.terminal().shown().is_empty(), "no request went out");
         assert!(rig.terminal().notes().is_empty(), "and nothing was said");
+    }
+
+    /// An open names the file's challenge to the store, which lets go of
+    /// timed answers for an earlier version of the file. A save's
+    /// challenge is not the file's until the save is done, so a save
+    /// names nothing.
+    #[test]
+    fn an_open_names_the_files_challenge_and_a_save_does_not() {
+        let rig = Rig::new(
+            true,
+            true,
+            Box::new(|_| Arc::new(ScriptedTerminal::new(None, Box::new(|_| None)))),
+        );
+        let agent = rig.agent.clone().expect("agent");
+        let (current, earlier, pending) = ("5a".repeat(32), "11".repeat(32), "22".repeat(32));
+        agent.deposit_timed("work", &current, ANSWER);
+        agent.deposit_timed("work", &earlier, ANSWER);
+        agent.deposit("work", &pending, ANSWER);
+        agent.deposit_timed("home", &earlier, ANSWER);
+
+        let answer = rig.ask(Operation::Unlock).unwrap();
+        assert_eq!(answer.origin, AnswerOrigin::SessionAgent);
+        assert_eq!(
+            agent.named_challenges(),
+            [("work".to_string(), current.clone())]
+        );
+        assert!(!agent.holds("work", &earlier), "the earlier file's answer");
+        assert!(agent.holds("work", &current));
+        assert!(agent.holds("work", &pending), "a single-use answer stays");
+        assert!(
+            agent.holds("home", &earlier),
+            "another vault's answer stays"
+        );
+
+        // The save's fresh challenge: asked for, never named.
+        let _ = rig.ask(Operation::Save);
+        assert_eq!(agent.named_challenges().len(), 1);
+        assert!(agent.holds("work", &current));
     }
 
     /// The second line of a run's second block (the save after the

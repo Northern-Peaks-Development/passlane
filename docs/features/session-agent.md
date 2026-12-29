@@ -49,8 +49,8 @@ A **session** is one granted approval:
 | Kind | Holds | Created by | Ends |
 | --- | --- | --- | --- |
 | `unlock` | what opens the vault with no prompt: the master password, plus the hardware-key factor when it is one a session can hold (see below) | `passlane unlock --session` (later: a phone approval of `Operation::Unlock`) | expiry, revoke, `lock`, agent stop |
-| `challenge_response` | a phone-held key's 20-byte answer for one vault file version, keyed by the challenge it answers | `passlane approve --response`, `unlock --session`, an approval granted with the **timed scope** pasted at the terminal (passlane#94) | first use (single-use ones), expiry, revoke, `lock`, agent stop |
-| `reveal` | no secret — a recorded "approve for this session" covering one entry field | the ask flow's *Approve for this session* | first use (`once`), expiry, revoke, `lock`, agent stop |
+| `challenge_response` | a phone-held key's 20-byte answer for one vault file version, keyed by the challenge it answers | `passlane approve --response`, `unlock --session`, an approval granted with the **timed scope** pasted at the terminal (passlane#94) | first use or the deadline (single-use ones), expiry, an open of the vault after its file was saved again (timed ones), revoke, `lock`, agent stop |
+| `reveal` | no secret — a recorded "approve for this session" covering one entry field | the ask flow's *Approve for this session* | first use or the deadline (`once`), expiry, revoke, `lock`, agent stop |
 
 Reveal sessions are keyed by the entry's **stable UUID** (the title travels
 along for display and audit only), so a different entry that reuses a
@@ -58,6 +58,32 @@ title — or a new one created with it — never inherits an approval.
 
 Scopes come from the approval protocol (`passlane-approval`): `once`
 dies on first use, `timed { seconds }` is reusable until it expires.
+
+**How long a `once` session lives.** A session granted once is for the
+command that asked, and it waits for that command for a bounded time:
+at most 30 minutes (the window in which an approval response can be
+redeemed), never longer than the agent's cap, and for an answer handed
+over by `passlane approve` until the redemption deadline of its request,
+which is when the waiting command gives up. Unused at that deadline it
+ends like a timed session at its expiry: it is erased, subscribers get
+`session_expired`, and nothing serves it afterwards. `passlane sessions
+list` shows both ends: `on first use, or in 1764s (…)`.
+
+**Answers for a file that was saved again.** A phone-held key's answer
+opens one version of the vault file. Every open of such a vault tells
+the agent the challenge the file carries now, and the agent ends the
+vault's timed answers for any other challenge. A single-use answer for
+another challenge is left to its deadline: it may be a save's answer on
+its way to the command that waits for it.
+
+**Sessions follow the vault's name.** The agent files what it holds
+under the vault's name. `passlane vault rename` and `passlane vault
+remove` therefore end the sessions, and erase the pending response
+keys, held under the name the vault had, and say how many
+(`Revoked 1 agent session(s) of vault 'work'.`); when the agent is
+running and the revocation fails they say so, as `lock` does. After a
+rename the vault is locked as far as the agent goes: `passlane unlock
+--session` under the new name starts a new session.
 A `timed` unlock session is what lets **one approval serve many CLI
 uses** — every command that opens the vault asks the agent first, so no
 password prompt and no keychain write happens until the session ends.
@@ -154,11 +180,12 @@ and the CLI falls back to its keychain/prompt flow.
 The wire protocol is 4-byte big-endian length + JSON frames of
 requests/responses (`ping`, `create_session`, `get_unlock_factors`,
 `check_reveal`, `list_sessions`, `revoke_session`, `revoke_vault`,
-`revoke_all`, `lock`, `subscribe`, and `hold_response_key`,
+`revoke_all`, `lock`, `subscribe`, `drop_other_challenge_responses`, and `hold_response_key`,
 `get_response_key`, `drop_response_key`, `redeem_response_key` for the
 response keys of pending requests); see `crates/passlane-agent/src/protocol.rs`.
 A client checks the agent's protocol dialect (`ping`) before trusting it
-with a session. The dialect is 4 since the response keys were added: an
+with a session. The dialect is 5 since `once` sessions got a deadline and
+`drop_other_challenge_responses` was added (4 added the response keys): an
 agent left running from an older passlane is refused with a message
 that says to restart it. Secrets travel only over the local socket in
 `SecretString` wrappers that zeroize on drop and redact in `Debug`
@@ -264,7 +291,11 @@ just absent, and the chain continues with the keychain.
   running and could not be started, or cannot be used.
 - **`passlane lock`** removes the keychain password *and* revokes the
   vault's agent sessions (`--all` drops every session). Locking must not
-  leave a vault effectively unlocked through a live session.
+  leave a vault effectively unlocked through a live session. `lock
+  --all` asks the agent whatever the registry holds: with no vault
+  registered, or several and none active, it still ends every session
+  (`No vaults configured`, then `Revoked 1 agent session(s) of
+  unregistered vaults` when there were any).
 - **The ask flow** (`agent = ask`) offers *Approve once* / *Approve for
   this session* / *Deny*. "For this session" records a `reveal` session
   (one hour by default) in the agent: agent-facing reveals of that
