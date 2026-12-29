@@ -1075,6 +1075,13 @@ impl KeepassVault {
 
     /// [`Self::save_atomically`] for a save, and with [`Replace::Never`]
     /// the first write of a new vault, which must find nothing at the path.
+    ///
+    /// The vault's path is used as it is spelled, and a path that is a
+    /// symbolic link to the vault file is not resolved: the rename puts
+    /// the saved vault in the link's place, and from then on that path
+    /// is the vault (the CLI's vault identity is built on this, see
+    /// `vault_registry`). The lock file is in the vault's folder, so
+    /// every spelling of that folder reaches the same lock file.
     fn write_atomically(&mut self, key: DatabaseKey, replace: Replace) -> Result<(), Error> {
         let path = Path::new(&self.filepath);
         let dir = match path.parent() {
@@ -3854,6 +3861,37 @@ mod tests {
         vault.save_one_credential(a_credential("third")).unwrap();
         let lock = std::fs::metadata(lock_file_path(vault_path)).unwrap();
         assert_eq!(lock.len(), 0);
+    }
+
+    /// Two spellings of the vault's folder reach one lock file: the lock
+    /// is a file in that folder, not a name.
+    #[cfg(unix)]
+    #[test]
+    fn a_vault_reached_through_a_linked_folder_shares_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = shared_vault(&dir);
+        let links = tempfile::tempdir().unwrap();
+        let linked_folder = links.path().join("vaults");
+        std::os::unix::fs::symlink(dir.path(), &linked_folder).unwrap();
+        let linked = linked_folder.join("vault.kdbx");
+        let short = std::time::Duration::from_millis(100);
+
+        let held = lock_for_save(Path::new(&real), short).unwrap();
+        assert!(held.is_some());
+        assert!(
+            lock_for_save(&linked, short).is_err(),
+            "one lock, two names"
+        );
+        drop(held);
+
+        // And a save through either name is seen through the other.
+        let mut by_link = open_shared(linked.to_str().unwrap());
+        let mut by_real_path = open_shared(&real);
+        by_link.save_one_credential(a_credential("linked")).unwrap();
+        let error = by_real_path
+            .save_one_credential(a_credential("late"))
+            .unwrap_err();
+        assert!(is_changed_elsewhere(&error), "{}", error.message);
     }
 
     #[test]

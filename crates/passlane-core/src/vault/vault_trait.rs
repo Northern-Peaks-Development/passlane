@@ -91,5 +91,12 @@ pub trait Vault: PasswordVault + PaymentVault + NoteVault + TotpVault {
     /// the change can be made to what the file holds now. What was changed
     /// in memory and not saved is dropped; when the file cannot be opened,
     /// the vault in memory stays as it was.
-    fn reload(&mut self) -> Result<(), Error>;
+    ///
+    /// The default is for a vault that cannot do this: it fails, and the
+    /// caller reports the refused save.
+    fn reload(&mut self) -> Result<(), Error> {
+        Err(Error::new(
+            "This vault cannot be opened again while the command runs. Run the command again.",
+        ))
+    }
 }

@@ -319,9 +319,6 @@ mod tests {
     }
 
     impl passlane_core::vault::vault_trait::Vault for StubVault {
-        fn reload(&mut self) -> Result<(), Error> {
-            unimplemented!()
-        }
         fn delete_entries(&mut self, _: &[uuid::Uuid]) -> Result<usize, Error> {
             Ok(0)
         }

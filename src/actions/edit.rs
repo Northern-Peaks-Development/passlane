@@ -7,7 +7,7 @@ use crate::ui::output::{
     show_credentials_table, show_notes_table, show_payment_cards_table, show_totp_table,
 };
 use crate::{ItemType, MatchHandlerTemplate, UnlockingAction, handle_matches, ui};
-use passlane_core::vault::entities::{Credential, Error, Note, PaymentCard, Totp};
+use passlane_core::vault::entities::{AGENT_ATTRIBUTE, Credential, Error, Note, PaymentCard, Totp};
 use passlane_core::vault::vault_trait::Vault;
 
 /// The edit prompts pre-fill the entry's current values — including secret
@@ -44,6 +44,12 @@ trait Editable: Clone + serde::Serialize {
     fn unserialized(&self) -> Option<&str> {
         None
     }
+    /// This edit of the entry `shown`, to be saved over `now`, the
+    /// version another writer saved meanwhile: with whatever the edit
+    /// did not set itself and must not take back from the older copy.
+    fn saved_over(&self, _shown: &Self, _now: &Self) -> Self {
+        self.clone()
+    }
 }
 
 impl Editable for Credential {
@@ -59,6 +65,34 @@ impl Editable for Credential {
 
     fn shown_as(&self) -> &str {
         self.title()
+    }
+
+    /// A credential's agent policy is one of its custom attributes, and
+    /// an edit writes those. An edit that left the policy as it was
+    /// shown keeps the policy the file has now: saving over the other
+    /// version must not put back an older, perhaps less strict, policy.
+    /// An edit that set the policy itself keeps what it set.
+    fn saved_over(&self, shown: &Self, now: &Self) -> Self {
+        let agent = |credential: &Credential| {
+            credential
+                .custom_attributes()
+                .iter()
+                .find(|(key, _)| key == AGENT_ATTRIBUTE)
+                .map(|(_, value)| value.clone())
+        };
+        if agent(self) != agent(shown) {
+            return self.clone();
+        }
+        let mut attributes: Vec<(String, String)> = self
+            .custom_attributes()
+            .iter()
+            .filter(|(key, _)| key != AGENT_ATTRIBUTE)
+            .cloned()
+            .collect();
+        if let Some(policy) = agent(now) {
+            attributes.push((AGENT_ATTRIBUTE.to_string(), policy));
+        }
+        self.clone().with_custom_attributes(&attributes)
     }
 }
 
@@ -168,6 +202,9 @@ fn save_edit<T: Editable>(
     updated: &T,
     sources: &EditSources,
 ) -> Result<(), Error> {
+    // What is saved: the edit, or after a Yes the edit as it goes over
+    // the other writer's version.
+    let to_save = std::cell::RefCell::new(updated.clone());
     saving::save_with(
         vault,
         &sources.save,
@@ -177,12 +214,15 @@ fn save_edit<T: Editable>(
                 shown.shown_as()
             ))),
             Some(now) if same(&now, shown) => Ok(()),
-            Some(_) if (sources.replace)(shown.shown_as()) => Ok(()),
+            Some(now) if (sources.replace)(shown.shown_as()) => {
+                to_save.replace(updated.saved_over(shown, &now));
+                Ok(())
+            }
             Some(_) => Err(Error::new(NOT_SAVED)),
         },
         &|vault| {
             println!("Saving...");
-            updated.update(vault)
+            to_save.borrow().update(vault)
         },
     )
 }
@@ -703,6 +743,58 @@ mod tests {
                 false => assert_eq!(result.unwrap_err().message, "The edit was not saved."),
             }
             assert_eq!(scratch.stored("github.com").unwrap().password(), password);
+        }
+    }
+
+    fn with_agent(credential: &Credential, password: &str, policy: Option<&str>) -> Credential {
+        let attributes: Vec<(String, String)> = policy
+            .map(|policy| (AGENT_ATTRIBUTE.to_string(), policy.to_string()))
+            .into_iter()
+            .collect();
+        with_password(credential, password).with_custom_attributes(&attributes)
+    }
+
+    /// Saving an edit over a version whose agent policy another writer
+    /// tightened does not put the older policy back.
+    #[test]
+    fn an_edit_saved_over_another_version_keeps_the_policy_the_file_has_now() {
+        use passlane_core::vault::entities::AgentPolicy;
+        // What the edit sets, and the policy that is stored after a Yes:
+        // an edit that leaves the policy alone takes the file's, one
+        // that sets it keeps its own.
+        for (edit_sets, stored) in [
+            (Some("allow"), AgentPolicy::Never),
+            (Some("ask"), AgentPolicy::Ask),
+        ] {
+            let scratch = Scratch::new();
+            let mut setup = scratch.open();
+            let first = setup.grep(None).remove(0);
+            setup
+                .update_credential(with_agent(&first, "first-password", Some("allow")))
+                .unwrap();
+            drop(setup);
+
+            let mut vault = scratch.open();
+            let shown = vault.grep(None).remove(0);
+            assert_eq!(shown.agent_policy(), AgentPolicy::Allow);
+            // Elsewhere the policy is taken away: the entry is `never`.
+            scratch
+                .open()
+                .update_credential(with_agent(&shown, "first-password", None))
+                .unwrap();
+
+            let (result, used) = run(
+                &mut vault,
+                &shown,
+                &with_agent(&shown, "second-password", edit_sets),
+                &no_retry,
+                Some(true),
+            );
+            assert!(result.is_ok());
+            assert_eq!(used, ["changed", "replace"]);
+            let now = scratch.stored("github.com").unwrap();
+            assert_eq!(now.password(), "second-password");
+            assert_eq!(now.agent_policy(), stored);
         }
     }
 
