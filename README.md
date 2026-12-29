@@ -227,6 +227,9 @@ app. Once you have the file, give its location when you set the vault up: `passl
 `passlane vault add <NAME>` both ask for it. The keyfile is recorded per vault in `~/.passlane/vaults.json`, and
 `passlane vault info <NAME>` shows which keyfile a vault uses.
 
+A command reads the keyfile once, when it opens the vault, and saves with what it read. A keyfile that is replaced,
+changed or removed while a command runs does not change the vault's key.
+
 ### Hardware key (YubiKey) unlock
 
 You can require a hardware security key (such as a YubiKey) as an additional unlock factor for the main vault, using the
@@ -521,7 +524,7 @@ passlane add -g
 
 When adding credentials, you will be prompted for a title, an optional URL, the username and an optional note. The note is useful for annotating entries, e.g., "work account" or "admin access".
 
-`add` opens the vault first (the master password, the hardware key's touch or your phone's approval) and asks for the entry's fields after that, so a vault that cannot be opened is found before anything is typed. This holds for `add -p`, `add -n` and `add -o` as well. If the save fails after the fields were typed, for example because the hardware key was unplugged, passlane shows the error and asks `Try to save again?`: what you typed is kept until you answer. If the vault's file was changed while you typed (by another passlane command, another KeePass client or a file sync), `add` opens it again and adds your entry to what it holds now.
+`add` opens the vault first (the master password, the hardware key's touch or your phone's approval) and asks for the entry's fields after that, so a vault that cannot be opened is found before anything is typed. This holds for `add -p`, `add -n` and `add -o` as well. If the save fails after the fields were typed, for example because the hardware key was unplugged, passlane shows the error and asks `Try to save again?`: what you typed is kept until you answer. If the vault's file was changed while you typed (by another passlane command, another KeePass client or a file sync), `add` opens it again and adds your entry to what it holds now. `edit` does the same with your edit, and asks `Try to save again?` after a save that failed; when the entry you edited was itself changed elsewhere meanwhile, it asks before it saves your edit over that version. See [Two programs writing one vault](#two-programs-writing-one-vault).
 
 Credentials also support **advanced fields** — tags, an expiry date and custom attributes (KeePass custom fields). They are never prompted by default; answer yes to the "Configure advanced fields?" question when adding or editing a credential to set them:
 
@@ -993,6 +996,20 @@ By default, Passlane creates new vaults in the `~/.passlane/` directory; when ad
 point it at any location (e.g. a folder inside Dropbox). Existing vault files are registered the same
 way with `passlane vault add` — or, since vaults are plain Keepass databases, moved and re-registered
 at any time.
+
+### Two programs writing one vault
+
+A save writes the whole vault file. Passlane never replaces a file that changed since the command opened
+it: before it saves, it compares the file with what it read, and when another passlane command, another
+KeePass client or a file sync wrote the file in between, nothing is saved and the other change stays.
+`add` and `edit` then open the vault again and save what you typed to what it holds now. Every other
+command (`delete`, `csv`, `passwd`, `hwkey add`, ...) ends with a message that says so: run it again.
+
+Passlane's own commands also take a lock file next to the vault for the last step of a save
+(`.<vault file name>.lock`, empty, and left in place), so two of them cannot both pass the comparison and
+then both write. Another program does not take that lock: a write that lands in the instant between
+passlane's comparison and its own write can still be replaced. If your sync client reports a conflicted
+copy, both versions are complete vaults: open each and move what is missing.
 
 ## Security
 

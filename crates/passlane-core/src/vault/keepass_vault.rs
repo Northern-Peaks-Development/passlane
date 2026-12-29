@@ -17,7 +17,9 @@ use keepass_ng::{
 use keepass_ng::{ChallengeResponseKeyError, DatabaseKeyError};
 
 use log::debug;
-use std::fs::{File, OpenOptions};
+use sha2::{Digest, Sha256};
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,9 +30,134 @@ pub struct KeepassVault {
     password: String,
     db: Database,
     filepath: String,
-    keyfile: Option<String>,
+    /// The keyfile's content as it was read when the vault was opened or
+    /// created. Every save uses these bytes and never reads the keyfile's
+    /// path again: a keyfile that is replaced, changed or taken away while
+    /// the vault is open cannot change the vault's composite key
+    /// (passlane#190).
+    keyfile: Option<Zeroizing<Vec<u8>>>,
     challenge_factor: Option<ChallengeFactor>,
+    /// What the vault's file held when this vault in memory was last the
+    /// same as it: the bytes the open parsed, or the bytes of this
+    /// vault's own last save. A save replaces the file only while it
+    /// still holds exactly that (see [`Self::write_atomically`]).
+    on_disk: FileDigest,
 }
+
+/// The SHA-256 digest of a vault file's bytes.
+type FileDigest = [u8; 32];
+
+fn file_digest(bytes: &[u8]) -> FileDigest {
+    Sha256::digest(bytes).into()
+}
+
+/// The error of a save that found the vault's file changed since this
+/// vault was opened. See [`is_changed_elsewhere`].
+const CHANGED_ELSEWHERE: &str = "The vault's file was changed after it was opened, by another \
+                                 program or a file sync. Nothing was saved, because saving would \
+                                 have replaced those changes. Try again: the vault is then opened \
+                                 as it is now.";
+
+/// Whether `error` is a save that was refused because the vault's file no
+/// longer holds what this vault was opened from: another passlane
+/// process, another KeePass client or a file sync wrote it in between.
+/// Nothing was written. The vault in memory is the older copy, so a
+/// caller that wants the save to happen opens the file again
+/// ([`KeepassVault::reload`]) and makes its change to that (passlane#190).
+pub fn is_changed_elsewhere(error: &Error) -> bool {
+    error.message == CHANGED_ELSEWHERE
+}
+
+/// Writes through to a file and digests what it wrote: the digest of a
+/// save, without reading the file back.
+struct DigestingWriter<'a> {
+    file: &'a mut File,
+    digest: Sha256,
+}
+
+impl Write for DigestingWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.file.write(buf)?;
+        self.digest.update(&buf[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// The lock file of the vault at `path`: `.<file name>.lock` in the
+/// vault's folder. It is empty, and it stays where it is: a lock file
+/// that is removed can be locked by two processes at once.
+fn lock_file_path(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("vault.kdbx");
+    path.with_file_name(format!(".{file_name}.lock"))
+}
+
+/// Hold the vault's lock file for the last step of a save: the comparison
+/// of the vault's file with what was read, and the rename. Between two
+/// processes that use this crate, the two then happen as one step. The
+/// lock is released when the returned file is dropped.
+///
+/// Another save holds it for milliseconds, so this waits; a lock that is
+/// not released within `wait` is an error. So is a lock file that cannot
+/// be opened or locked (one that is read-only, a failing disk): the save
+/// does not go on without the protection it was to have. Only a
+/// filesystem that says it has no file locks (some network and synced
+/// folders) gives `None`: the save then goes on with the comparison
+/// alone, which is what protects against every other writer anyway.
+fn lock_for_save(path: &Path, wait: std::time::Duration) -> Result<Option<File>, Error> {
+    let lock_path = lock_file_path(path);
+    let unusable = |e: std::io::Error| {
+        Error::new(&format!(
+            "The vault's lock file '{}' could not be used ({e}). Nothing was saved.",
+            lock_path.display()
+        ))
+    };
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&lock_path).map_err(unusable)?;
+    let started = std::time::Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(TryLockError::WouldBlock) if started.elapsed() < wait => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(Error::new(&format!(
+                    "Another process is saving the vault and holds its lock file '{}'. Nothing \
+                     was saved. Try again in a moment.",
+                    lock_path.display()
+                )));
+            }
+            Err(TryLockError::Error(e)) if has_no_file_locks(&e) => {
+                debug!("'{}' cannot be locked: {e}", lock_path.display());
+                return Ok(None);
+            }
+            Err(TryLockError::Error(e)) => return Err(unusable(e)),
+        }
+    }
+}
+
+/// Whether a lock attempt failed because the filesystem has no file
+/// locks at all (ENOTSUP/EOPNOTSUPP, ERROR_NOT_SUPPORTED), as opposed to
+/// a lock that exists and could not be taken.
+fn has_no_file_locks(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::Unsupported
+}
+
+/// How long a save waits for another save's lock.
+const SAVE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl Drop for KeepassVault {
     fn drop(&mut self) {
@@ -520,14 +647,50 @@ impl KeepassVault {
         // answered the open's challenge — not whichever key is connected
         // by the time parsing finishes.
         let challenge_factor = Self::pinned(challenge_factor)?;
-        let db = Self::open_database(filepath, password, &keyfile_path, challenge_factor.as_ref())?;
+        Self::check_vault_file(filepath)?;
+        let vault_bytes = Self::read_vault_file(filepath)?;
+        // After the vault file, as before: a vault that is not there is
+        // reported before a keyfile that is not there.
+        let keyfile = Self::read_keyfile(keyfile_path.as_deref())?;
+        let db = Self::parse_database(
+            &vault_bytes,
+            password,
+            keyfile.as_ref().map(|k| k.as_slice()),
+            challenge_factor.as_ref(),
+        )?;
         Ok(Self {
             password: String::from(password),
             db,
             filepath: filepath.to_string(),
-            keyfile: keyfile_path,
+            keyfile,
             challenge_factor,
+            on_disk: file_digest(&vault_bytes),
         })
+    }
+
+    /// Open the vault's file again and take what it holds now, with the
+    /// key this vault was opened with: the master password, the keyfile's
+    /// content as it was read then, and the challenge-response factor,
+    /// which is challenged as on any open. For a caller whose save was
+    /// refused because the file changed ([`is_changed_elsewhere`]): after
+    /// this the vault in memory is the file's current content, and the
+    /// change can be made to that.
+    ///
+    /// Whatever was changed in memory and not saved is dropped. When the
+    /// file cannot be opened — another writer changed its key, it is
+    /// gone — the vault in memory stays as it was.
+    pub fn reload(&mut self) -> Result<(), Error> {
+        debug!("Opening database '{}' again", self.filepath);
+        Self::check_vault_file(&self.filepath)?;
+        let vault_bytes = Self::read_vault_file(&self.filepath)?;
+        self.db = Self::parse_database(
+            &vault_bytes,
+            &self.password,
+            self.keyfile.as_ref().map(|k| k.as_slice()),
+            self.challenge_factor.as_ref(),
+        )?;
+        self.on_disk = file_digest(&vault_bytes);
+        Ok(())
     }
 
     /// Create a vault protected by keepass-ng's own `ChallengeResponseKey`
@@ -583,14 +746,16 @@ impl KeepassVault {
         if let Some(keyfile_path) = keyfile {
             println!("Using keyfile '{}'", keyfile_path);
         }
-        let vault = KeepassVault {
+        let mut vault = KeepassVault {
             db,
             password: password.to_string(),
             filepath: filepath.to_string(),
-            keyfile: keyfile.map(ToString::to_string),
+            keyfile: Self::read_keyfile(keyfile)?,
             challenge_factor: challenge_factor.clone(),
+            // Set by the write below; nothing was read.
+            on_disk: FileDigest::default(),
         };
-        let key = Self::build_key(password, &vault.keyfile, challenge_factor.as_ref())?;
+        let key = vault.key_with_password(password)?;
         // The challenge happens during the save below; print only once the
         // keyfile opened fine, mirroring the open path.
         if let Some(notice) = touch_notice(challenge_factor.as_ref()) {
@@ -777,7 +942,10 @@ impl KeepassVault {
         self.get_root().borrow().get_uuid()
     }
 
-    fn save_database(&self) -> Result<(), Error> {
+    fn save_database(&mut self) -> Result<(), Error> {
+        // Before the factor is asked for anything: a touch or an approval
+        // for a save that cannot happen is not asked for.
+        self.refuse_if_changed()?;
         // Every save issues a fresh challenge to the enrolled factor, so
         // tell the user why passlane is waiting when that is a touch on a
         // hardware key. Stderr keeps stdout parseable for commands with
@@ -785,17 +953,15 @@ impl KeepassVault {
         if let Some(notice) = touch_notice(self.challenge_factor.as_ref()) {
             eprintln!("{notice} to authorize saving...");
         }
-        let key = Self::build_key(
-            &self.password,
-            &self.keyfile,
-            self.challenge_factor.as_ref(),
-        )?;
+        let key = self.key_with_password(&self.password)?;
         debug!("Saving database to file '{}'", &self.filepath);
         self.save_atomically(key)
     }
 
     pub fn change_master_password(&mut self, mut new_password: String) -> Result<(), Error> {
-        let result = Self::build_key(&new_password, &self.keyfile, self.challenge_factor.as_ref())
+        let result = self
+            .refuse_if_changed()
+            .and_then(|()| self.key_with_password(&new_password))
             .and_then(|key| {
                 debug!(
                     "Re-encrypting database '{}' with new master password",
@@ -875,13 +1041,48 @@ impl KeepassVault {
     /// it, and rename it over the vault file. The rename is atomic on POSIX, so
     /// a crash mid-save leaves either the old vault or the new one — never a
     /// truncated or partially written file.
-    fn save_atomically(&self, key: DatabaseKey) -> Result<(), Error> {
+    ///
+    /// The file is replaced only while it still holds what this vault was
+    /// opened from (or last saved): see [`Self::refuse_if_changed`]. The
+    /// comparison is made immediately before the rename, with the vault's
+    /// lock file held ([`lock_for_save`]), so two processes that use this
+    /// crate cannot both pass it and then both rename. A writer that
+    /// does not take the lock — another KeePass client, a file sync — can
+    /// still write between the comparison and the rename; that window is
+    /// the time of one read of the file.
+    fn save_atomically(&mut self, key: DatabaseKey) -> Result<(), Error> {
         self.write_atomically(key, Replace::Existing)
+    }
+
+    /// Fail with [`CHANGED_ELSEWHERE`] when the vault's file no longer
+    /// holds the bytes this vault was opened from. A file that cannot be
+    /// read is not a file that is unchanged: that fails too, with the
+    /// read's own error, and the save can be tried again.
+    fn refuse_if_changed(&self) -> Result<(), Error> {
+        let bytes = Self::read_vault_file(&self.filepath).map_err(|e| {
+            Error::new(&format!(
+                "{} The vault's file has to be compared with what it held when it was opened \
+                 before it is replaced, so nothing was saved.",
+                e.message
+            ))
+        })?;
+        if file_digest(&bytes) == self.on_disk {
+            Ok(())
+        } else {
+            Err(Error::new(CHANGED_ELSEWHERE))
+        }
     }
 
     /// [`Self::save_atomically`] for a save, and with [`Replace::Never`]
     /// the first write of a new vault, which must find nothing at the path.
-    fn write_atomically(&self, key: DatabaseKey, replace: Replace) -> Result<(), Error> {
+    ///
+    /// The vault's path is used as it is spelled, and a path that is a
+    /// symbolic link to the vault file is not resolved: the rename puts
+    /// the saved vault in the link's place, and from then on that path
+    /// is the vault (the CLI's vault identity is built on this, see
+    /// `vault_registry`). The lock file is in the vault's folder, so
+    /// every spelling of that folder reaches the same lock file.
+    fn write_atomically(&mut self, key: DatabaseKey, replace: Replace) -> Result<(), Error> {
         let path = Path::new(&self.filepath);
         let dir = match path.parent() {
             Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
@@ -893,24 +1094,39 @@ impl KeepassVault {
             .unwrap_or("vault.kdbx");
         let (mut tmp, tmp_path) = Self::create_temp_file(&dir, file_name)?;
 
-        let result = (|| -> Result<(), Error> {
+        let result = (|| -> Result<FileDigest, Error> {
             if let Ok(meta) = std::fs::metadata(path) {
                 std::fs::set_permissions(&tmp_path, meta.permissions())?;
             }
-            self.db.save(&mut tmp, key)?;
+            // The factor is challenged in here: this is where a touch or
+            // an approval is waited for, and where another writer has the
+            // time to change the file.
+            let mut writer = DigestingWriter {
+                file: &mut tmp,
+                digest: Sha256::new(),
+            };
+            self.db.save(&mut writer, key)?;
+            let written: FileDigest = writer.digest.finalize().into();
             tmp.sync_all()?;
             drop(tmp);
             match replace {
-                Replace::Existing => std::fs::rename(&tmp_path, path)?,
+                Replace::Existing => {
+                    let _lock = lock_for_save(path, SAVE_LOCK_WAIT)?;
+                    self.refuse_if_changed()?;
+                    std::fs::rename(&tmp_path, path)?;
+                }
                 // A rename would replace a file that appeared since the
                 // constructor looked; this cannot.
                 Replace::Never => place_without_replacing(&tmp_path, path)?,
             }
-            Ok(())
+            Ok(written)
         })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&tmp_path);
-            return result;
+        match result {
+            Ok(written) => self.on_disk = written,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e);
+            }
         }
 
         // Best effort: persist the rename itself across a power loss.
@@ -947,33 +1163,45 @@ impl KeepassVault {
         })
     }
 
+    /// The content of the keyfile at `keyfile`, read once: when a vault
+    /// is opened or created.
+    fn read_keyfile(keyfile: Option<&str>) -> Result<Option<Zeroizing<Vec<u8>>>, Error> {
+        match keyfile {
+            Some(path) => {
+                debug!("Using keyfile '{}' and password", path);
+                Ok(Some(Zeroizing::new(std::fs::read(path)?)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// This vault's composite key with `password` as its master password:
+    /// the keyfile content kept from the open and the enrolled factor.
+    fn key_with_password(&self, password: &str) -> Result<DatabaseKey, Error> {
+        Self::build_key(
+            password,
+            self.keyfile.as_ref().map(|k| k.as_slice()),
+            self.challenge_factor.as_ref(),
+        )
+    }
+
     fn build_key(
         password: &str,
-        keyfile: &Option<String>,
+        keyfile: Option<&[u8]>,
         challenge_factor: Option<&ChallengeFactor>,
     ) -> Result<DatabaseKey, Error> {
-        let mut key = match keyfile {
-            Some(kf) => {
-                debug!("Using keyfile '{}' and password", kf);
-                let mut file = File::open(kf)?;
-                DatabaseKey::new()
-                    .with_password(password)
-                    .with_keyfile(&mut file)?
-            }
-            None => DatabaseKey::new().with_password(password),
-        };
+        let mut key = DatabaseKey::new().with_password(password);
+        if let Some(mut content) = keyfile {
+            key = key.with_keyfile(&mut content)?;
+        }
         if let Some(factor) = challenge_factor {
             key = key.with_challenge_response_key(factor.challenge_response_key()?);
         }
         Ok(key)
     }
 
-    fn open_database(
-        filepath: &str,
-        password: &str,
-        keyfile: &Option<String>,
-        challenge_factor: Option<&ChallengeFactor>,
-    ) -> Result<Database, Error> {
+    /// The vault's file has to be there, and be a file.
+    fn check_vault_file(filepath: &str) -> Result<(), Error> {
         match std::fs::metadata(filepath) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(Error::new(&format!(
@@ -988,10 +1216,17 @@ impl KeepassVault {
                     filepath
                 )));
             }
-            Ok(_) => {}
+            Ok(_) => Ok(()),
         }
-        let (vault_bytes, key) =
-            Self::get_database_key(filepath, password, keyfile, challenge_factor)?;
+    }
+
+    fn parse_database(
+        vault_bytes: &[u8],
+        password: &str,
+        keyfile: Option<&[u8]>,
+        challenge_factor: Option<&ChallengeFactor>,
+    ) -> Result<Database, Error> {
+        let key = Self::build_key(password, keyfile, challenge_factor)?;
         // Printed only once the vault file and keyfile opened fine *and* the
         // vault bytes are in memory. The challenge itself happens inside
         // Database::parse, shortly after this point; reading the file first
@@ -1001,7 +1236,7 @@ impl KeepassVault {
         if let Some(notice) = touch_notice(challenge_factor) {
             eprintln!("{notice} to open the vault...");
         }
-        let mut db = Database::parse(&vault_bytes, key)?;
+        let mut db = Database::parse(vault_bytes, key)?;
         db.set_recycle_bin_enabled(false);
         // keepass-ng 0.11 only writes KDBX 4.1, while vaults created with
         // earlier passlane versions (keepass-ng 0.9) are KDBX 4.0. Upgrade
@@ -1023,17 +1258,6 @@ impl KeepassVault {
                 })
             })
             .unwrap()
-    }
-
-    fn get_database_key(
-        filepath: &str,
-        password: &str,
-        keyfile: &Option<String>,
-        challenge_factor: Option<&ChallengeFactor>,
-    ) -> Result<(Vec<u8>, DatabaseKey), Error> {
-        let vault_bytes = Self::read_vault_file(filepath)?;
-        let key = Self::build_key(password, keyfile, challenge_factor)?;
-        Ok((vault_bytes, key))
     }
 
     /// Read the vault file into memory. File Provider-backed folders
@@ -1673,31 +1897,44 @@ impl KeepassVault {
             .unwrap_or_else(|| self.create_group(self.get_root_uuid(), group_name).unwrap())
     }
 
+    /// Change the entry `uuid` with `update_fn`, record the change in the
+    /// entry's history and write the vault. When `update_fn` or the save
+    /// fails, the entry in memory is put back as it was: the vault in
+    /// memory is then what its file holds, and the same call can be made
+    /// again without a second history item (passlane#190).
     fn update_entry<F>(&mut self, uuid: Uuid, update_fn: F) -> Result<(), Error>
     where
-        F: FnOnce(&mut Entry),
+        F: FnOnce(&mut Entry) -> Result<(), Error>,
     {
-        let node = self.db.search_node_by_uuid(uuid);
-
-        if let Some(node_ref) = node {
-            {
-                let mut node = node_ref.borrow_mut();
-                if let Some(entry) = node.downcast_mut::<Entry>() {
-                    update_fn(entry);
-                    entry.update_history();
-                } else {
-                    return Err(Error {
-                        message: "Node is not an Entry".to_string(),
-                    });
-                }
-            }
-            self.save_database()?;
-            Ok(())
-        } else {
-            Err(Error {
+        let Some(node) = self.db.search_node_by_uuid(uuid) else {
+            return Err(Error {
                 message: format!("Entry with uuid '{}' not found", uuid),
-            })
+            });
+        };
+        let before = {
+            let mut node = node.borrow_mut();
+            let Some(entry) = node.downcast_mut::<Entry>() else {
+                return Err(Error {
+                    message: "Node is not an Entry".to_string(),
+                });
+            };
+            let before = entry.clone();
+            // set_additional_attribute fails for KeePass-reserved field
+            // names: a partially-updated entry must not stay.
+            if let Err(e) = update_fn(entry) {
+                *entry = before;
+                return Err(e);
+            }
+            entry.update_history();
+            before
+        };
+        if let Err(e) = self.save_database() {
+            if let Some(entry) = node.borrow_mut().downcast_mut::<Entry>() {
+                *entry = before;
+            }
+            return Err(e);
         }
+        Ok(())
     }
 }
 
@@ -1729,32 +1966,9 @@ impl PasswordVault for KeepassVault {
 
     fn update_credential(&mut self, credential: Credential) -> Result<(), Error> {
         let uuid = *credential.uuid();
-        let node = match self.db.search_node_by_uuid(uuid) {
-            Some(node) => node,
-            None => {
-                return Err(Error {
-                    message: format!("Entry with uuid '{}' not found", uuid),
-                });
-            }
-        };
-        {
-            let mut node = node.borrow_mut();
-            let entry = match node.downcast_mut::<Entry>() {
-                Some(entry) => entry,
-                None => {
-                    return Err(Error {
-                        message: "Node is not an Entry".to_string(),
-                    });
-                }
-            };
-            // Apply before saving: set_additional_attribute only fails for
-            // KeePass-reserved field names, and a failed apply must not
-            // persist a partially-updated entry.
-            Self::apply_credential_fields(entry, &credential)?;
-            entry.update_history();
-        }
-        self.save_database()?;
-        Ok(())
+        self.update_entry(uuid, |entry| {
+            Ok(Self::apply_credential_fields(entry, &credential)?)
+        })
     }
 
     fn delete_credentials(&mut self, uuid: &Uuid) -> Result<(), Error> {
@@ -1790,32 +2004,9 @@ impl PaymentVault for KeepassVault {
 
     fn update_payment(&mut self, payment: PaymentCard) -> Result<(), Error> {
         let uuid = *payment.id();
-        let node = match self.db.search_node_by_uuid(uuid) {
-            Some(node) => node,
-            None => {
-                return Err(Error {
-                    message: format!("Entry with uuid '{}' not found", uuid),
-                });
-            }
-        };
-        {
-            let mut node = node.borrow_mut();
-            let entry = match node.downcast_mut::<Entry>() {
-                Some(entry) => entry,
-                None => {
-                    return Err(Error {
-                        message: "Node is not an Entry".to_string(),
-                    });
-                }
-            };
-            // Apply before saving: set_additional_attribute only fails for
-            // KeePass-reserved field names, and a failed apply must not
-            // persist a partially-updated entry.
-            Self::apply_payment_fields(entry, &payment)?;
-            entry.update_history();
-        }
-        self.save_database()?;
-        Ok(())
+        self.update_entry(uuid, |entry| {
+            Ok(Self::apply_payment_fields(entry, &payment)?)
+        })
     }
 }
 
@@ -1850,6 +2041,7 @@ impl NoteVault for KeepassVault {
         self.update_entry(uuid, |entry| {
             entry.set_title(Some(note.title()));
             entry.set_notes(Some(note.content()));
+            Ok(())
         })
     }
 }
@@ -1881,7 +2073,10 @@ impl TotpVault for KeepassVault {
 
     fn update_totp(&mut self, totp: Totp) -> Result<(), Error> {
         let uuid = totp.id();
-        self.update_entry(*uuid, |entry| Self::apply_totp_fields(entry, &totp))
+        self.update_entry(*uuid, |entry| {
+            Self::apply_totp_fields(entry, &totp);
+            Ok(())
+        })
     }
 }
 
@@ -1915,12 +2110,18 @@ impl Vault for KeepassVault {
         self.save_database()?;
         Ok(unique.len())
     }
+
+    fn reload(&mut self) -> Result<(), Error> {
+        KeepassVault::reload(self)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::vault::entities::AgentPolicy;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
 
     /// An external responder (the phone-held key) words its own refusal
     /// for the person at the terminal: it is the whole message, on an
@@ -2435,6 +2636,7 @@ mod tests {
                 entry.set_raw_otp_value(Some(
                     "otpauth://totp/Shop:alice?secret=JBSWY3DPEHPK3PXP&issuer=Shop",
                 ));
+                Ok(())
             })
             .unwrap();
         assert_eq!(vault.grep(None).len(), 1);
@@ -2453,7 +2655,10 @@ mod tests {
             .unwrap();
         let id = *vault.find_totp(None)[0].id();
         vault
-            .update_entry(id, |entry| entry.set_raw_otp_value(Some(raw_url)))
+            .update_entry(id, |entry| {
+                entry.set_raw_otp_value(Some(raw_url));
+                Ok(())
+            })
             .unwrap();
         (vault, path, id)
     }
@@ -2670,7 +2875,7 @@ mod tests {
         let path = dir.path().join("vault.kdbx");
         let path_str = path.to_str().unwrap();
 
-        let vault = KeepassVault::new(path_str, "master-pw", None, None).unwrap();
+        let mut vault = KeepassVault::new(path_str, "master-pw", None, None).unwrap();
 
         // Simulate stale trailing bytes left by a previously larger version.
         use std::io::Write;
@@ -2680,6 +2885,8 @@ mod tests {
             .unwrap();
         f.write_all(&[0xAB; 4096]).unwrap();
         drop(f);
+        // As if the vault had been opened from that file.
+        vault.on_disk = file_digest(&std::fs::read(&path).unwrap());
 
         vault.save_database().unwrap();
 
@@ -3054,25 +3261,40 @@ mod tests {
         assert!(stored.custom_attributes().is_empty());
     }
 
-    /// A vault with a keyfile, and the keyfile's path and bytes: taking
-    /// the keyfile away makes the next save fail the way a hardware key
-    /// that is not there for its touch does, and putting it back lets the
-    /// save go through.
+    /// A challenge-response factor that answers like a key that can be
+    /// unplugged: while `connected` is false its challenge fails, the way
+    /// a hardware key that is not there for its touch does.
+    fn unpluggable_factor(connected: &Arc<AtomicBool>) -> ChallengeFactor {
+        let connected = Arc::clone(connected);
+        ChallengeFactor::External {
+            responder: Arc::new(move |challenge: &[u8]| {
+                if connected.load(Ordering::SeqCst) {
+                    Ok(Sha256::digest(challenge)[..20].to_vec())
+                } else {
+                    Err(ChallengeResponseKeyError::External(
+                        "The key is not connected.".to_string(),
+                    ))
+                }
+            }),
+        }
+    }
+
+    /// A vault whose saves fail while the returned switch is off, and the
+    /// factor that opens it.
     fn vault_whose_save_can_fail(
         dir: &tempfile::TempDir,
-    ) -> (KeepassVault, std::path::PathBuf, Vec<u8>) {
+    ) -> (KeepassVault, Arc<AtomicBool>, ChallengeFactor) {
         let path = dir.path().join("vault.kdbx");
-        let keyfile_path = dir.path().join("vault.key");
-        let keyfile = b"passlane test keyfile".to_vec();
-        std::fs::write(&keyfile_path, &keyfile).unwrap();
-        let vault = KeepassVault::new(
+        let connected = Arc::new(AtomicBool::new(true));
+        let factor = unpluggable_factor(&connected);
+        let vault = KeepassVault::new_with_challenge_factor(
             path.to_str().unwrap(),
             "master-pw",
-            Some(keyfile_path.to_str().unwrap()),
             None,
+            Some(&factor),
         )
         .unwrap();
-        (vault, keyfile_path, keyfile)
+        (vault, connected, factor)
     }
 
     fn a_card() -> PaymentCard {
@@ -3105,15 +3327,15 @@ mod tests {
     #[test]
     fn an_entry_whose_save_failed_is_not_kept_and_the_save_can_be_made_again() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut vault, keyfile_path, keyfile) = vault_whose_save_can_fail(&dir);
+        let (mut vault, connected, factor) = vault_whose_save_can_fail(&dir);
         let credential = Credential::new(None, "secret", "GitHub", "user", None, None);
         let note = Note::new(None, "A note", "its content", None);
         let totp = totp_entry("GitHub:user", "GitHub");
 
-        std::fs::remove_file(&keyfile_path).unwrap();
+        connected.store(false, Ordering::SeqCst);
         vault
             .save_one_credential(credential.clone())
-            .expect_err("the save must fail without the keyfile");
+            .expect_err("the save must fail without the key");
         vault.save_payment(a_card()).unwrap_err();
         vault.save_note(&note).unwrap_err();
         vault.save_totp(&totp).unwrap_err();
@@ -3128,7 +3350,7 @@ mod tests {
 
         // The same calls again, now that the save can go through: each
         // entry is there once.
-        std::fs::write(&keyfile_path, &keyfile).unwrap();
+        connected.store(true, Ordering::SeqCst);
         vault.save_one_credential(credential).unwrap();
         vault.save_payment(a_card()).unwrap();
         vault.save_note(&note).unwrap();
@@ -3136,18 +3358,18 @@ mod tests {
         assert_eq!(counts(&vault), (1, 1, 1, 1));
 
         // A group that was there before a failed save stays.
-        std::fs::remove_file(&keyfile_path).unwrap();
+        connected.store(false, Ordering::SeqCst);
         vault.save_payment(a_card()).unwrap_err();
         assert!(vault.find_group("Payments").is_some());
         assert_eq!(counts(&vault), (1, 1, 1, 1));
-        std::fs::write(&keyfile_path, &keyfile).unwrap();
+        connected.store(true, Ordering::SeqCst);
         drop(vault);
 
-        let vault = KeepassVault::open(
+        let vault = KeepassVault::open_with_challenge_factor(
             "master-pw",
             dir.path().join("vault.kdbx").to_str().unwrap(),
-            Some(keyfile_path.to_str().unwrap().to_string()),
             None,
+            Some(&factor),
         )
         .unwrap();
         assert_eq!(counts(&vault), (1, 1, 1, 1));
@@ -3156,7 +3378,7 @@ mod tests {
     #[test]
     fn a_failed_save_of_several_entries_keeps_none_of_them() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut vault, keyfile_path, keyfile) = vault_whose_save_can_fail(&dir);
+        let (mut vault, connected, _factor) = vault_whose_save_can_fail(&dir);
         let credentials = vec![
             Credential::new(None, "pw1", "GitHub", "alice", None, None),
             Credential::new(None, "pw2", "GitHub", "bob", None, None),
@@ -3168,14 +3390,14 @@ mod tests {
             Note::new(None, "Door", "4711", None),
         ];
 
-        std::fs::remove_file(&keyfile_path).unwrap();
+        connected.store(false, Ordering::SeqCst);
         vault.save_credentials(&credentials).unwrap_err();
         vault.save_totps(&totps).unwrap_err();
         vault.save_payments(&cards).unwrap_err();
         vault.save_notes(&notes).unwrap_err();
         assert_eq!(counts(&vault), (0, 0, 0, 0));
 
-        std::fs::write(&keyfile_path, &keyfile).unwrap();
+        connected.store(true, Ordering::SeqCst);
         vault.save_credentials(&credentials).unwrap();
         vault.save_totps(&totps).unwrap();
         vault.save_payments(&cards).unwrap();
@@ -3204,6 +3426,472 @@ mod tests {
         let stored = vault.grep(None);
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].title(), "GitLab");
+    }
+
+    /// The files in `dir`, not counting a vault's lock file.
+    fn files_beside_the_lock(dir: &Path) -> usize {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| !e.file_name().to_string_lossy().ends_with(".lock"))
+            .count()
+    }
+
+    fn a_credential(title: &str) -> Credential {
+        Credential::new(None, "secret", title, "user", None, None)
+    }
+
+    fn titles(vault: &KeepassVault) -> Vec<String> {
+        let mut titles: Vec<String> = vault
+            .grep(None)
+            .iter()
+            .map(|c| c.title().to_string())
+            .collect();
+        titles.sort();
+        titles
+    }
+
+    /// A vault at `<dir>/vault.kdbx` with the credential `first` in it,
+    /// and its path.
+    fn shared_vault(dir: &tempfile::TempDir) -> String {
+        let path = dir.path().join("vault.kdbx").to_str().unwrap().to_string();
+        let mut vault = KeepassVault::new(&path, "master-pw", None, None).unwrap();
+        vault.save_one_credential(a_credential("first")).unwrap();
+        path
+    }
+
+    fn open_shared(path: &str) -> KeepassVault {
+        KeepassVault::open("master-pw", path, None, None).unwrap()
+    }
+
+    /// passlane#190: two handles on one file. The later save does not
+    /// replace what the earlier one wrote.
+    #[test]
+    fn a_save_does_not_replace_what_another_handle_saved_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = shared_vault(&dir);
+        let mut ours = open_shared(&path);
+        let mut theirs = open_shared(&path);
+
+        theirs.save_one_credential(a_credential("theirs")).unwrap();
+        let after_theirs = std::fs::read(&path).unwrap();
+
+        let error = ours.save_one_credential(a_credential("ours")).unwrap_err();
+        assert!(is_changed_elsewhere(&error), "{}", error.message);
+        // Nothing was written, no temporary file is left, and the entry
+        // that was not saved is not in memory either.
+        assert_eq!(std::fs::read(&path).unwrap(), after_theirs);
+        assert_eq!(files_beside_the_lock(dir.path()), 1);
+        assert_eq!(titles(&ours), ["first"]);
+
+        // The same call again is refused again: the vault in memory is
+        // still the older copy.
+        let error = ours.save_one_credential(a_credential("ours")).unwrap_err();
+        assert!(is_changed_elsewhere(&error));
+
+        // Opened again, the entry is added to what the file holds now.
+        ours.reload().unwrap();
+        assert_eq!(titles(&ours), ["first", "theirs"]);
+        ours.save_one_credential(a_credential("ours")).unwrap();
+        assert_eq!(titles(&open_shared(&path)), ["first", "ours", "theirs"]);
+
+        // And the other handle is now the one that is behind.
+        let error = theirs
+            .save_one_credential(a_credential("late"))
+            .unwrap_err();
+        assert!(is_changed_elsewhere(&error));
+    }
+
+    /// A handle's own saves follow each other without a reload.
+    #[test]
+    fn a_handles_own_saves_are_not_changes_by_another_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = shared_vault(&dir);
+        let mut vault = open_shared(&path);
+        vault.save_one_credential(a_credential("second")).unwrap();
+        vault
+            .save_note(&Note::new(None, "A note", "content", None))
+            .unwrap();
+        vault.change_master_password("new-pw".to_string()).unwrap();
+        vault
+            .update_challenge_factor(Some(virtual_factor()))
+            .unwrap();
+        vault.save_one_credential(a_credential("third")).unwrap();
+        assert_eq!(titles(&vault), ["first", "second", "third"]);
+    }
+
+    /// Every kind of save is refused, not only an added entry: an edit, a
+    /// delete, a new master password and a new factor.
+    #[test]
+    fn every_saving_operation_is_refused_when_the_file_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = shared_vault(&dir);
+        // One handle for each: a refused delete is not put back in
+        // memory, and the caller of a refused save opens the file again
+        // anyway.
+        let mut ours: Vec<KeepassVault> = (0..6).map(|_| open_shared(&path)).collect();
+        let id = saved_id(&ours[0], "first");
+        open_shared(&path)
+            .save_one_credential(a_credential("theirs"))
+            .unwrap();
+        let after_theirs = std::fs::read(&path).unwrap();
+
+        let edited = Credential::new(Some(&id), "changed", "first", "user", None, None);
+        let refused = [
+            ours[0].update_credential(edited).unwrap_err(),
+            ours[1].delete_credentials(&id).unwrap_err(),
+            ours[2].delete_entries(&[id]).unwrap_err(),
+            ours[3]
+                .save_notes(&[Note::new(None, "A note", "content", None)])
+                .unwrap_err(),
+            ours[4]
+                .change_master_password("new-pw".to_string())
+                .unwrap_err(),
+            ours[5]
+                .update_challenge_factor(Some(virtual_factor()))
+                .unwrap_err(),
+        ];
+        for error in &refused {
+            assert!(is_changed_elsewhere(error), "{}", error.message);
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), after_theirs);
+        // The key is what it was: the master password still opens the
+        // file, without a factor.
+        assert_eq!(titles(&open_shared(&path)), ["first", "theirs"]);
+    }
+
+    /// The file is compared again immediately before it is replaced: a
+    /// write that happens while the save waits for its factor's answer
+    /// (a touch, an approval) is found too.
+    #[test]
+    fn a_file_changed_while_the_factor_is_asked_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.kdbx").to_str().unwrap().to_string();
+        // Writes the file when it is asked for the second time: the
+        // first challenge is the creation, the second the save below.
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let factor = {
+            let asked = Arc::clone(&asked);
+            let path = path.clone();
+            ChallengeFactor::External {
+                responder: Arc::new(move |challenge: &[u8]| {
+                    if asked.fetch_add(1, Ordering::SeqCst) == 1 {
+                        let mut bytes = std::fs::read(&path).unwrap();
+                        bytes.push(0);
+                        std::fs::write(&path, bytes).unwrap();
+                    }
+                    Ok(Sha256::digest(challenge)[..20].to_vec())
+                }),
+            }
+        };
+        let mut vault =
+            KeepassVault::new_with_challenge_factor(&path, "master-pw", None, Some(&factor))
+                .unwrap();
+        let created = std::fs::read(&path).unwrap();
+
+        let error = vault.save_one_credential(a_credential("ours")).unwrap_err();
+        assert!(is_changed_elsewhere(&error), "{}", error.message);
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "the save did ask");
+        let mut written_meanwhile = created;
+        written_meanwhile.push(0);
+        assert_eq!(std::fs::read(&path).unwrap(), written_meanwhile);
+        assert_eq!(files_beside_the_lock(dir.path()), 1);
+        assert!(titles(&vault).is_empty());
+    }
+
+    /// A file that cannot be read is not a file that is unchanged. That
+    /// save fails as any save that could not be made, and can be tried
+    /// again when the file is back.
+    #[test]
+    fn a_save_does_not_put_back_a_file_that_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = shared_vault(&dir);
+        let mut vault = open_shared(&path);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let error = vault.save_one_credential(a_credential("ours")).unwrap_err();
+        assert!(!is_changed_elsewhere(&error));
+        assert!(
+            error.message.contains("nothing was saved"),
+            "{}",
+            error.message
+        );
+        assert!(!Path::new(&path).exists());
+        assert_eq!(files_beside_the_lock(dir.path()), 0);
+
+        std::fs::write(&path, bytes).unwrap();
+        vault.save_one_credential(a_credential("ours")).unwrap();
+        assert_eq!(titles(&open_shared(&path)), ["first", "ours"]);
+    }
+
+    /// A reload that cannot open the file leaves the vault in memory as
+    /// it was, and its saves refused.
+    #[test]
+    fn a_reload_that_fails_keeps_the_vault_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = shared_vault(&dir);
+        let mut vault = open_shared(&path);
+        // Another writer changed the master password.
+        open_shared(&path)
+            .change_master_password("their-pw".to_string())
+            .unwrap();
+
+        let error = vault.reload().unwrap_err();
+        assert!(is_key_refusal(&error), "{}", error.message);
+        assert_eq!(titles(&vault), ["first"]);
+        let error = vault.save_one_credential(a_credential("ours")).unwrap_err();
+        assert!(is_changed_elsewhere(&error));
+        assert!(KeepassVault::open("their-pw", &path, None, None).is_ok());
+    }
+
+    /// A reload drops what was changed in memory and not saved, and asks
+    /// the factor as any open does.
+    #[test]
+    fn a_reload_opens_the_file_with_the_key_the_vault_was_opened_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.kdbx").to_str().unwrap().to_string();
+        let keyfile_path = dir.path().join("vault.key");
+        std::fs::write(&keyfile_path, b"the keyfile").unwrap();
+        let keyfile = keyfile_path.to_str().unwrap().to_string();
+        let factor = virtual_factor();
+        KeepassVault::new_with_challenge_factor(&path, "master-pw", Some(&keyfile), Some(&factor))
+            .unwrap();
+        let open = || {
+            KeepassVault::open_with_challenge_factor(
+                "master-pw",
+                &path,
+                Some(keyfile.clone()),
+                Some(&factor),
+            )
+            .unwrap()
+        };
+        let mut ours = open();
+        open().save_one_credential(a_credential("theirs")).unwrap();
+        // Not even the keyfile is read again.
+        std::fs::remove_file(&keyfile_path).unwrap();
+
+        ours.reload().unwrap();
+        assert_eq!(titles(&ours), ["theirs"]);
+        ours.save_one_credential(a_credential("ours")).unwrap();
+        std::fs::write(&keyfile_path, b"the keyfile").unwrap();
+        assert_eq!(titles(&open()), ["ours", "theirs"]);
+    }
+
+    /// passlane#190: a save uses the keyfile the vault was opened with.
+    /// A keyfile that is changed, replaced or removed while the vault is
+    /// open does not re-key the vault.
+    #[test]
+    fn a_keyfile_changed_between_the_open_and_the_save_does_not_change_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.kdbx").to_str().unwrap().to_string();
+        let keyfile_path = dir.path().join("vault.key");
+        let original = dir.path().join("original.key");
+        std::fs::write(&keyfile_path, b"the keyfile at the open").unwrap();
+        std::fs::write(&original, b"the keyfile at the open").unwrap();
+        let keyfile = keyfile_path.to_str().unwrap().to_string();
+        let original = original.to_str().unwrap().to_string();
+        KeepassVault::new(&path, "master-pw", Some(&keyfile), None).unwrap();
+        let mut vault =
+            KeepassVault::open("master-pw", &path, Some(keyfile.clone()), None).unwrap();
+
+        // Changed: the save is made with the content that opened it.
+        std::fs::write(&keyfile_path, b"another keyfile").unwrap();
+        vault.save_one_credential(a_credential("first")).unwrap();
+        let error = KeepassVault::open("master-pw", &path, Some(keyfile.clone()), None)
+            .err()
+            .expect("the changed keyfile must not open the vault");
+        assert!(is_key_refusal(&error), "{}", error.message);
+        let reopened =
+            KeepassVault::open("master-pw", &path, Some(original.clone()), None).unwrap();
+        assert_eq!(titles(&reopened), ["first"]);
+
+        // Removed: the save needs no keyfile at the path.
+        std::fs::remove_file(&keyfile_path).unwrap();
+        vault.save_one_credential(a_credential("second")).unwrap();
+        // A new master password keeps the keyfile too.
+        vault.change_master_password("new-pw".to_string()).unwrap();
+        vault
+            .update_challenge_factor(Some(virtual_factor()))
+            .unwrap();
+        let reopened = KeepassVault::open_with_challenge_factor(
+            "new-pw",
+            &path,
+            Some(original),
+            Some(&virtual_factor()),
+        )
+        .unwrap();
+        assert_eq!(titles(&reopened), ["first", "second"]);
+        assert!(KeepassVault::open("new-pw", &path, None, None).is_err());
+    }
+
+    fn history_len(vault: &KeepassVault, id: &Uuid) -> usize {
+        let node = vault.db.search_node_by_uuid(*id).unwrap();
+        let node = node.borrow();
+        let entry = node.downcast_ref::<Entry>().unwrap();
+        entry
+            .get_history()
+            .as_ref()
+            .map_or(0, |history| history.get_entries().len())
+    }
+
+    /// An edit whose save fails is put back in memory: the vault is what
+    /// its file holds, and the edit can be made again without a second
+    /// history item.
+    #[test]
+    fn an_edit_whose_save_failed_is_put_back_and_can_be_made_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut vault, connected, factor) = vault_whose_save_can_fail(&dir);
+        vault.save_one_credential(a_credential("GitHub")).unwrap();
+        vault.save_payment(a_card()).unwrap();
+        vault
+            .save_note(&Note::new(None, "A note", "before", None))
+            .unwrap();
+        vault
+            .save_totp(&totp_entry("GitHub:user", "GitHub"))
+            .unwrap();
+        let id = saved_id(&vault, "GitHub");
+        let card = vault.find_payments().remove(0);
+        let note_id = vault.find_notes()[0].id();
+        let totp_id = *vault.find_totp(None)[0].id();
+        let history_before = history_len(&vault, &id);
+        let edited = Credential::new(Some(&id), "changed", "GitHub", "user", None, None);
+        let edited_card = PaymentCard::new(
+            Some(card.id()),
+            "Renamed",
+            card.name_on_card(),
+            card.number(),
+            card.cvv(),
+            card.expiry().clone(),
+            None,
+            None,
+            None,
+        );
+        let edited_note = Note::new(Some(&note_id), "A note", "after", None);
+        let edited_totp = Totp::new(
+            Some(&totp_id),
+            "otpauth://totp/GitLab:user?secret=JBSWY3DPEHPK3PXP&issuer=GitLab",
+            "GitLab:user",
+            "GitLab",
+            "JBSWY3DPEHPK3PXP",
+            "SHA1",
+            30,
+            6,
+            None,
+        );
+
+        connected.store(false, Ordering::SeqCst);
+        vault.update_credential(edited.clone()).unwrap_err();
+        vault.update_payment(edited_card.clone()).unwrap_err();
+        vault.update_note(edited_note.clone()).unwrap_err();
+        vault.update_totp(edited_totp.clone()).unwrap_err();
+        assert_eq!(vault.grep(None)[0].password(), "secret");
+        assert_eq!(vault.find_payments()[0].name(), "Visa");
+        assert_eq!(vault.find_notes()[0].content(), "before");
+        assert_eq!(vault.find_totp(None)[0].label(), "GitHub:user");
+        assert_eq!(history_len(&vault, &id), history_before);
+
+        connected.store(true, Ordering::SeqCst);
+        vault.update_credential(edited).unwrap();
+        vault.update_payment(edited_card).unwrap();
+        vault.update_note(edited_note).unwrap();
+        vault.update_totp(edited_totp).unwrap();
+        assert_eq!(history_len(&vault, &id), history_before + 1);
+        drop(vault);
+
+        let vault = KeepassVault::open_with_challenge_factor(
+            "master-pw",
+            dir.path().join("vault.kdbx").to_str().unwrap(),
+            None,
+            Some(&factor),
+        )
+        .unwrap();
+        assert_eq!(vault.grep(None)[0].password(), "changed");
+        assert_eq!(vault.find_payments()[0].name(), "Renamed");
+        assert_eq!(vault.find_notes()[0].content(), "after");
+        assert_eq!(vault.find_totp(None)[0].label(), "GitLab:user");
+        assert_eq!(history_len(&vault, &id), history_before + 1);
+    }
+
+    /// The lock file is held for the last step of a save; a second save
+    /// waits for it, and gives up with an error when it is not released.
+    #[test]
+    fn a_save_waits_for_the_lock_of_another_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = shared_vault(&dir);
+        let vault_path = Path::new(&path);
+        let short = std::time::Duration::from_millis(100);
+        assert!(lock_file_path(vault_path).ends_with(".vault.kdbx.lock"));
+
+        let held = lock_for_save(vault_path, short)
+            .unwrap()
+            .expect("the scratch folder has file locks");
+        let error = lock_for_save(vault_path, short)
+            .err()
+            .expect("the lock is held");
+        assert!(
+            error.message.contains("Nothing was saved"),
+            "{}",
+            error.message
+        );
+        drop(held);
+        assert!(lock_for_save(vault_path, short).unwrap().is_some());
+
+        // Only a filesystem without file locks is saved to without one.
+        assert!(has_no_file_locks(&std::io::ErrorKind::Unsupported.into()));
+        assert!(!has_no_file_locks(
+            &std::io::ErrorKind::PermissionDenied.into()
+        ));
+        // A lock file that cannot be opened fails the save: here a
+        // folder is where the lock file would be.
+        let blocked = dir.path().join("blocked.kdbx");
+        std::fs::create_dir(lock_file_path(&blocked)).unwrap();
+        let error = lock_for_save(&blocked, short)
+            .err()
+            .expect("a folder is no lock file");
+        assert!(
+            error.message.contains("could not be used"),
+            "{}",
+            error.message
+        );
+
+        // The lock file stays, empty, and saves go on using it.
+        let mut vault = open_shared(&path);
+        vault.save_one_credential(a_credential("second")).unwrap();
+        vault.save_one_credential(a_credential("third")).unwrap();
+        let lock = std::fs::metadata(lock_file_path(vault_path)).unwrap();
+        assert_eq!(lock.len(), 0);
+    }
+
+    /// Two spellings of the vault's folder reach one lock file: the lock
+    /// is a file in that folder, not a name.
+    #[cfg(unix)]
+    #[test]
+    fn a_vault_reached_through_a_linked_folder_shares_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = shared_vault(&dir);
+        let links = tempfile::tempdir().unwrap();
+        let linked_folder = links.path().join("vaults");
+        std::os::unix::fs::symlink(dir.path(), &linked_folder).unwrap();
+        let linked = linked_folder.join("vault.kdbx");
+        let short = std::time::Duration::from_millis(100);
+
+        let held = lock_for_save(Path::new(&real), short).unwrap();
+        assert!(held.is_some());
+        assert!(
+            lock_for_save(&linked, short).is_err(),
+            "one lock, two names"
+        );
+        drop(held);
+
+        // And a save through either name is seen through the other.
+        let mut by_link = open_shared(linked.to_str().unwrap());
+        let mut by_real_path = open_shared(&real);
+        by_link.save_one_credential(a_credential("linked")).unwrap();
+        let error = by_real_path
+            .save_one_credential(a_credential("late"))
+            .unwrap_err();
+        assert!(is_changed_elsewhere(&error), "{}", error.message);
     }
 
     #[test]
@@ -3854,36 +4542,27 @@ mod tests {
     #[test]
     fn a_failed_factor_update_keeps_the_enrolled_factor() {
         // A replacement that is fit to enroll, but whose save fails: the
-        // keyfile disappeared after the vault was opened. The vault must
+        // new key is not there for its first challenge. The vault must
         // keep the factor it was enrolled with, in memory as on disk.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vault.kdbx");
         let path_str = path.to_str().unwrap();
-        let keyfile_path = dir.path().join("vault.key");
-        let keyfile = b"passlane test keyfile".to_vec();
-        std::fs::write(&keyfile_path, &keyfile).unwrap();
-        let keyfile_str = keyfile_path.to_str().unwrap();
         let factor = virtual_factor();
 
-        let mut vault = KeepassVault::new_with_challenge_factor(
-            path_str,
-            "master-pw",
-            Some(keyfile_str),
-            Some(&factor),
-        )
-        .unwrap();
+        let mut vault =
+            KeepassVault::new_with_challenge_factor(path_str, "master-pw", None, Some(&factor))
+                .unwrap();
 
-        std::fs::remove_file(&keyfile_path).unwrap();
+        let unplugged = unpluggable_factor(&Arc::new(AtomicBool::new(false)));
         let err = vault
-            .update_challenge_factor(Some(another_virtual_factor()))
-            .expect_err("the save must fail without the keyfile");
+            .update_challenge_factor(Some(unplugged))
+            .expect_err("the save must fail without the new key");
         // The save failed; the enrollment check did not reject the factor.
         assert!(
             !err.message.contains("40 hex characters"),
             "unexpected message: {}",
             err.message
         );
-        std::fs::write(&keyfile_path, &keyfile).unwrap();
 
         // In memory the original key is still the enrolled factor: the next
         // save is challenged with it and goes through.
@@ -3895,22 +4574,20 @@ mod tests {
         drop(vault);
 
         // So it is on disk: the replacement never took.
-        let keyfile = Some(keyfile_str.to_string());
         assert!(
-            KeepassVault::open_with_challenge_factor("master-pw", path_str, keyfile.clone(), None)
-                .is_err()
+            KeepassVault::open_with_challenge_factor("master-pw", path_str, None, None).is_err()
         );
         assert!(
             KeepassVault::open_with_challenge_factor(
                 "master-pw",
                 path_str,
-                keyfile.clone(),
+                None,
                 Some(&another_virtual_factor())
             )
             .is_err()
         );
         let vault =
-            KeepassVault::open_with_challenge_factor("master-pw", path_str, keyfile, Some(&factor))
+            KeepassVault::open_with_challenge_factor("master-pw", path_str, None, Some(&factor))
                 .unwrap();
         assert_eq!(vault.grep(None).len(), 1);
     }
@@ -4504,7 +5181,7 @@ mod tests {
         // and no temporary file left beside it.
         assert_eq!(std::fs::read(path).unwrap(), before);
         assert!(KeepassVault::open("first-password", path, None, None).is_ok());
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(files_beside_the_lock(dir.path()), 1);
     }
 
     #[test]
@@ -4548,14 +5225,15 @@ mod tests {
     fn a_file_that_appears_during_creation_is_not_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("late.kdbx");
-        let vault = KeepassVault {
+        let mut vault = KeepassVault {
             db: Database::new(DatabaseConfig::default()),
             password: "password".to_string(),
             filepath: path.to_str().unwrap().to_string(),
             keyfile: None,
             challenge_factor: None,
+            on_disk: FileDigest::default(),
         };
-        let key = KeepassVault::build_key("password", &None, None).unwrap();
+        let key = KeepassVault::build_key("password", None, None).unwrap();
         std::fs::write(&path, b"arrived meanwhile").unwrap();
 
         assert!(vault.write_atomically(key, Replace::Never).is_err());
