@@ -52,10 +52,14 @@ done
 # Normalize: a trailing slash in --page-dir would defeat the key-prefix
 # stripping in upload() and land every file under a bogus S3 prefix.
 while [[ "$PAGE_DIR" == */ ]]; do PAGE_DIR="${PAGE_DIR%/}"; done
+# Scratch files of this run (lists, CloudFront configurations).
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
 # The upload decides what stays in the bucket, so a directory that is not
 # the page must stop here, before anything is uploaded or removed.
-for required in index.html approve.html enroll.html pair.html test.html style.css \
-                headers.json .well-known/apple-app-site-association; do
+SITE_PAGES=(index.html approve.html enroll.html pair.html test.html)
+for required in "${SITE_PAGES[@]}" style.css headers.json \
+                .well-known/apple-app-site-association; do
   if [[ ! -f "$PAGE_DIR/$required" ]]; then
     echo "$PAGE_DIR is not the page directory: it has no $required" >&2
     exit 2
@@ -89,9 +93,56 @@ PYEOF
 then
   exit 2
 fi
-# Scratch files of this run (lists, CloudFront configurations).
-WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+# Only the pages named in SITE_PAGES and style.css are the site's files at
+# the top of the directory. Another page or stylesheet found there is not
+# uploaded unnoticed: it is added to the list (and to the closing checks
+# and tests/serve.mjs), or it does not belong in the directory.
+for f in "$PAGE_DIR"/*.html "$PAGE_DIR"/*.css; do
+  name="${f##*/}"
+  known=0
+  for page in "${SITE_PAGES[@]}" style.css; do
+    [[ "$name" == "$page" ]] && known=1
+  done
+  if [[ "$known" -eq 0 ]]; then
+    echo "$PAGE_DIR has $name, which is not one of the site's files (SITE_PAGES in $0)" >&2
+    exit 2
+  fi
+done
+# The response headers are read here too: a headers.json the policy cannot
+# be built from ends the run before the bucket is touched.
+POLICY_NAME="passlane-approval-page-${DOMAIN//./-}"
+(
+python3 - "$PAGE_DIR/headers.json" "$POLICY_NAME" > "$WORK/headers-policy.json" <<'PYEOF'
+import json, re, sys
+headers = json.load(open(sys.argv[1]))
+security = {}
+for name, value in headers.items():
+    if name == "Content-Security-Policy":
+        security["ContentSecurityPolicy"] = {"Override": True, "ContentSecurityPolicy": value}
+    elif name == "Strict-Transport-Security":
+        parts = [p.strip().lower() for p in value.split(";")]
+        age = re.fullmatch(r"max-age=(\d+)", parts[0])
+        if not age or set(parts[1:]) - {"includesubdomains", "preload"}:
+            sys.exit(f"headers.json: cannot read Strict-Transport-Security '{value}'")
+        security["StrictTransportSecurity"] = {
+            "Override": True,
+            "IncludeSubdomains": "includesubdomains" in parts,
+            "Preload": "preload" in parts,
+            "AccessControlMaxAgeSec": int(age.group(1)),
+        }
+    elif name == "Referrer-Policy":
+        security["ReferrerPolicy"] = {"Override": True, "ReferrerPolicy": value}
+    elif name == "X-Content-Type-Options" and value == "nosniff":
+        security["ContentTypeOptions"] = {"Override": True}
+    else:
+        sys.exit(f"headers.json: no CloudFront setting is known for '{name}: {value}'")
+json.dump({
+    "Name": sys.argv[2],
+    "Comment": "passlane approval page: the headers of page/headers.json",
+    "SecurityHeadersConfig": security,
+}, sys.stdout, indent=2)
+PYEOF
+) || exit 2
 BUCKET="$DOMAIN"
 export AWS_PROFILE="$PROFILE"
 # Regional S3 endpoint: the global endpoint can answer 307 redirects for
@@ -144,13 +195,17 @@ upload() { # upload <path> <content-type> <cache-control>
   printf '%s\0' "$key" >> "$WORK/uploaded"
   echo "  $key ($type, $cache)"
 }
-# The site's files, and no others of the directory: the pages and the
-# stylesheet at the top, the scripts in js/, the association file. Tests,
+# The site's files, and no others of the directory: the pages of
+# SITE_PAGES and the stylesheet at the top, the scripts in js/, the
+# association file. Tests,
 # documentation, this script and its configuration are not the site. A
 # new kind of file is added here and to tests/serve.mjs, which serves
 # the same set locally.
 site_files() {
-  find "$PAGE_DIR" -maxdepth 1 -type f \( -name '*.html' -o -name '*.css' \) -print0
+  local page
+  for page in "${SITE_PAGES[@]}" style.css; do
+    printf '%s\0' "$PAGE_DIR/$page"
+  done
   find "$PAGE_DIR/js" -maxdepth 1 -type f -name '*.js' -print0
   find "$PAGE_DIR/.well-known" -maxdepth 1 -type f -name 'apple-app-site-association' -print0
 }
@@ -176,6 +231,9 @@ done < "$WORK/site-files"
 # file that left the tree, a generated file an earlier run uploaded.
 # Without this the origin would go on serving it at its old address.
 log "Removing what the tree no longer has"
+# (The CLI follows the listing's continuation tokens itself, and with
+# JSON output the query is applied to all pages together: every key of
+# the bucket is in the answer, however many there are.)
 aws s3api "${S3_EP[@]}" list-objects-v2 --bucket "$BUCKET" \
   --query 'Contents[].Key' --output json > "$WORK/remote.json"
 python3 - "$WORK/remote.json" "$WORK/uploaded" > "$WORK/stale" <<'PYEOF'
@@ -289,40 +347,30 @@ echo "certificate issued"
 # no referrer, no content-type guessing. headers.json is the one place
 # they are written down; tests/serve.mjs sends the same ones locally.
 log "Response headers policy"
-POLICY_NAME="passlane-approval-page-${DOMAIN//./-}"
-python3 - "$PAGE_DIR/headers.json" "$POLICY_NAME" > "$WORK/headers-policy.json" <<'PYEOF'
-import json, re, sys
-headers = json.load(open(sys.argv[1]))
-security = {}
-for name, value in headers.items():
-    if name == "Content-Security-Policy":
-        security["ContentSecurityPolicy"] = {"Override": True, "ContentSecurityPolicy": value}
-    elif name == "Strict-Transport-Security":
-        parts = [p.strip().lower() for p in value.split(";")]
-        age = re.fullmatch(r"max-age=(\d+)", parts[0])
-        if not age or set(parts[1:]) - {"includesubdomains", "preload"}:
-            sys.exit(f"headers.json: cannot read Strict-Transport-Security '{value}'")
-        security["StrictTransportSecurity"] = {
-            "Override": True,
-            "IncludeSubdomains": "includesubdomains" in parts,
-            "Preload": "preload" in parts,
-            "AccessControlMaxAgeSec": int(age.group(1)),
-        }
-    elif name == "Referrer-Policy":
-        security["ReferrerPolicy"] = {"Override": True, "ReferrerPolicy": value}
-    elif name == "X-Content-Type-Options" and value == "nosniff":
-        security["ContentTypeOptions"] = {"Override": True}
-    else:
-        sys.exit(f"headers.json: no CloudFront setting is known for '{name}: {value}'")
-json.dump({
-    "Name": sys.argv[2],
-    "Comment": "passlane approval page: the headers of page/headers.json",
-    "SecurityHeadersConfig": security,
-}, sys.stdout, indent=2)
+# The policy is looked up by name. This listing comes in pages that the
+# CLI does not follow on its own, so each page is asked for by its marker
+# until the name is found or the listing ends.
+POLICY_ID=""
+MARKER=""
+while :; do
+  if [[ -n "$MARKER" ]]; then
+    aws cloudfront list-response-headers-policies --type custom --marker "$MARKER" \
+      --output json > "$WORK/policies.json"
+  else
+    aws cloudfront list-response-headers-policies --type custom \
+      --output json > "$WORK/policies.json"
+  fi
+  python3 - "$WORK/policies.json" "$POLICY_NAME" > "$WORK/policies.found" <<'PYEOF'
+import json, sys
+listing = json.load(open(sys.argv[1])).get("ResponseHeadersPolicyList") or {}
+found = [i["ResponseHeadersPolicy"]["Id"] for i in listing.get("Items") or []
+         if i["ResponseHeadersPolicy"]["ResponseHeadersPolicyConfig"]["Name"] == sys.argv[2]]
+print(found[0] if found else "")
+print(listing.get("NextMarker") or "")
 PYEOF
-# The listing is one page of the account's own policies (100 at most).
-POLICY_ID="$(aws cloudfront list-response-headers-policies --type custom --output text \
-  --query "ResponseHeadersPolicyList.Items[?ResponseHeadersPolicy.ResponseHeadersPolicyConfig.Name=='$POLICY_NAME'].ResponseHeadersPolicy.Id | [0]")"
+  { IFS= read -r POLICY_ID; IFS= read -r MARKER; } < "$WORK/policies.found"
+  if [[ -n "$POLICY_ID" || -z "$MARKER" ]]; then break; fi
+done
 if [[ -z "$POLICY_ID" || "$POLICY_ID" == "None" ]]; then
   POLICY_ID="$(aws cloudfront create-response-headers-policy \
     --response-headers-policy-config "file://$WORK/headers-policy.json" \
@@ -544,7 +592,7 @@ check_gone() { # check_gone <path>: a path outside the site is not served
 }
 FAILURES=0
 check "/" "text/html" || FAILURES=$((FAILURES+1))
-for page in approve.html enroll.html pair.html test.html; do
+for page in "${SITE_PAGES[@]}"; do
   check "/$page" "text/html" || FAILURES=$((FAILURES+1))
 done
 check "/.well-known/apple-app-site-association" "application/json" || FAILURES=$((FAILURES+1))

@@ -21,14 +21,17 @@ export function responseHeaders() {
   return JSON.parse(readFileSync(join(page, "headers.json"), "utf8"));
 }
 
+/** The site's pages: the same list as SITE_PAGES in deploy.sh. */
+export const SITE_PAGES = ["index.html", "approve.html", "enroll.html", "pair.html", "test.html"];
+
 /**
  * The content type a site path is served with, or null for a path that
  * is not part of the site. The same choice deploy.sh makes.
  */
 export function siteContentType(path) {
   if (path === ".well-known/apple-app-site-association") return "application/json";
-  if (/^[^/]+\.html$/.test(path)) return "text/html; charset=utf-8";
-  if (/^[^/]+\.css$/.test(path)) return "text/css; charset=utf-8";
+  if (SITE_PAGES.includes(path)) return "text/html; charset=utf-8";
+  if (path === "style.css") return "text/css; charset=utf-8";
   if (/^js\/[^/]+\.js$/.test(path)) return "text/javascript; charset=utf-8";
   return null;
 }

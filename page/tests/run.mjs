@@ -313,7 +313,15 @@ if (process.argv.includes("--write-fixture")) {
   // The local server (tests/serve.mjs) is what the page is opened with
   // in a browser before a deployment: it sends the same headers and
   // serves the same set of files.
-  const { siteContentType } = await import(join(here, "serve.mjs"));
+  const { siteContentType, SITE_PAGES } = await import(join(here, "serve.mjs"));
+  pureTest("deploy.sh and the local server name the same pages, and they are the pages there are", () => {
+    const script = readFileSync(join(page, "deploy.sh"), "utf8");
+    const listed = /^SITE_PAGES=\(([^)]*)\)$/m.exec(script)?.[1].split(/\s+/) ?? [];
+    assertEq([...listed].sort().join(","), pages.join(","), "deploy.sh");
+    assertEq([...SITE_PAGES].sort().join(","), pages.join(","), "tests/serve.mjs");
+    assertEq(siteContentType("other.html"), null, "a page that is not listed is not served");
+    assertEq(siteContentType("debug.css"), null, "nor another stylesheet");
+  });
   pureTest("the local server serves the site's files and nothing else of the directory", () => {
     for (const name of pages) assertEq(siteContentType(name), "text/html; charset=utf-8", name);
     assertEq(siteContentType("js/approve.js"), "text/javascript; charset=utf-8", "a script");
