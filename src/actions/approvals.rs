@@ -350,7 +350,7 @@ pub(crate) fn enroll_approver(
     print_qr(&link);
 
     // 2. The page enrolls: ECDH key + passkey, then the binding
-    //    assertion over SHA-256(nonce ‖ ECDH public key).
+    //    assertion over the enrollment challenge (SPEC §6).
     //    Read without echo, like every long paste (passlane#100).
     let blob = crate::ui::paste::read_pasted_line(
         "Paste the enrollment blob the page produced (one line of JSON)",
@@ -379,7 +379,7 @@ pub(crate) fn enroll_approver(
         .map_err(|e| Error::new(&e))?;
 
     // 4. The human check (SPEC §5 adapted): both sides display a code
-    //    over BOTH parties' keys; the pin is persisted only when the
+    //    over this run's nonce and BOTH parties' keys; the pin is persisted only when the
     //    human confirms they match. A substituted responder (someone
     //    who read the link and raced their own blob in) shows a
     //    different code on the terminal than the genuine page does.
@@ -387,7 +387,10 @@ pub(crate) fn enroll_approver(
         .map_err(|e| Error::new(&format!("the ECDH public key is not valid hex: {e}")))?;
     let page_sig = passlane_approval::encoding::hex_decode(&sig_pub)
         .map_err(|e| Error::new(&format!("the passkey public key is not valid hex: {e}")))?;
+    let nonce_bytes = passlane_approval::encoding::hex_decode(&nonce)
+        .map_err(|e| Error::new(&format!("internal: the enrollment nonce is invalid: {e}")))?;
     let code = passlane_approval::webauthn::enrollment_confirmation_code(
+        &nonce_bytes,
         &identity.encryption_public(),
         &identity.verifying_key().to_sec1_bytes(),
         &page_enc,

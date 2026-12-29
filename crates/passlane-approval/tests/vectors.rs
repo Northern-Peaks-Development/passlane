@@ -62,7 +62,11 @@ fn committed_vectors_open() {
     );
 
     let cases: Vec<Case> = serde_json::from_value(doc["cases"].clone()).unwrap();
-    assert!(cases.len() >= 3, "expected the committed vector set");
+    assert!(cases.len() >= 4, "expected the committed vector set");
+    assert!(
+        cases.iter().any(|c| c.name == "pairing_response"),
+        "the set has a pairing response with its proof and codes"
+    );
 
     for case in &cases {
         let f = &case.fields;
@@ -228,6 +232,113 @@ fn committed_vectors_open() {
                         .unwrap_or_else(|e| panic!("{}: open failed: {e}", case.name));
                 let derived: PeerPin = serde_json::from_value(f["derived_pin"].clone()).unwrap();
                 assert_eq!(derived_pin, derived, "{}: derived pin mismatch", case.name);
+            }
+            "pairing_response" => {
+                let hex = passlane_approval::encoding::hex_encode;
+                let secret_hex = f["pairing_secret"].as_str().unwrap();
+                let secret = PairingSecret::from_bytes(
+                    &passlane_approval::encoding::hex_decode(secret_hex).unwrap(),
+                )
+                .unwrap();
+                let recipient: Keys = serde_json::from_value(f["recipient"].clone()).unwrap();
+                let cli = keys(&recipient);
+                let phone = keys(&sender);
+                let request =
+                    Envelope::from_base64url(f["request_envelope_base64url"].as_str().unwrap())
+                        .unwrap();
+
+                // The computer opens the answer to its request.
+                let mut store = InMemoryNonceStore::default();
+                let (body, derived_pin) = passlane_approval::pairing::open_pairing_reply(
+                    &cli,
+                    &secret,
+                    &request,
+                    &envelope,
+                    now + 1,
+                    &policy,
+                    &mut store,
+                )
+                .unwrap_or_else(|e| panic!("{}: open failed: {e}", case.name));
+                let derived: PeerPin = serde_json::from_value(f["derived_pin"].clone()).unwrap();
+                assert_eq!(derived_pin, derived, "{}: derived pin mismatch", case.name);
+                assert_eq!(derived_pin.enc_pub, hex(&phone.encryption_public()));
+                let Body::PairingResponse { pairing_proof, .. } = &*body else {
+                    panic!("{}: not a pairing response", case.name);
+                };
+                assert_eq!(
+                    pairing_proof.as_deref(),
+                    f["pairing_proof"].as_str(),
+                    "{}: proof",
+                    case.name
+                );
+
+                // The proof is a function of the secret, the request id
+                // and the four keys: the phone's side, opening the same
+                // request, seals a response with the same proof.
+                let (_body, cli_pin) = open_pairing_request(
+                    &secret,
+                    &request,
+                    now + 1,
+                    &policy,
+                    &mut InMemoryNonceStore::default(),
+                )
+                .unwrap();
+                let again = seal_pairing_response(
+                    &mut rand::rngs::OsRng,
+                    &secret,
+                    &phone,
+                    &cli_pin,
+                    &request,
+                    DeviceInfo {
+                        kind: "phone".into(),
+                        name: "again".into(),
+                        version: "vectors".into(),
+                    },
+                    now,
+                    &policy,
+                )
+                .unwrap();
+                let (again_body, _) = passlane_approval::pairing::open_pairing_reply(
+                    &cli,
+                    &secret,
+                    &request,
+                    &again,
+                    now + 1,
+                    &policy,
+                    &mut store,
+                )
+                .unwrap();
+                let Body::PairingResponse {
+                    pairing_proof: again_proof,
+                    ..
+                } = &*again_body
+                else {
+                    panic!("{}: not a pairing response", case.name);
+                };
+                assert_eq!(
+                    again_proof, pairing_proof,
+                    "{}: proof recomputed",
+                    case.name
+                );
+
+                // Both codes, as each device derives them.
+                assert_eq!(
+                    secret.confirmation_code(&cli_pin.enc_pub, &cli_pin.sig_pub),
+                    f["confirmation_code"].as_str().unwrap(),
+                    "{}: confirmation code",
+                    case.name
+                );
+                assert_eq!(
+                    secret.mutual_confirmation_code(
+                        &cli_pin.enc_pub,
+                        &cli_pin.sig_pub,
+                        &derived_pin.enc_pub,
+                        &derived_pin.sig_pub
+                    ),
+                    f["mutual_confirmation_code"].as_str().unwrap(),
+                    "{}: mutual confirmation code",
+                    case.name
+                );
             }
             other => panic!("unknown vector case {other}"),
         }

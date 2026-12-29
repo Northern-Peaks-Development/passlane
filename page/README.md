@@ -32,11 +32,11 @@ cannot do the ECDH that HPKE needs:
   hardware-backed, human-present factor).
 
 Enrollment binds the two, and binds them to *your* terminal: the passkey
-signs `SHA-256(enrollment_nonce ‖ ECDH_public_key ‖ both CLI keys)` via a
-follow-up `credentials.get()` assertion (the CLI recomputes the challenge
+signs the enrollment challenge (a labelled SHA-256 over the enrollment
+nonce, the ECDH public key and both CLI keys, SPEC §6) via a follow-up `credentials.get()` assertion (the CLI recomputes the challenge
 from its own identity — a swapped enrollment link fails there), and both
 devices then display a twelve-digit **confirmation code** derived from
-both parties' keys (SPEC §5's human check); the CLI pins the keys only
+the enrollment nonce and both parties' keys (SPEC §5's human check); the CLI pins the keys only
 after you confirm the codes match, so a substituted link or a raced-in
 blob cannot become your approver. From then on approval
 requests arrive HPKE-sealed to the ECDH key, and every answer leaves
@@ -183,7 +183,7 @@ same primitives the browser uses — proving the DHKEM composition in
 WebCrypto key stands in for the passkey, exactly like the Rust tests'
 mock) into `tests/fixtures/page-response-v2.json` — sealed, as every
 response is, to the one-time response key its request carried — and
-drives the real `runEnrollment` ceremony into `tests/fixtures/page-enrollment-v1.json`;
+drives the real `runEnrollment` ceremony into `tests/fixtures/page-enrollment-v2.json`;
 the CLI's Rust tests then open the response envelope and verify the
 enrollment blob with passlane-approval — the JS↔Rust legs of the
 end-to-end proof. `test.html` runs the same suite inside a browser

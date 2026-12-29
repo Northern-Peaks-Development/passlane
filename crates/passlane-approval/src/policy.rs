@@ -69,6 +69,21 @@ impl Default for Policy {
 /// decision, one for the relay.
 pub const REDEMPTION_TTL_FACTOR: u64 = 2;
 
+/// Memory of the Argon2id derivation of a pairing confirmation code, in
+/// KiB (SPEC §5): 64 MiB.
+///
+/// The three `PAIRING_CODE_*` values are part of the protocol, not
+/// tunables: both devices of a pairing must derive the same twelve
+/// digits, so a side with other values shows other codes. They are RFC
+/// 9106's second recommended parameter set with one lane, which a phone
+/// computes in a fraction of a second for each of the two codes.
+pub const PAIRING_CODE_MEMORY_KIB: u32 = 64 * 1024;
+/// Passes of the Argon2id derivation of a pairing confirmation code.
+pub const PAIRING_CODE_PASSES: u32 = 3;
+/// Lanes of the Argon2id derivation of a pairing confirmation code. One:
+/// the result does not depend on how many threads a device has.
+pub const PAIRING_CODE_LANES: u32 = 1;
+
 impl Policy {
     /// This policy with the ceremony TTL in force — for `enroll_key` and
     /// `save` requests, whose relay round trip is a single-shot human

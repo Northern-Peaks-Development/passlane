@@ -88,6 +88,9 @@ What the app drives:
 - **Pairing** — `approvalOpenPairingRequest` (the QR's secret and the
   request envelope in, the CLI's pin out), the two confirmation-code
   functions for the human checks, `approvalSealPairingResponse` back.
+  Each confirmation-code function is an Argon2id derivation over 64 MiB
+  (SPEC §5) and takes a few tenths of a second: call it off the main
+  thread, and in the app, not in an extension with a small memory limit.
   The CLI-role halves (`approvalSealPairingRequest`,
   `approvalOpenPairingResponse`) are exposed for symmetry and the
   round-trip tests.
