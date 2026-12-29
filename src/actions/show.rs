@@ -483,7 +483,7 @@ impl ShowTotpTemplate {
                     break;
                 };
                 println!("Next code in {} seconds", duration);
-                println!("{}", ".".repeat(duration as usize));
+                println!("{}", countdown_ruler(duration));
                 io::stdout().flush().unwrap();
 
                 for _ in (1..=duration).rev() {
@@ -528,6 +528,17 @@ impl ShowTotpTemplate {
         }
         Ok(None)
     }
+}
+
+/// The longest ruler the code countdown draws, in dots (one per second).
+const COUNTDOWN_RULER_MAX: u64 = 120;
+
+/// The line of dots under `Next code in N seconds`, which the countdown
+/// then fills one dot per second. A code is usually valid for 30 or 60
+/// seconds; an entry may state any period, so the ruler ends at
+/// [`COUNTDOWN_RULER_MAX`] dots however long the wait is.
+fn countdown_ruler(seconds: u64) -> String {
+    ".".repeat(seconds.min(COUNTDOWN_RULER_MAX) as usize)
 }
 
 pub struct ShowAction {
@@ -642,6 +653,17 @@ impl UnlockingAction for ShowAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The countdown's ruler has one dot per second up to its maximum,
+    /// and no more for an entry whose period is very long.
+    #[test]
+    fn the_countdown_ruler_is_bounded() {
+        assert_eq!(countdown_ruler(0), "");
+        assert_eq!(countdown_ruler(30).len(), 30);
+        assert_eq!(countdown_ruler(120).len(), 120);
+        assert_eq!(countdown_ruler(121).len(), 120);
+        assert_eq!(countdown_ruler(u64::MAX).len(), 120);
+    }
     use uuid::Uuid;
 
     fn totp(label: &str) -> Totp {
