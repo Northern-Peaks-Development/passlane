@@ -10,6 +10,7 @@ use std::time::SystemTimeError;
 use uuid::Uuid;
 
 use crate::generator::SPECIAL;
+use crate::vault::otp_url::parse_otp_url;
 
 #[derive(Debug)]
 pub struct Error {
@@ -578,7 +579,7 @@ impl Totp {
     /// from one timestamp: taking `now` twice could straddle a window
     /// boundary and report the window that just began as the next one.
     fn get_code_at(&self, now_secs: u64) -> Result<TotpCode, Error> {
-        let totp = TOTP::from_str(&self.url)
+        let totp = parse_otp_url(&self.url)
             .map_err(|e| Error::new(&format!("Failed to parse totp url: {:?}", e)))?;
         debug!("Getting code for totp: {}", totp.label);
         Ok(codes_at(&totp, now_secs))
@@ -990,8 +991,8 @@ mod tests {
     fn totp_fixture() -> Totp {
         Totp::new(
             None,
-            // `digits=6` is explicit so the URL agrees with the entity's
-            // digits field; keepass-ng would otherwise default to 8.
+            // Every parameter the entity has a field for is in the URL,
+            // as in the URLs passlane writes.
             "otpauth://totp/GitHub:user?secret=JBSWY3DPEHPK3PXP&issuer=GitHub&digits=6",
             "user",
             "GitHub",
