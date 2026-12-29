@@ -203,8 +203,10 @@ impl ChallengeFactor {
             #[cfg(feature = "usb")]
             Self::Yubikey { slot, serial } => {
                 validate_slot(*slot)?;
-                let device =
-                    ChallengeResponseKey::get_yubikey(*serial).map_err(friendly_device_error)?;
+                // Looked up again for every open and save: a key unplugged
+                // since it was found is named by its serial and slot.
+                let device = ChallengeResponseKey::get_yubikey(*serial)
+                    .map_err(|e| crate::hwkey::pinned_key_error(*slot, *serial, e))?;
                 Ok(ChallengeResponseKey::YubikeyChallenge(
                     device,
                     slot.to_string(),

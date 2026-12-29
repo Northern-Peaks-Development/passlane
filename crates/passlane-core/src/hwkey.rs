@@ -186,6 +186,21 @@ pub(crate) fn missing_key_message(e: &DatabaseKeyError) -> Option<String> {
     Some(message)
 }
 
+/// [`friendly_device_error`] for a key that a vault already uses and that
+/// is looked up again for a challenge — every open and save resolves the
+/// device anew. A key that was unplugged since it was first found is named
+/// by the serial and slot the factor carries, whether another key is
+/// connected now or none is; the vault's name is not known here.
+pub fn pinned_key_error(slot: u8, serial: Option<u32>, e: DatabaseKeyError) -> Error {
+    match (serial, device_fault(&e)) {
+        (Some(serial), DeviceFault::NoKeys | DeviceFault::KeyNotFound(_)) => Error::new(&format!(
+            "Hardware key (serial {serial}, slot {slot}) is not connected. Connect the key and \
+             try again."
+        )),
+        _ => friendly_device_error(e),
+    }
+}
+
 /// [`friendly_device_error`] for a key that was looked for on behalf of a
 /// vault: a key that is not connected is named by the vault it belongs to
 /// and by the serial and slot the registry records, with what to do about
@@ -491,6 +506,46 @@ mod tests {
         );
         assert_eq!(
             enrolled_message(&WORK_KEY, ChallengeResponseKeyError::NotPerformed),
+            ChallengeResponseKeyError::NotPerformed.to_string()
+        );
+    }
+
+    #[test]
+    fn a_key_gone_since_it_was_found_is_named_by_its_serial_and_slot() {
+        let gone = "Hardware key (serial 42, slot 2) is not connected. Connect the key and try \
+                    again.";
+        assert_eq!(
+            pinned_key_error(2, Some(42), key_error(ChallengeResponseKeyError::NoKeys)).message,
+            gone
+        );
+        assert_eq!(
+            pinned_key_error(
+                2,
+                Some(42),
+                key_error(ChallengeResponseKeyError::KeyNotFound(42))
+            )
+            .message,
+            gone
+        );
+        // The USB backend's own "nothing connected" (passlane#181).
+        #[cfg(feature = "usb")]
+        assert_eq!(
+            pinned_key_error(2, Some(42), key_error(device_not_found())).message,
+            gone
+        );
+        // No serial to name, and failures that are no missing key: as
+        // without a factor.
+        assert_eq!(
+            pinned_key_error(2, None, key_error(ChallengeResponseKeyError::NoKeys)).message,
+            "No hardware key detected. Connect the key and try again."
+        );
+        assert_eq!(
+            pinned_key_error(
+                2,
+                Some(42),
+                key_error(ChallengeResponseKeyError::NotPerformed)
+            )
+            .message,
             ChallengeResponseKeyError::NotPerformed.to_string()
         );
     }
