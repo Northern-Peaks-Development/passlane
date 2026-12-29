@@ -345,7 +345,8 @@ code(label, key, …) = u64_be(tag[0..8]) mod 10^12, as "123456-789012"
 The Argon2id parameters are fixed (`policy::PAIRING_CODE_MEMORY_KIB`,
 `PAIRING_CODE_PASSES`, `PAIRING_CODE_LANES`): they are part of the
 protocol, and a side with other values shows other codes. One code takes
-64 MiB and a few tenths of a second (about 0.25 s on a 2020s laptop core);
+64 MiB and between a tenth and a few tenths of a second (0.15 s on a
+2020s desktop core with this crate);
 a pairing computes two on each device. An implementation derives them off
 the thread that draws its screen. The app derives them in the app itself,
 never in an extension with a small memory limit.
@@ -358,11 +359,11 @@ who read the QR). What bounds the search is the cost of a trial. Each
 trial is one Argon2id computation with the parameters above — the keys
 are in the salt, so a trial with other keys is a computation of its own,
 and nothing but `k_display` carries over from one to the next. Matching
-one given code takes about 10^12 trials, which at 0.25 s each is some
-8 000 core-years, with 64 MiB held for every trial that runs at once; a
+one given code takes about 10^12 trials, which at 0.15 s each is some
+4 500 core-years, with 64 MiB held for every trial that runs at once; a
 table prepared beforehand that matches with probability `p` costs `p ×
 10^12` trials. Inside one pairing, which lives 900 s, a thousand cores
-have about four chances in a million of a match. Six digits would not have held, and
+have about six chances in a million of a match. Six digits would not have held, and
 neither would twelve digits of a plain HMAC, which costs a microsecond a
 trial. If substitution is suspected, the out-of-band escape hatch is
 comparing full key fingerprints (the hex `enc_pub`/`sig_pub` of both
