@@ -35,6 +35,14 @@ fn delete_all_question(listed: usize) -> String {
     format!("Delete all {listed} listed entries?")
 }
 
+/// Whether `now`, an entry as the vault holds it, is still the entry
+/// `listed` that the user chose to delete: the same in everything an
+/// edit writes ([`same`]) and in its agent policy, which is stored with
+/// the entry and which `same` leaves out.
+fn as_listed<T: Editable>(now: &T, listed: &T) -> bool {
+    same(now, listed) && now.policy() == listed.policy()
+}
+
 /// Delete `entries`, by their ids, and save (passlane#195). A save that
 /// fails leaves the entries in the vault, in memory as in the file, and
 /// can be tried again ([`saving::save_with`]). When the vault's file was
@@ -55,7 +63,7 @@ fn delete_and_save<T: Editable>(
         &|vault| {
             for entry in entries {
                 let what_happened = match entry.stored(vault) {
-                    Some(now) if same(&now, entry) => continue,
+                    Some(now) if as_listed(&now, entry) => continue,
                     Some(_) => "changed in",
                     None => "deleted from",
                 };
@@ -568,6 +576,42 @@ mod tests {
     #[test]
     fn the_help_line_names_the_answer() {
         assert!(ROW_HELP.contains("a deletes all listed"));
+    }
+
+    /// An entry whose agent policy alone was changed is not the entry
+    /// that was listed, for every kind of entry.
+    #[test]
+    fn a_changed_agent_policy_is_a_changed_entry() {
+        use passlane_core::vault::entities::AgentPolicy;
+        let scratch = Scratch::new();
+        let vault = scratch.open();
+
+        let card = vault.find_payments().remove(0);
+        assert!(as_listed(&card.clone(), &card));
+        assert!(!as_listed(
+            &card.clone().with_agent_policy(AgentPolicy::Ask),
+            &card
+        ));
+        let note = vault.find_notes().remove(0);
+        assert!(as_listed(&note.clone(), &note));
+        assert!(!as_listed(
+            &note.clone().with_agent_policy(AgentPolicy::Allow),
+            &note
+        ));
+        let totp = vault.find_totp(None).remove(0);
+        assert!(as_listed(&totp.clone(), &totp));
+        assert!(!as_listed(
+            &totp.clone().with_agent_policy(AgentPolicy::Ask),
+            &totp
+        ));
+        // A credential's policy is one of its custom attributes.
+        let credential = vault.grep(Some("bank")).remove(0);
+        assert!(as_listed(&credential.clone(), &credential));
+        let allowed = credential
+            .clone()
+            .with_custom_attributes(&[("agent".to_string(), "allow".to_string())]);
+        assert_eq!(allowed.agent_policy(), AgentPolicy::Allow);
+        assert!(!as_listed(&allowed, &credential));
     }
 
     /// passlane#195: a delete whose save fails leaves the entries in the

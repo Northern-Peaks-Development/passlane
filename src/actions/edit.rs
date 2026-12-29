@@ -7,7 +7,9 @@ use crate::ui::output::{
     show_credentials_table, show_notes_table, show_payment_cards_table, show_totp_table,
 };
 use crate::{ItemType, MatchHandlerTemplate, UnlockingAction, handle_matches, ui};
-use passlane_core::vault::entities::{AGENT_ATTRIBUTE, Credential, Error, Note, PaymentCard, Totp};
+use passlane_core::vault::entities::{
+    AGENT_ATTRIBUTE, AgentPolicy, Credential, Error, Note, PaymentCard, Totp,
+};
 use passlane_core::vault::vault_trait::Vault;
 use uuid::Uuid;
 
@@ -16,12 +18,7 @@ use uuid::Uuid;
 /// edit reveals the entry just like `show` does, and the agent policy
 /// applies the same way: `ask` entries prompt for approval, and without an
 /// interactive terminal restricted entries are refused outright.
-fn gate_edit(
-    policy: passlane_core::vault::entities::AgentPolicy,
-    entry_id: &str,
-    entry: &str,
-    field: &str,
-) -> Result<(), Error> {
+fn gate_edit(policy: AgentPolicy, entry_id: &str, entry: &str, field: &str) -> Result<(), Error> {
     agent::enforce_reveal(
         policy,
         RevealContext::for_reveal(false),
@@ -37,6 +34,10 @@ fn gate_edit(
 pub(crate) trait Editable: Clone + serde::Serialize {
     /// The entry's id.
     fn entry_id(&self) -> Uuid;
+    /// The entry's agent policy, as it was read from the vault. An edit
+    /// does not write it and [`same`] leaves it out; `delete` compares
+    /// it.
+    fn policy(&self) -> AgentPolicy;
     /// The entry with this entry's id, as `vault` holds it now.
     fn stored(&self, vault: &dyn Vault) -> Option<Self>;
     /// Save this entry over the one with its id.
@@ -57,6 +58,10 @@ pub(crate) trait Editable: Clone + serde::Serialize {
 }
 
 impl Editable for Credential {
+    fn policy(&self) -> AgentPolicy {
+        self.agent_policy()
+    }
+
     fn entry_id(&self) -> Uuid {
         *self.uuid()
     }
@@ -105,6 +110,10 @@ impl Editable for Credential {
 }
 
 impl Editable for PaymentCard {
+    fn policy(&self) -> AgentPolicy {
+        self.agent_policy()
+    }
+
     fn entry_id(&self) -> Uuid {
         *self.id()
     }
@@ -125,6 +134,10 @@ impl Editable for PaymentCard {
 }
 
 impl Editable for Note {
+    fn policy(&self) -> AgentPolicy {
+        self.agent_policy()
+    }
+
     fn entry_id(&self) -> Uuid {
         self.id()
     }
@@ -145,6 +158,10 @@ impl Editable for Note {
 }
 
 impl Editable for Totp {
+    fn policy(&self) -> AgentPolicy {
+        self.agent_policy()
+    }
+
     fn entry_id(&self) -> Uuid {
         *self.id()
     }
