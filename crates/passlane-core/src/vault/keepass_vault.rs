@@ -5590,6 +5590,27 @@ mod tests {
         );
     }
 
+    /// Where the reader stops without settings, keepass-ng stops too. A
+    /// header with a settings field that names an unknown derivation,
+    /// followed by a second one with settings over the limits, is refused
+    /// by keepass-ng at the first field: the second is never derived (its
+    /// passes would not end within this test).
+    #[test]
+    fn a_header_that_keepass_ng_refuses_at_a_field_is_not_derived_from_a_later_one() {
+        let unknown = header::dictionary(&[header::entry(header::BYTES, "$UUID", &[9u8; 16])]);
+        let mut fields = header::kdbx4_fields(unknown);
+        fields.push((
+            header::KDF_PARAMS,
+            header::argon2_dictionary(MIB, u64::from(u32::MAX), 1),
+        ));
+        let path = scratch_vault_file(&header::kdbx4(&fields));
+        let started = std::time::Instant::now();
+        let err = KeepassVault::open("pw", &path, None, None).err().unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(!is_key_refusal(&err), "{}", err.message);
+        assert!(!err.message.contains("asks for"), "{}", err.message);
+    }
+
     /// The limits are checked before the vault's factors are used: a
     /// hardware key is not touched and a phone is not asked for a vault
     /// that will not be opened.
