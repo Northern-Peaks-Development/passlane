@@ -674,13 +674,16 @@ impl KeepassVault {
         limits: KdfLimits,
     ) -> Result<KeepassVault, OpenError> {
         debug!("Opening database '{}'", filepath);
-        // Pinned before opening, so the vault keeps the very key that
-        // answered the open's challenge — not whichever key is connected
-        // by the time parsing finishes.
-        let challenge_factor = Self::pinned(challenge_factor)?;
         Self::check_vault_file(filepath)?;
         let vault_bytes = Self::read_vault_file(filepath)?;
+        // Before the factor is looked at: pinning a YubiKey factor looks
+        // for the connected key, and a vault that will not be opened asks
+        // for none.
         check_kdf_limits(&vault_bytes, &limits)?;
+        // Pinned before the database is parsed, so the vault keeps the
+        // very key that answered the open's challenge — not whichever key
+        // is connected by the time parsing finishes.
+        let challenge_factor = Self::pinned(challenge_factor)?;
         // After the vault file, as before: a vault that is not there is
         // reported before a keyfile that is not there.
         let keyfile = Self::read_keyfile(keyfile_path.as_deref())?;
@@ -5614,6 +5617,36 @@ mod tests {
             .unwrap();
         assert!(is_key_refusal(&err), "{}", err.message);
         assert!(challenged.load(Ordering::SeqCst));
+    }
+
+    /// A YubiKey factor that names no key is pinned to the connected one
+    /// when a vault is opened, which looks for the key. For a vault over
+    /// the limits the factor is not looked at: the answer is the limit.
+    /// The slot here is one the pinning refuses without a lookup, so the
+    /// test needs no key and touches none.
+    #[cfg(feature = "usb")]
+    #[test]
+    fn no_hardware_key_is_looked_for_when_the_vault_is_over_the_limits() {
+        let nameless = ChallengeFactor::Yubikey {
+            slot: 7,
+            serial: None,
+        };
+        let over = header::kdbx4_file(header::argon2_dictionary(MIB, 2, 1024));
+        let path = scratch_vault_file(&over);
+        let result = KeepassVault::open_with_limits(
+            "pw",
+            &path,
+            None,
+            Some(&nameless),
+            KdfLimits::default(),
+        );
+        assert!(matches!(
+            result,
+            Err(OpenError::KdfLimit(KdfLimitExceeded {
+                parameter: KdfParameter::Argon2Lanes,
+                ..
+            }))
+        ));
     }
 
     /// A real vault written with `kdf`, holding one credential.
