@@ -811,20 +811,37 @@ fn webauthn_helpers_and_assertion_verification() {
         )
     );
 
-    // The confirmation code: twelve digits in two groups, bound to all
-    // four keys.
+    // The confirmation code: twelve digits in two groups, bound to the
+    // nonce and all four keys.
     let (a, b, c, d) = (
         vec![0x01u8; 65],
         vec![0x02u8; 65],
         vec![0x03u8; 65],
         vec![0x04u8; 65],
     );
-    let code = approval_enrollment_confirmation_code(a.clone(), b.clone(), c.clone(), d.clone());
+    let nonce = vec![0x0au8; 16];
+    let code = approval_enrollment_confirmation_code(
+        nonce.clone(),
+        a.clone(),
+        b.clone(),
+        c.clone(),
+        d.clone(),
+    );
     assert_eq!(code.len(), 13);
     assert_eq!(code.as_bytes()[6], b'-');
     assert_ne!(
         code,
-        approval_enrollment_confirmation_code(vec![0x09u8; 65], b, c, d)
+        approval_enrollment_confirmation_code(
+            vec![0x0bu8; 16],
+            a.clone(),
+            b.clone(),
+            c.clone(),
+            d.clone()
+        )
+    );
+    assert_ne!(
+        code,
+        approval_enrollment_confirmation_code(nonce, vec![0x09u8; 65], b, c, d)
     );
 
     // A real assertion verifies; a wrong challenge or key does not.

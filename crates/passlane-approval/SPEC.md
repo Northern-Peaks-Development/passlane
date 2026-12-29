@@ -297,38 +297,87 @@ characters, comfortably inside QR capacity and URL fragments.
 3. **First human check** — the CLI-side code. Both sides display twelve
    digits (two six-digit groups): terminal over its own keys, phone over
    the keys from the decrypted request.
-   `n = u64(HMAC-SHA256(k_display, "confirmation-code" ‖ cli_enc_pub ‖
-   cli_sig_pub))[0..8] mod 10^12`, `k_display = HKDF-SHA256(salt =
-   "passlane-pairing/v1", ikm = secret, info = "display-code")`,
-   formatted `123456-789012`. The identity binding catches a swapped QR
-   carrying substituted *CLI* keys.
+   `code("passlane-pairing/confirmation-code/v2", cli_enc_pub,
+   cli_sig_pub)`, with `code` as defined under "The codes and the proof"
+   below. The identity binding catches a swapped QR carrying substituted
+   *CLI* keys.
 4. `pairing_response` is normal HPKE to the CLI's key, signed by the
    approver, **and carries a binding proof**:
-   `HMAC-SHA256(k_bind, "pairing-response-bind" ‖ request.rid ‖ cli_enc_pub
-   ‖ responder_enc_pub ‖ responder_sig_pub)` with `k_bind =
-   HKDF-SHA256(salt = "passlane-pairing/v1", ikm = secret, info =
-   "response-binding")`. The proof binds the response to the exact request
-   (by `rid`) and to **both** identities being pinned.
+   `HMAC-SHA256(k_bind, framed("passlane-pairing/response-binding/v2",
+   request.rid, cli_enc_pub, cli_sig_pub, responder_enc_pub,
+   responder_sig_pub))` with `k_bind = HKDF-SHA256(salt =
+   "passlane-pairing/v1", ikm = secret, info = "response-binding")`. The
+   proof binds the response to the exact request (by `rid`) and to
+   **both** identities being pinned, each with its encryption key and its
+   signing key: the responder computes it over the two keys the request
+   it opened declared, the CLI verifies it over its own two keys.
 5. **Second human check** — the mutual code. Anyone holding the pairing
    secret (e.g. an attacker who read the QR) can produce a valid proof for
    *their own* keys, so cryptography alone cannot authenticate the
    responder. After the response arrives, the terminal displays
-   `HMAC-SHA256(k_display, "mutual-confirmation-code" ‖ cli_enc_pub ‖
-   cli_sig_pub ‖ responder_enc_pub ‖ responder_sig_pub)` (same 12-digit
-   formatting) computed from the decrypted response, and the responder
-   displays the same value computed from the request. **Both codes must
-   match before either side persists its pin.**
+   `code("passlane-pairing/mutual-confirmation-code/v2", cli_enc_pub,
+   cli_sig_pub, responder_enc_pub, responder_sig_pub)` computed from the
+   decrypted response, and the responder displays the same value computed
+   from the request. **Both codes must match before either side persists
+   its pin.**
 6. The secret is discarded; both sides store a `PeerPin`
    (`label`, `enc_pub`, `sig_pub`, `paired_at`, optional WebAuthn RP data).
 
-**Entropy honesty**: a substituted-QR attacker who can also read the
-terminal's displayed code can grind a replacement secret offline until its
-first-stage code collides — twelve digits puts that at ~2^40 HMACs (hours
-of GPU time, on top of physically swapping the QR and shoulder-surfing),
-six would have been grindable in under a second. If substitution is
-suspected, the out-of-band escape hatch is comparing full key fingerprints
-(the hex `enc_pub`/`sig_pub` of both pins) — the iOS app will later support
-scanning the responder's fingerprint QR directly.
+**The codes and the proof.** Their inputs are framed: `framed(label,
+f1, …, fn)` is the label and then each field, every one of them preceded
+by its length in bytes as a four-byte big-endian integer. The label is
+ASCII, `rid` is the request id as the header carries it, and a public key
+is its lower-case hex text as the message bodies carry it (130 ASCII
+characters). With lengths in front, two different lists of fields never
+give the same bytes, and each value has a label of its own.
+
+```text
+k_display = HKDF-SHA256(salt = "passlane-pairing/v1", ikm = secret,
+                        info = "display-code")                  32 bytes
+salt      = SHA-256(framed(label, key, …))
+tag       = Argon2id(password = k_display, salt = salt,
+                     m = 65536 KiB, t = 3, p = 1,
+                     version 0x13, no secret, no associated data,
+                     tag length 32)
+code(label, key, …) = u64_be(tag[0..8]) mod 10^12, as "123456-789012"
+```
+
+The Argon2id parameters are fixed (`policy::PAIRING_CODE_MEMORY_KIB`,
+`PAIRING_CODE_PASSES`, `PAIRING_CODE_LANES`): they are part of the
+protocol, and a side with other values shows other codes. One code takes
+64 MiB and a few tenths of a second (about 0.25 s on a 2020s laptop core);
+a pairing computes two on each device. An implementation derives them off
+the thread that draws its screen. The app derives them in the app itself,
+never in an extension with a small memory limit.
+
+**Entropy honesty**: a code has twelve digits, so a second input that
+shows the same digits exists and can be searched for: another secret for
+the first code (a substituted QR, by someone who can also read the code
+the terminal displays), another key set for the mutual code (by someone
+who read the QR). What bounds the search is the cost of a trial. Each
+trial is one Argon2id computation with the parameters above — the keys
+are in the salt, so a trial with other keys is a computation of its own,
+and nothing but `k_display` carries over from one to the next. Matching
+one given code takes about 10^12 trials, which at 0.25 s each is some
+8 000 core-years, with 64 MiB held for every trial that runs at once; a
+table prepared beforehand that matches with probability `p` costs `p ×
+10^12` trials. Inside one pairing, which lives 900 s, a thousand cores
+have about four chances in a million of a match. Six digits would not have held, and
+neither would twelve digits of a plain HMAC, which costs a microsecond a
+trial. If substitution is suspected, the out-of-band escape hatch is
+comparing full key fingerprints (the hex `enc_pub`/`sig_pub` of both
+pins) — the iOS app will later support scanning the responder's
+fingerprint QR directly.
+
+**Two sides of different builds.** The framing, the labels ending in
+`/v2`, the CLI's signing key in the proof and the Argon2id derivation
+came into protocol version 2 together, without a change to any message:
+the envelope, the bodies and the pins are as before, so devices that are
+paired stay paired and their approvals are unaffected. A *new* pairing
+between a side from before and a side from after does not complete: the
+two show different first codes, and a response that is pasted anyway is
+refused with `pairing proof mismatch`. Both sides are updated, and the
+pairing is run again.
 
 **Away-from-desk pairing is forbidden for initial pairing.** The QR scan is
 the out-of-band channel; a chat-relayed "pairing" is a social-engineering
@@ -359,7 +408,12 @@ attestation statements are signed by vendor attestation keys, not the
 credential key, so they cannot bind anything to this user's passkey), and
 then — the binding step — requests a **subsequent assertion** with
 `navigator.credentials.get()`, whose challenge is
-`SHA-256(enrollment_nonce ‖ ECDH_public_key ‖ cli_enc_pub ‖ cli_sig_pub)`.
+`SHA-256(framed("passlane-enrollment-challenge/v2", enrollment_nonce,
+ECDH_public_key, cli_enc_pub, cli_sig_pub))` (`framed` as in §5; the
+nonce is its 16 bytes and each key its 65 SEC1 bytes). The label keeps
+this challenge apart from the other value the passkey signs, the
+challenge of a response envelope (§3), whose input begins with the
+envelope's magic bytes.
 Covering the CLI's keys closes the swapped-link hole: a relay that
 substitutes its own `c=`/`s=` key material produces a challenge the
 genuine CLI never issued, so the assertion it elicits fails on the CLI,
@@ -367,10 +421,19 @@ which recomputes the challenge from **its own** identity keys — never
 from the link. The credential-key
 signature over that challenge is what proves the passkey (and the human
 behind it) vouches for this exact ECDH key. Both sides then display a
-twelve-digit confirmation code over both parties' keys (SPEC §5's human
-check, `webauthn::enrollment_confirmation_code`); the CLI persists the
+twelve-digit confirmation code over the enrollment nonce and both
+parties' keys (SPEC §5's human check,
+`webauthn::enrollment_confirmation_code`):
+`u64_be(SHA-256(framed("passlane-enrollment-code/v2", enrollment_nonce,
+cli_enc_pub, cli_sig_pub, ECDH_public_key, passkey_public_key))[0..8])
+mod 10^12`, formatted as in §5. The nonce makes the code one of this run:
+the same keys in another enrollment show other digits. There is no secret
+in it, so it is a plain hash; what it protects is compared by the human
+on two displays. The CLI persists the
 pin only after the human confirms the two displays match — a substituted
-link or raced-in blob produces mismatched codes. The CLI verifies the
+link or raced-in blob produces mismatched codes. The enrollment blob the
+page hands back carries `"v": 2`, the version of this ceremony: a CLI
+refuses a blob of another version and says which side is the older one. The CLI verifies the
 assertion (`webauthn::verify_assertion` semantics: origin, RP-id hash,
 UP flag, credential-key signature) and pins
 `enc_pub = ECDH public key`, `sig_pub = passkey public key`,
@@ -523,8 +586,10 @@ approval screen; BLE adds it in v1.1).
 
 [`vectors/v2.json`](vectors/v2.json) — fixed keys, exact envelope bytes, and
 expected bodies for: an unlock request with challenge and response key, the
-response to it carrying the HMAC answer, and a PSK pairing request with its
-confirmation code. The response case gives the response key
+response to it carrying the HMAC answer, a PSK pairing request with its
+confirmation code, and the pairing response that answers it, with the
+proof its body carries and both confirmation codes of the pairing. The
+approval response case gives the response key
 (`response_key.secret`, `.public`, `.kid`), the window of the request it
 answers, and the requester's identity keys, which must **not** open it.
 Regenerate with `cargo run --example gen-vectors`. Cross-implementation

@@ -126,9 +126,17 @@ pub fn verify_assertion(
         .map_err(|_| Error::Webauthn("signature does not verify".into()))
 }
 
+/// Label of the enrollment challenge's input.
+const ENROLLMENT_CHALLENGE_LABEL: &[u8] = b"passlane-enrollment-challenge/v2";
+/// Label of the enrollment confirmation code's input.
+const ENROLLMENT_CODE_LABEL: &[u8] = b"passlane-enrollment-code/v2";
+
 /// The Phase 0 **enrollment** challenge (SPEC §6): the binding assertion
 /// is a `credentials.get()` whose challenge is
-/// `base64url(SHA-256(enrollment_nonce ‖ ECDH_public_key ‖ cli_enc_pub ‖ cli_sig_pub))`.
+/// `base64url(SHA-256(framed("passlane-enrollment-challenge/v2",
+/// enrollment_nonce, ECDH_public_key, cli_enc_pub, cli_sig_pub)))`, where
+/// `framed` puts its length, as four big-endian bytes, before the label
+/// and before each field.
 ///
 /// The credential-key signature over this value is what vouches that the
 /// passkey (and the human behind it) binds to this exact ECDH encryption
@@ -137,57 +145,54 @@ pub fn verify_assertion(
 /// the relay's "CLI" identity, whose signatures could then dress up a
 /// forged request with a real pending request's id. The CLI recomputes
 /// the challenge from **its own** identity keys, never from the link.
+///
+/// The label keeps the two things a passkey of the page signs apart: an
+/// enrollment challenge is never the challenge of an envelope
+/// ([`crate::envelope::Envelope::webauthn_challenge`]), whose input
+/// begins with the envelope's magic bytes.
 pub fn enrollment_challenge(
     enrollment_nonce: &[u8],
     ecdh_public_key: &[u8],
     cli_enc_pub: &[u8],
     cli_sig_pub: &[u8],
 ) -> String {
-    let mut input = Vec::with_capacity(
-        enrollment_nonce.len() + ecdh_public_key.len() + cli_enc_pub.len() + cli_sig_pub.len(),
+    let input = crate::crypto::framed(
+        ENROLLMENT_CHALLENGE_LABEL,
+        &[enrollment_nonce, ecdh_public_key, cli_enc_pub, cli_sig_pub],
     );
-    input.extend_from_slice(enrollment_nonce);
-    input.extend_from_slice(ecdh_public_key);
-    input.extend_from_slice(cli_enc_pub);
-    input.extend_from_slice(cli_sig_pub);
     base64url_encode(&crate::crypto::sha256(&input))
 }
 
 /// The Phase 0 **enrollment** confirmation code (SPEC §5's human check,
 /// adapted where no pairing secret exists): twelve digits in two
-/// six-digit groups, derived from **both parties' public keys** — the
-/// CLI's encryption and verifying keys and the enrolled page's two keys.
+/// six-digit groups, derived from the **enrollment nonce** of this run
+/// and **both parties' public keys** — the CLI's encryption and verifying
+/// keys and the enrolled page's two keys — as
+/// `SHA-256(framed("passlane-enrollment-code/v2", enrollment_nonce,
+/// cli_enc, cli_sig, page_enc, page_sig))`.
 ///
-/// The terminal derives it from its own identity plus the keys in the
-/// pasted enrollment blob; the page derives it from the link's CLI keys
-/// plus its own keys. The human compares the two displays before the CLI
-/// persists anything: a substituted responder (someone who read the
-/// enrollment link and raced their own blob into the terminal) produces
-/// a *different* code on the terminal than the genuine page shows, so
-/// the pin is refused. There is no secret in the derivation — the
-/// out-of-band channel is the human comparing the two devices' displays,
-/// exactly as in SPEC §5's mutual code.
+/// The terminal derives it from its own nonce and identity plus the keys
+/// in the pasted enrollment blob; the page derives it from the link's
+/// nonce and CLI keys plus its own keys. The human compares the two
+/// displays before the CLI persists anything: a blob from another page
+/// than the one in the person's hand gives the terminal a *different*
+/// code than that page shows, so the pin is refused. The nonce makes the
+/// code one of this enrollment: the same keys in another run show other
+/// digits. There is no secret in the derivation — the out-of-band channel
+/// is the human comparing the two devices' displays, exactly as in SPEC
+/// §5's mutual code.
 pub fn enrollment_confirmation_code(
+    enrollment_nonce: &[u8],
     cli_enc: &[u8],
     cli_sig: &[u8],
     page_enc: &[u8],
     page_sig: &[u8],
 ) -> String {
-    let mut input = Vec::with_capacity(
-        b"passlane-enrollment-code/v1".len()
-            + cli_enc.len()
-            + cli_sig.len()
-            + page_enc.len()
-            + page_sig.len(),
+    let input = crate::crypto::framed(
+        ENROLLMENT_CODE_LABEL,
+        &[enrollment_nonce, cli_enc, cli_sig, page_enc, page_sig],
     );
-    input.extend_from_slice(b"passlane-enrollment-code/v1");
-    input.extend_from_slice(cli_enc);
-    input.extend_from_slice(cli_sig);
-    input.extend_from_slice(page_enc);
-    input.extend_from_slice(page_sig);
-    let digest = crate::crypto::sha256(&input);
-    let n = u64::from_be_bytes(digest[..8].try_into().expect("8 bytes")) % 1_000_000_000_000;
-    format!("{:06}-{:06}", n / 1_000_000, n % 1_000_000)
+    crate::crypto::format_code(&crate::crypto::sha256(&input))
 }
 
 /// Constant-time byte-string comparison (lengths are public here).
@@ -358,11 +363,22 @@ mod tests {
         );
     }
 
+    /// `framed`, written out: four big-endian length bytes before the
+    /// label and before each field.
+    fn framed_by_hand(label: &[u8], fields: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for part in std::iter::once(&label).chain(fields) {
+            out.extend_from_slice(&(part.len() as u32).to_be_bytes());
+            out.extend_from_slice(part);
+        }
+        out
+    }
+
     #[test]
     fn enrollment_challenge_matches_spec_construction() {
-        // SPEC §6: base64url(SHA-256(nonce ‖ ECDH pub ‖ CLI keys)).
-        // Deterministic construction, so both sides (CLI and page) derive
-        // the identical value from the same inputs.
+        // SPEC §6: base64url(SHA-256(framed(label, nonce, ECDH pub, CLI
+        // keys))). Deterministic construction, so both sides (CLI and
+        // page) derive the identical value from the same inputs.
         let nonce = [0x0au8; 16];
         let ecdh_pub = [0x04u8; 65];
         let cli_enc = [0x11u8; 65];
@@ -370,15 +386,17 @@ mod tests {
         let challenge = enrollment_challenge(&nonce, &ecdh_pub, &cli_enc, &cli_sig);
 
         use sha2::{Digest, Sha256};
-        let mut digest = Sha256::new();
-        digest.update(nonce);
-        digest.update(ecdh_pub);
-        digest.update(cli_enc);
-        digest.update(cli_sig);
+        let input = framed_by_hand(
+            b"passlane-enrollment-challenge/v2",
+            &[&nonce, &ecdh_pub, &cli_enc, &cli_sig],
+        );
         assert_eq!(
             challenge,
-            crate::encoding::base64url_encode(&digest.finalize())
+            crate::encoding::base64url_encode(&Sha256::digest(&input))
         );
+        // The value the page's tests expect for the same inputs
+        // (page/js/tests.js).
+        assert_eq!(challenge, "agkh7v9DfjBXPN-q3uBZPpC-IATCN-DDRv4S7VGks_w");
         // Bound to every input: swapping either side's keys must change it
         // (the relay-swap defense).
         assert_ne!(
@@ -395,7 +413,16 @@ mod tests {
         );
         assert_ne!(
             challenge,
+            enrollment_challenge(&nonce, &ecdh_pub, &[0x44; 65], &cli_sig)
+        );
+        assert_ne!(
+            challenge,
             enrollment_challenge(&nonce, &ecdh_pub, &cli_enc, &[0x44; 65])
+        );
+        // The same bytes divided differently between two fields.
+        assert_ne!(
+            enrollment_challenge(b"ab", b"c", b"d", b"e"),
+            enrollment_challenge(b"a", b"bc", b"d", b"e")
         );
         // It is a valid unpadded base64url string of a 32-byte digest.
         assert_eq!(
@@ -405,23 +432,49 @@ mod tests {
         assert!(!challenge.contains('='));
     }
 
+    /// The passkey of the page signs two kinds of challenge. The input of
+    /// an envelope's begins with the envelope magic, the input of an
+    /// enrollment's with a length and its label: one is never the other.
     #[test]
-    fn enrollment_confirmation_code_is_stable_and_binds_all_four_keys() {
+    fn enrollment_challenge_input_is_not_an_envelope_transcript() {
+        let input = framed_by_hand(ENROLLMENT_CHALLENGE_LABEL, &[]);
+        assert_eq!(&input[..4], &[0, 0, 0, 32]);
+        assert!(!input.starts_with(b"PLAP"));
+        // And the code has a label of its own.
+        assert_ne!(ENROLLMENT_CHALLENGE_LABEL, ENROLLMENT_CODE_LABEL);
+    }
+
+    #[test]
+    fn enrollment_confirmation_code_is_stable_and_binds_the_nonce_and_all_four_keys() {
+        let n = [0x0au8; 16];
         let (a, b, c, d) = ([0x01u8; 65], [0x02u8; 65], [0x03u8; 65], [0x04u8; 65]);
-        let code = enrollment_confirmation_code(&a, &b, &c, &d);
+        let code = enrollment_confirmation_code(&n, &a, &b, &c, &d);
         // Twelve digits in two six-digit groups.
         assert_eq!(code.len(), 13);
         assert_eq!(code.as_bytes()[6], b'-');
         assert!(code.bytes().all(|b| b.is_ascii_digit() || b == b'-'));
-        // Deterministic.
-        assert_eq!(code, enrollment_confirmation_code(&a, &b, &c, &d));
+        // Deterministic, and the value the page's tests expect for the
+        // same inputs (page/js/tests.js).
+        assert_eq!(code, enrollment_confirmation_code(&n, &a, &b, &c, &d));
+        assert_eq!(code, "930871-601747");
+        // Bound to the run: another nonce, other digits.
+        assert_ne!(
+            code,
+            enrollment_confirmation_code(&[0x0b; 16], &a, &b, &c, &d)
+        );
         // Bound to every key: substituting either party's key material
         // changes the code (the human comparison catches substitution).
-        assert_ne!(code, enrollment_confirmation_code(&[0x09; 65], &b, &c, &d));
-        assert_ne!(code, enrollment_confirmation_code(&a, &[0x09; 65], &c, &d));
-        assert_ne!(code, enrollment_confirmation_code(&a, &b, &[0x09; 65], &d));
-        assert_ne!(code, enrollment_confirmation_code(&a, &b, &c, &[0x09; 65]));
+        let other = [0x09u8; 65];
+        assert_ne!(code, enrollment_confirmation_code(&n, &other, &b, &c, &d));
+        assert_ne!(code, enrollment_confirmation_code(&n, &a, &other, &c, &d));
+        assert_ne!(code, enrollment_confirmation_code(&n, &a, &b, &other, &d));
+        assert_ne!(code, enrollment_confirmation_code(&n, &a, &b, &c, &other));
         // Order matters — swapping the parties' keys is a different pin.
-        assert_ne!(code, enrollment_confirmation_code(&c, &d, &a, &b));
+        assert_ne!(code, enrollment_confirmation_code(&n, &c, &d, &a, &b));
+        // The same bytes divided differently between two fields.
+        assert_ne!(
+            enrollment_confirmation_code(b"n", b"ab", b"c", b"d", b"e"),
+            enrollment_confirmation_code(b"n", b"a", b"bc", b"d", b"e")
+        );
     }
 }

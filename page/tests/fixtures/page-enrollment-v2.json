@@ -1,0 +1,26 @@
+{
+  "note": "A page-produced enrollment blob (run.mjs --write-fixture driving page/js/enroll.js with node WebCrypto). The Rust test verifies it with the CLI's real ceremony verifier — the JS page side and the Rust CLI side derive the identical binding challenge.",
+  "version": 1,
+  "nonce_hex": "0a0b0c0d0e0f00112223334445556667",
+  "cli": {
+    "enc_secret": "611830d3641a68f94a690dcc25d1f4b0dac948325ac18f6dd32564371735f32c",
+    "sig_secret": "54743dc5e24d2a413b159584c1226df6eccfc4caa8cd7b63c7cb56ff66cd60b5"
+  },
+  "origin": {
+    "rp_id": "approve.passlane.test",
+    "origin": "https://approve.passlane.test"
+  },
+  "blob": {
+    "v": 2,
+    "enc_pub": "04f602dd79875723a1f06fbd87994b9353c50e3b7812d5377f9fc230ff0a599cc1c7b3ed4ffb5f45964e92e9dee19fe18d66d9507670d2d66a07cb207e7c36e9eb",
+    "cose_key": "pQECAyYgASFYIGX3sGtb8CFXqC3ifpcWj5MWBgScilTseQ3EBihHwdrkIlggFPRRTYZhDvlzwG2JO1YSuA-mJXhHcrnEmPtpfTbl5N4",
+    "assertion": {
+      "authenticator_data": "OpHxkBcPhvT4Jre0nRWm0Lzw2NVBhVbx2t5muEezxp5BAAAAAAAAAAAAAAAAAAAAAAAAAAAACMDAwMDAwMDApQECAyYgASFYIGX3sGtb8CFXqC3ifpcWj5MWBgScilTseQ3EBihHwdrkIlggFPRRTYZhDvlzwG2JO1YSuA-mJXhHcrnEmPtpfTbl5N4",
+      "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiVGNkRUlfNS1wbkJOVFlrVTBlbjRNSUp3MlFHQURMNUZxQU5uMXp5V2hpQSIsIm9yaWdpbiI6Imh0dHBzOi8vYXBwcm92ZS5wYXNzbGFuZS50ZXN0In0",
+      "signature": "MEQCIB-_w61Ej5omG_LI--_-wbRyEkpq91x9cR8TxIcrexUZAiAWNFEhRGJGl_dDM2oXxgL-VSYZB5gu5zxinSj6q-3nmA"
+    }
+  },
+  "expected": {
+    "enc_pub": "04f602dd79875723a1f06fbd87994b9353c50e3b7812d5377f9fc230ff0a599cc1c7b3ed4ffb5f45964e92e9dee19fe18d66d9507670d2d66a07cb207e7c36e9eb"
+  }
+}

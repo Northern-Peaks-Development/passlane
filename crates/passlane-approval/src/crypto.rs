@@ -188,66 +188,105 @@ fn pairing_display_key(secret: &[u8; 32]) -> Zeroizing<[u8; 32]> {
     Zeroizing::new(key)
 }
 
-/// The confirmation code digits. Twelve (two six-digit groups) puts the
-/// offline grind cost for a substituted QR at ~2^40 HMACs — hours of GPU
-/// time against a code that must ALSO be shoulder-surfed live. Six digits
-/// would be grindable in under a second; see SPEC §5 for the full math
-/// and the fingerprint escape hatch.
-const CODE_DIGITS: u64 = 1_000_000_000_000;
+/// The confirmation codes have twelve digits (two six-digit groups).
+const CODE_MODULUS: u64 = 1_000_000_000_000;
 
-fn format_code(n: u64) -> String {
-    let d = CODE_DIGITS;
-    let a = n / 1_000_000;
-    let b = n % 1_000_000;
-    let _ = d;
-    format!("{a:06}-{b:06}")
+/// Label of the first confirmation code's input.
+const CONFIRMATION_CODE_LABEL: &[u8] = b"passlane-pairing/confirmation-code/v2";
+/// Label of the mutual confirmation code's input.
+const MUTUAL_CODE_LABEL: &[u8] = b"passlane-pairing/mutual-confirmation-code/v2";
+/// Label of the binding proof's input.
+const BINDING_PROOF_LABEL: &[u8] = b"passlane-pairing/response-binding/v2";
+
+/// One unambiguous byte string from a label and a list of fields: each of
+/// them, the label first, is preceded by its length as four big-endian
+/// bytes. Two different lists never give the same bytes, wherever the
+/// boundaries between their fields lie, and no input under one label is
+/// an input under another.
+pub(crate) fn framed(label: &[u8], fields: &[&[u8]]) -> Vec<u8> {
+    let len = 4 + label.len() + fields.iter().map(|f| 4 + f.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(len);
+    for part in std::iter::once(&label).chain(fields) {
+        let part_len = u32::try_from(part.len()).expect("a field is far shorter than 4 GiB");
+        out.extend_from_slice(&part_len.to_be_bytes());
+        out.extend_from_slice(part);
+    }
+    out
 }
 
-/// The six-pair-digit confirmation code, bound to the **CLI identity being
+/// A public key as the codes and the proof read it: the lower-case hex
+/// text the message bodies carry.
+fn key_text(hex: &str) -> Vec<u8> {
+    hex.to_ascii_lowercase().into_bytes()
+}
+
+/// Twelve digits from the first eight bytes of a digest, as `123456-789012`.
+pub(crate) fn format_code(digest: &[u8]) -> String {
+    let n = u64::from_be_bytes(digest[..8].try_into().expect("8 bytes")) % CODE_MODULUS;
+    format!("{:06}-{:06}", n / 1_000_000, n % 1_000_000)
+}
+
+/// A pairing confirmation code (SPEC §5): Argon2id, with the parameters
+/// fixed in [`crate::policy`], over the display key of the pairing secret
+/// and a salt that is the SHA-256 of the framed label and keys.
+///
+/// The derivation is slow and takes 64 MiB on purpose. A code has twelve
+/// digits, so what keeps another secret or another key from being found
+/// that shows the same digits is the cost of each attempt: one Argon2id
+/// computation, a few tenths of a second of one core and 64 MiB. The keys are part of
+/// the salt, so an attempt with other keys is a computation of its own.
+fn pairing_code(secret: &[u8; 32], label: &[u8], keys: &[&[u8]]) -> String {
+    use crate::policy::{PAIRING_CODE_LANES, PAIRING_CODE_MEMORY_KIB, PAIRING_CODE_PASSES};
+    let salt = sha256(&framed(label, keys));
+    let config = argon2::Config {
+        variant: argon2::Variant::Argon2id,
+        version: argon2::Version::Version13,
+        mem_cost: PAIRING_CODE_MEMORY_KIB,
+        time_cost: PAIRING_CODE_PASSES,
+        lanes: PAIRING_CODE_LANES,
+        hash_length: 32,
+        ..argon2::Config::default()
+    };
+    let digest = Zeroizing::new(
+        argon2::hash_raw(pairing_display_key(secret).as_ref(), &salt, &config)
+            .expect("fixed, valid Argon2id parameters"),
+    );
+    format_code(&digest)
+}
+
+/// The first confirmation code, bound to the **CLI identity being
 /// pinned** — not to the secret alone.
 ///
-/// Binding the identity is what defeats the naive QR-swap attack: an attacker
-/// who reads the terminal's QR and re-issues it with substituted keys
-/// produces a different code on the phone than the one the terminal shows
-/// over its own keys, so the human comparison fails. Only a phone holding
-/// the same secret *and* seeing the terminal's genuine keys can display
-/// the matching digits.
+/// Both devices show it before the phone answers: the terminal over its
+/// own keys, the phone over the keys of the request it opened. A phone
+/// that was given other keys, or another secret, shows other digits.
 ///
 /// This is the **first** of two checks: it authenticates the CLI side.
 /// The response side needs [`pairing_mutual_confirmation_code`], because
-/// anyone holding the pairing secret can produce a valid proof for their
-/// own keys — the human must compare a value that covers the responder
+/// the proof of a response shows only that its sender holds the pairing
+/// secret — the human must compare a value that covers the responder
 /// too before any pin is persisted.
 pub(crate) fn pairing_confirmation_code(
     secret: &[u8; 32],
     cli_enc_pub_hex: &str,
     cli_sig_pub_hex: &str,
 ) -> String {
-    use hmac::{Hmac, Mac};
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(pairing_display_key(secret).as_ref())
-        .expect("HMAC accepts any key length");
-    mac.update(b"confirmation-code");
-    mac.update(cli_enc_pub_hex.as_bytes());
-    mac.update(cli_sig_pub_hex.as_bytes());
-    let n = u64::from_be_bytes(
-        mac.finalize().into_bytes()[..8]
-            .try_into()
-            .expect("8 bytes"),
-    ) % CODE_DIGITS;
-    format_code(n)
+    pairing_code(
+        secret,
+        CONFIRMATION_CODE_LABEL,
+        &[&key_text(cli_enc_pub_hex), &key_text(cli_sig_pub_hex)],
+    )
 }
 
 /// The **mutual** confirmation code: shown on the terminal (computed from
 /// the decrypted response) and on the responder (computed from the request)
 /// after the pairing response arrives, before either side persists its pin.
 ///
-/// Unlike [`pairing_confirmation_code`], this binds **both** identities: a
-/// QR-reading attacker who knows the pairing secret can still forge a
-/// perfectly valid response pinning their own keys — the cryptographic proof
-/// only proves knowledge of the secret, which they have. The mutual code is
-/// the human check that catches the substitution: the substituted response
-/// yields a different code on the terminal than the genuine responder
-/// shows. Both codes must match before a pin is saved.
+/// Unlike [`pairing_confirmation_code`], this binds **both** identities:
+/// the terminal shows the digits of the keys the response declared, the
+/// responder the digits of its own keys, so a response from any other
+/// device gives the terminal a code the phone does not show. Both codes
+/// must match before a pin is saved.
 pub(crate) fn pairing_mutual_confirmation_code(
     secret: &[u8; 32],
     cli_enc_pub_hex: &str,
@@ -255,42 +294,69 @@ pub(crate) fn pairing_mutual_confirmation_code(
     responder_enc_pub_hex: &str,
     responder_sig_pub_hex: &str,
 ) -> String {
-    use hmac::{Hmac, Mac};
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(pairing_display_key(secret).as_ref())
+    pairing_code(
+        secret,
+        MUTUAL_CODE_LABEL,
+        &[
+            &key_text(cli_enc_pub_hex),
+            &key_text(cli_sig_pub_hex),
+            &key_text(responder_enc_pub_hex),
+            &key_text(responder_sig_pub_hex),
+        ],
+    )
+}
+
+/// The MAC of the binding proof, ready to finalize or verify.
+fn pairing_binding_mac(
+    secret: &[u8; 32],
+    request_rid: &str,
+    cli_enc_pub_hex: &str,
+    cli_sig_pub_hex: &str,
+    responder_enc_pub_hex: &str,
+    responder_sig_pub_hex: &str,
+) -> hmac::Hmac<Sha256> {
+    use hmac::Mac;
+    let mut mac = <hmac::Hmac<Sha256> as Mac>::new_from_slice(pairing_binding_key(secret).as_ref())
         .expect("HMAC accepts any key length");
-    mac.update(b"mutual-confirmation-code");
-    mac.update(cli_enc_pub_hex.as_bytes());
-    mac.update(cli_sig_pub_hex.as_bytes());
-    mac.update(responder_enc_pub_hex.as_bytes());
-    mac.update(responder_sig_pub_hex.as_bytes());
-    let n = u64::from_be_bytes(
-        mac.finalize().into_bytes()[..8]
-            .try_into()
-            .expect("8 bytes"),
-    ) % CODE_DIGITS;
-    format_code(n)
+    mac.update(&framed(
+        BINDING_PROOF_LABEL,
+        &[
+            request_rid.as_bytes(),
+            &key_text(cli_enc_pub_hex),
+            &key_text(cli_sig_pub_hex),
+            &key_text(responder_enc_pub_hex),
+            &key_text(responder_sig_pub_hex),
+        ],
+    ));
+    mac
 }
 
 /// HMAC-SHA256 binding proof over the whole pairing context: the request
-/// it answers (by `rid`) plus **both** identities being pinned. Anyone can
-/// know public keys; only the holder of the pairing secret can produce
-/// this, and replaying it against a different request or key set fails.
+/// it answers (by `rid`) plus **both** identities being pinned, each with
+/// its encryption key and its signing key. Anyone can know public keys;
+/// only the holder of the pairing secret can produce this, and it does
+/// not verify for another request or for a key set that differs in any
+/// of the four keys.
 pub(crate) fn pairing_binding_proof(
     secret: &[u8; 32],
     request_rid: &str,
     cli_enc_pub_hex: &str,
+    cli_sig_pub_hex: &str,
     responder_enc_pub_hex: &str,
     responder_sig_pub_hex: &str,
-) -> Result<Vec<u8>> {
-    use hmac::{Hmac, Mac};
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(pairing_binding_key(secret).as_ref())
-        .expect("HMAC accepts any key length");
-    mac.update(b"pairing-response-bind");
-    mac.update(request_rid.as_bytes());
-    mac.update(cli_enc_pub_hex.as_bytes());
-    mac.update(responder_enc_pub_hex.as_bytes());
-    mac.update(responder_sig_pub_hex.as_bytes());
-    Ok(mac.finalize().into_bytes().to_vec())
+) -> Vec<u8> {
+    use hmac::Mac;
+    pairing_binding_mac(
+        secret,
+        request_rid,
+        cli_enc_pub_hex,
+        cli_sig_pub_hex,
+        responder_enc_pub_hex,
+        responder_sig_pub_hex,
+    )
+    .finalize()
+    .into_bytes()
+    .to_vec()
 }
 
 /// Verify a binding proof in constant time.
@@ -298,20 +364,22 @@ pub(crate) fn verify_pairing_binding_proof(
     secret: &[u8; 32],
     request_rid: &str,
     cli_enc_pub_hex: &str,
+    cli_sig_pub_hex: &str,
     responder_enc_pub_hex: &str,
     responder_sig_pub_hex: &str,
     proof: &[u8],
 ) -> Result<()> {
-    use hmac::{Hmac, Mac};
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(pairing_binding_key(secret).as_ref())
-        .expect("HMAC accepts any key length");
-    mac.update(b"pairing-response-bind");
-    mac.update(request_rid.as_bytes());
-    mac.update(cli_enc_pub_hex.as_bytes());
-    mac.update(responder_enc_pub_hex.as_bytes());
-    mac.update(responder_sig_pub_hex.as_bytes());
-    mac.verify_slice(proof)
-        .map_err(|_| Error::Pairing("pairing proof mismatch".into()))
+    use hmac::Mac;
+    pairing_binding_mac(
+        secret,
+        request_rid,
+        cli_enc_pub_hex,
+        cli_sig_pub_hex,
+        responder_enc_pub_hex,
+        responder_sig_pub_hex,
+    )
+    .verify_slice(proof)
+    .map_err(|_| Error::Pairing("pairing proof mismatch".into()))
 }
 
 /// Verify an ECDSA P-256 DER signature over SHA-256(message).
@@ -400,5 +468,91 @@ mod tests {
         let derived = encryption_public(&sk.to_bytes());
         let direct = sk.public_key().to_sec1_bytes();
         assert_eq!(derived.as_slice(), &*direct);
+    }
+
+    #[test]
+    fn framing_separates_fields_wherever_their_boundary_lies() {
+        // The same bytes split at another place are another input.
+        assert_ne!(framed(b"l", &[b"ab", b"c"]), framed(b"l", &[b"a", b"bc"]));
+        assert_ne!(framed(b"l", &[b"abc"]), framed(b"l", &[b"abc", b""]));
+        // The label is a field like the others.
+        assert_ne!(framed(b"la", &[b"b"]), framed(b"l", &[b"ab"]));
+        assert_eq!(
+            framed(b"l", &[b"ab", b""]),
+            [0, 0, 0, 1, b'l', 0, 0, 0, 2, b'a', b'b', 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn a_code_changes_when_the_boundary_between_two_keys_moves() {
+        let secret = [7u8; 32];
+        let code = pairing_confirmation_code(&secret, "04aabb", "04ccdd");
+        assert_eq!(code.len(), 13, "formatted 123456-789012");
+        assert_eq!(code, pairing_confirmation_code(&secret, "04aabb", "04ccdd"));
+        // The same characters, divided differently between the two keys.
+        assert_ne!(code, pairing_confirmation_code(&secret, "04aabb04", "ccdd"));
+        assert_ne!(code, pairing_confirmation_code(&secret, "04aa", "bb04ccdd"));
+        // The case of the hex text is not part of a key.
+        assert_eq!(code, pairing_confirmation_code(&secret, "04AABB", "04CCDD"));
+
+        let mutual = pairing_mutual_confirmation_code(&secret, "04aa", "04bb", "04cc", "04dd");
+        assert_ne!(
+            mutual,
+            pairing_mutual_confirmation_code(&secret, "04aa", "04bb04", "cc", "04dd")
+        );
+        assert_ne!(
+            mutual,
+            pairing_mutual_confirmation_code(&secret, "04aa", "04bb", "04cc04", "dd")
+        );
+        // The two codes of one pairing are different values even over the
+        // same keys: each has a label of its own.
+        assert_ne!(
+            pairing_code(&secret, CONFIRMATION_CODE_LABEL, &[b"04aa", b"04bb"]),
+            pairing_code(&secret, MUTUAL_CODE_LABEL, &[b"04aa", b"04bb"])
+        );
+    }
+
+    #[test]
+    fn the_proof_covers_the_request_and_each_of_the_four_keys() {
+        let secret = [7u8; 32];
+        let proof = pairing_binding_proof(&secret, "rid", "04aa", "04bb", "04cc", "04dd");
+        verify_pairing_binding_proof(&secret, "rid", "04aa", "04bb", "04cc", "04dd", &proof)
+            .unwrap();
+        let verify = |rid, a, b, c, d| {
+            verify_pairing_binding_proof(&secret, rid, a, b, c, d, &proof).is_err()
+        };
+        assert!(verify("other", "04aa", "04bb", "04cc", "04dd"));
+        assert!(verify("rid", "04ab", "04bb", "04cc", "04dd"));
+        assert!(verify("rid", "04aa", "04bc", "04cc", "04dd"));
+        assert!(verify("rid", "04aa", "04bb", "04cd", "04dd"));
+        assert!(verify("rid", "04aa", "04bb", "04cc", "04de"));
+        // A boundary that moves between two fields.
+        assert!(verify("rid04", "aa", "04bb", "04cc", "04dd"));
+        assert!(verify("rid", "04aa04", "bb", "04cc", "04dd"));
+        // Another secret.
+        assert!(
+            verify_pairing_binding_proof(&[8u8; 32], "rid", "04aa", "04bb", "04cc", "04dd", &proof)
+                .is_err()
+        );
+    }
+
+    /// The parameters are the protocol's: a change here changes every code.
+    #[test]
+    fn the_code_is_argon2id_with_the_parameters_of_the_policy() {
+        use crate::policy::{PAIRING_CODE_LANES, PAIRING_CODE_MEMORY_KIB, PAIRING_CODE_PASSES};
+        assert_eq!(
+            (
+                PAIRING_CODE_MEMORY_KIB,
+                PAIRING_CODE_PASSES,
+                PAIRING_CODE_LANES
+            ),
+            (65_536, 3, 1)
+        );
+        let secret: [u8; 32] = core::array::from_fn(|i| i as u8);
+        // Fixed value: another implementation of SPEC §5 gives the same.
+        assert_eq!(
+            pairing_confirmation_code(&secret, "04aa", "04bb"),
+            "149006-809191"
+        );
     }
 }

@@ -2954,6 +2954,7 @@ dependencies = [
  "p256",
  "proptest",
  "rand 0.8.8",
+ "rust-argon2",
  "serde",
  "serde_json",
  "sha1 0.10.7",

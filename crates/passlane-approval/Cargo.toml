@@ -21,6 +21,9 @@ aes-gcm = "0.10"
 hkdf = "0.12"
 hmac = "0.12"
 sha2 = "0.10"
+# Argon2id for the pairing confirmation codes (SPEC §5). The same crate and
+# version line as keepass-ng's, so the workspace builds one copy.
+rust-argon2 = { version = "3", default-features = false }
 # The approver-side challenge answer is HMAC-SHA1 (KeePass's
 # challenge-response construction, SPEC §7) — same version line as the
 # CLI's, so the workspace unifies.

@@ -181,14 +181,14 @@ if (process.argv.includes("--write-fixture")) {
   );
   const enrollFixture = {
     note: "A page-produced enrollment blob (run.mjs --write-fixture driving page/js/enroll.js with node WebCrypto). The Rust test verifies it with the CLI's real ceremony verifier — the JS page side and the Rust CLI side derive the identical binding challenge.",
-    version: 1,
+    version: 2,
     nonce_hex: "0a0b0c0d0e0f00112223334445556667",
     cli: cliKeys,
     origin: { rp_id: rpId, origin: `https://${rpId}` },
     blob,
     expected: { enc_pub: blob.enc_pub },
   };
-  const enrollPath = join(fixtureDir, "page-enrollment-v1.json");
+  const enrollPath = join(fixtureDir, "page-enrollment-v2.json");
   writeFileSync(enrollPath, JSON.stringify(enrollFixture, null, 2) + "\n");
   console.log(`fixture written: ${enrollPath}`);
 }
