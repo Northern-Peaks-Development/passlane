@@ -576,7 +576,8 @@ fn imported_address(row: &CsvCardImportRow) -> Result<Option<Address>, String> {
 /// `billing_zip`, `billing_city`, `billing_state`, `billing_country`, or
 /// the one-line `billing_address` of an earlier export). Every row must be
 /// a card the vault lists: one without a number or without an expiry it
-/// can read would be saved and never shown as a card. Such a row ends the
+/// can read would be saved and never shown as a card. The month is 1 to
+/// 12. Such a row ends the
 /// import with an error that names its row number, and nothing is
 /// returned: a file is imported whole or not at all.
 pub fn read_payment_cards_from_csv(file_path: &str) -> anyhow::Result<Vec<PaymentCard>> {
@@ -592,12 +593,17 @@ pub fn read_payment_cards_from_csv(file_path: &str) -> anyhow::Result<Vec<Paymen
         }
         let fail =
             |reason: &str| anyhow::anyhow!("row {row_number} (card '{}'): {reason}", row.name);
-        let expiry = Expiry::from_str(row.expiry.trim()).map_err(|_| {
-            fail(&format!(
-                "the expiry '{}' is not MM/YYYY",
-                row.expiry.trim()
-            ))
-        })?;
+        // The vault reads any two numbers as an expiry; a month that is
+        // no month is a mistake in the file, and is refused here.
+        let expiry = Expiry::from_str(row.expiry.trim())
+            .ok()
+            .filter(|expiry| (1..=12).contains(&expiry.month))
+            .ok_or_else(|| {
+                fail(&format!(
+                    "the expiry '{}' is not MM/YYYY",
+                    row.expiry.trim()
+                ))
+            })?;
         let address = imported_address(&row).map_err(|reason| fail(&reason))?;
         let card = PaymentCard::new(
             None,
@@ -1311,6 +1317,14 @@ mod tests {
             (
                 "Good,4111111111111111,4/2031,\nBad,,4/2031,\n",
                 "row 3 (card 'Bad'): the number is empty",
+            ),
+            (
+                "Bad,4111111111111111,13/2031,\n",
+                "row 2 (card 'Bad'): the expiry '13/2031' is not MM/YYYY",
+            ),
+            (
+                "Bad,4111111111111111,0/2031,\n",
+                "row 2 (card 'Bad'): the expiry '0/2031' is not MM/YYYY",
             ),
             // Only an optional cell has a value: not an empty row.
             (

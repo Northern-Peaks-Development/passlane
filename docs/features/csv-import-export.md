@@ -58,7 +58,8 @@ row 3 (card 'Broken'): the expiry 'soon' is not MM/YYYY
 
 A row must be an entry that the vault will list as that type:
 
-- a card needs a number and an expiry it can read;
+- a card needs a number and an expiry as `MM/YYYY`, with a month from 1
+  to 12;
 - a note needs content (an entry with a title only is not listed as a
   note);
 - a one-time-password entry must give codes.
