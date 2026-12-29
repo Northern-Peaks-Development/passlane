@@ -609,6 +609,150 @@ fn hardware_key_commands_never_wait_unattended() {
     }
 }
 
+impl Fixture {
+    /// What the agent holds for a vault name: a timed unlock session and
+    /// the response key of a pending approval request.
+    fn hold_a_session_and_a_response_key(&self, name: &str, rid: &str) {
+        self.create_unlock_session(name, false);
+        let deadline = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 600;
+        self.client()
+            .hold_response_key(rid, name, &"5a".repeat(32), deadline)
+            .expect("hold the response key");
+    }
+
+    /// The vault names the agent holds sessions for.
+    fn session_vaults(&self) -> Vec<String> {
+        let mut vaults: Vec<String> = self
+            .client()
+            .list_sessions()
+            .unwrap()
+            .into_iter()
+            .map(|session| session.vault)
+            .collect();
+        vaults.sort();
+        vaults
+    }
+
+    fn holds_response_key(&self, rid: &str) -> bool {
+        self.client().response_key(rid).is_ok()
+    }
+}
+
+/// Renaming a vault ends what the agent holds under the old name, and
+/// says so: afterwards `lock` names the vault by its new name, and
+/// nothing is left that it would not reach.
+#[test]
+fn renaming_a_vault_ends_the_sessions_of_its_old_name() {
+    let fixture = Fixture::start();
+    fixture.add_vault("work", false);
+    fixture.add_vault("home", false);
+    let (work_rid, home_rid) = ("ab".repeat(16), "cd".repeat(16));
+    fixture.hold_a_session_and_a_response_key("work", &work_rid);
+    fixture.hold_a_session_and_a_response_key("home", &home_rid);
+
+    let (output, _) = fixture.passlane(&["vault", "rename", "work", "office"]);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let stdout = stdout_of(&output);
+    assert!(
+        stdout.contains("Vault 'work' renamed to 'office'"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Revoked 1 agent session(s) of vault 'work'."),
+        "{stdout}"
+    );
+    assert_eq!(fixture.session_vaults(), ["home"]);
+    assert!(!fixture.holds_response_key(&work_rid));
+    assert!(
+        fixture.holds_response_key(&home_rid),
+        "another vault's pending request is not touched"
+    );
+
+    // The renamed vault is locked: nothing opens it without a prompt.
+    let (shown, _) = show_entry(&fixture, "office");
+    assert!(!shown.status.success());
+    assert!(!stdout_of(&shown).contains(ENTRY_PASSWORD));
+    let (locked, _) = fixture.passlane(&["--vault", "office", "lock"]);
+    assert!(locked.status.success(), "{}", stderr_of(&locked));
+    assert!(!stdout_of(&locked).contains("revoked"), "nothing was left");
+}
+
+/// A rename with nothing held, or with no agent running, says nothing
+/// about sessions.
+#[test]
+fn renaming_a_vault_with_no_session_says_nothing_about_sessions() {
+    let fixture = Fixture::start();
+    fixture.add_vault("work", false);
+    let (output, _) = fixture.passlane(&["vault", "rename", "work", "office"]);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert_eq!(
+        stdout_of(&output).trim_end(),
+        "Vault 'work' renamed to 'office'"
+    );
+    let (output, _) = fixture.passlane_without_agent(&["vault", "rename", "office", "work"]);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert_eq!(
+        stdout_of(&output).trim_end(),
+        "Vault 'office' renamed to 'work'"
+    );
+    assert!(!stderr_of(&output).contains("session agent"));
+}
+
+/// Removing a vault ends its sessions too, and with no vault left
+/// registered `lock --all` still asks the agent to let go of everything.
+#[test]
+fn removing_a_vault_ends_its_sessions_and_lock_all_reaches_the_agent_with_no_vault() {
+    let fixture = Fixture::start();
+    fixture.add_vault("work", false);
+    let rid = "ab".repeat(16);
+    fixture.hold_a_session_and_a_response_key("work", &rid);
+    // A session of a name that is not registered.
+    fixture.create_unlock_session("gone", false);
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_passlane"));
+    command
+        .args(["vault", "remove", "work"])
+        .env("HOME", fixture.home.path())
+        .env("PASSLANE_APPROVAL_IDENTITY_STORE", "file")
+        .env("TMPDIR", fixture.foreign_tmp.path())
+        .env("PASSLANE_AGENT_SOCK", &fixture.socket)
+        .env("NO_COLOR", "1")
+        .env_remove("PASSLANE_VAULT");
+    let mut removal = AtTerminal::start(command);
+    removal.wait_for("Remove vault 'work' from passlane?");
+    removal.enter("y");
+    let (succeeded, shown) = removal.finish();
+    assert!(succeeded, "{shown}");
+    assert!(shown.contains("Vault 'work' removed."), "{shown}");
+    assert!(
+        shown.contains("Revoked 1 agent session(s) of vault 'work'."),
+        "{shown}"
+    );
+    assert_eq!(fixture.session_vaults(), ["gone"]);
+    assert!(!fixture.holds_response_key(&rid));
+
+    let (output, _) = fixture.passlane(&["lock", "--all"]);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert_eq!(
+        stdout_of(&output).trim_end(),
+        "No vaults configured\nRevoked 1 agent session(s) of unregistered vaults"
+    );
+    assert!(fixture.session_vaults().is_empty());
+
+    // With nothing held, and with no agent at all, it is the one line.
+    for (output, _) in [
+        fixture.passlane(&["lock", "--all"]),
+        fixture.passlane_without_agent(&["lock", "--all"]),
+    ] {
+        assert!(output.status.success(), "{}", stderr_of(&output));
+        assert_eq!(stdout_of(&output).trim_end(), "No vaults configured");
+    }
+}
+
 /// A command running at a terminal of its own (a pty), driven the way a
 /// person drives it: wait for what it shows, answer, wait again.
 struct AtTerminal {

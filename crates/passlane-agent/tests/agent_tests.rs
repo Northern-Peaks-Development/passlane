@@ -561,12 +561,97 @@ fn duration_cap_is_enforced() {
             .create_session("work", unlock_grant("pw"), Scope::Timed { seconds: 60 })
             .is_ok()
     );
-    // Once sessions carry no duration and are always allowed.
-    assert!(
+    // A once session asks for no duration, so it is always accepted, and
+    // waits for its use no longer than the cap.
+    let once = client
+        .create_session("work", unlock_grant("pw"), Scope::Once)
+        .unwrap();
+    assert!(once.expires_at.expect("a deadline") <= unix_now() + 60);
+    agent.stop();
+}
+
+/// A session granted once and never used ends at its deadline: it is
+/// swept like a timed session, subscribers are told, and nothing serves
+/// it afterwards.
+#[test]
+fn an_unused_once_session_ends_at_its_deadline() {
+    let agent = RunningAgent::start_with_cap(1);
+    let mut owner = agent.client();
+    let seed = "ab".repeat(32);
+    let once = owner
+        .create_session(
+            "work",
+            challenge_response_grant(&seed, &"ef".repeat(20)),
+            Scope::Once,
+        )
+        .unwrap();
+    let timed = owner
+        .create_session("work", unlock_grant("pw"), Scope::Timed { seconds: 1 })
+        .unwrap();
+    assert!(once.expires_at.is_some());
+    let listed = owner.list_sessions().unwrap();
+    assert_eq!(listed.len(), 2);
+
+    let mut events = owner.subscribe().unwrap();
+    let mut expired = Vec::new();
+    let give_up = Instant::now() + Duration::from_secs(10);
+    while expired.len() < 2 {
+        assert!(Instant::now() < give_up, "both sessions must expire");
+        if let Ok(Event::SessionExpired { id, .. }) = events.next_event() {
+            expired.push(id);
+        }
+    }
+    assert!(expired.contains(&once.id), "the once session expired too");
+    assert!(expired.contains(&timed.id));
+
+    let mut later = agent.client();
+    assert!(later.list_sessions().unwrap().is_empty());
+    assert!(matches!(
+        later.get_challenge_response("work", &seed),
+        Err(AgentError::Server {
+            code: ErrorCode::NotFound,
+            ..
+        })
+    ));
+    agent.stop();
+}
+
+/// Over the socket: a client that read a vault's challenge tells the
+/// agent, and timed answers for the file the vault no longer is end.
+#[test]
+fn a_client_names_the_vaults_challenge_and_older_answers_end() {
+    let agent = RunningAgent::start();
+    let mut client = agent.client();
+    let (old, current) = ("ab".repeat(32), "cd".repeat(32));
+    client
+        .create_session(
+            "work",
+            challenge_response_grant(&old, &"ef".repeat(20)),
+            Scope::Timed { seconds: 300 },
+        )
+        .unwrap();
+    client
+        .create_session(
+            "work",
+            challenge_response_grant(&current, &"11".repeat(20)),
+            Scope::Timed { seconds: 300 },
+        )
+        .unwrap();
+    assert_eq!(
         client
-            .create_session("work", unlock_grant("pw"), Scope::Once)
-            .is_ok()
+            .drop_other_challenge_responses("work", &current)
+            .unwrap(),
+        1
     );
+    assert!(client.get_challenge_response("work", &old).is_err());
+    assert!(client.get_challenge_response("work", &current).is_ok());
+    assert!(matches!(
+        client.drop_other_challenge_responses("work", "short"),
+        Err(AgentError::Server {
+            code: ErrorCode::Invalid,
+            ..
+        })
+    ));
     agent.stop();
 }
 

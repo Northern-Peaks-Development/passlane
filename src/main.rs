@@ -524,6 +524,11 @@ fn run() {
             "vault" | "init" | "gen" | "completions" | "repl" | "approvals" | "approve"
             | "sessions",
         ) => false,
+        // 'lock --all' is about every vault and the session agent, not
+        // about one vault: it runs with none registered or none active.
+        Some("lock") => !matches
+            .subcommand_matches("lock")
+            .is_some_and(|lock| lock.get_flag("all")),
         Some(_) => true,
         None => false,
     };

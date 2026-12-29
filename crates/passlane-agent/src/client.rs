@@ -403,6 +403,26 @@ impl AgentClient {
         }
     }
 
+    /// Tell the agent the challenge the vault's file carries now (lower-case
+    /// hex): it ends the vault's timed challenge-response sessions that
+    /// answer another one ([`Request::DropOtherChallengeResponses`]).
+    /// Returns how many ended.
+    pub fn drop_other_challenge_responses(
+        &mut self,
+        vault: &str,
+        challenge: &str,
+    ) -> Result<usize, AgentError> {
+        match self.call(Request::DropOtherChallengeResponses {
+            vault: vault.to_string(),
+            challenge: challenge.to_string(),
+        })? {
+            Response::Revoked { count } => Ok(count),
+            other => Err(AgentError::Protocol(format!(
+                "unexpected answer: {other:?}"
+            ))),
+        }
+    }
+
     /// Revoke one session by id.
     pub fn revoke_session(&mut self, id: &str) -> Result<usize, AgentError> {
         match self.call(Request::RevokeSession { id: id.to_string() })? {
@@ -730,6 +750,14 @@ impl AgentClient {
         _grant: GrantSpec,
         _scope: Scope,
     ) -> Result<CreatedSession, AgentError> {
+        unsupported!()
+    }
+    /// Unsupported on this platform (see [`AgentClient::connect`]).
+    pub fn drop_other_challenge_responses(
+        &mut self,
+        _vault: &str,
+        _challenge: &str,
+    ) -> Result<usize, AgentError> {
         unsupported!()
     }
     /// Unsupported on this platform (see [`AgentClient::connect`]).

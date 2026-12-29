@@ -316,6 +316,14 @@ SIM="$PWD/target/debug/examples/sim-app"; AG="$PWD/target/debug/passlane-agent" 
   Stopping the agent, `sessions revoke all` or `lock` between the request and the response
   drops the key: the response is then refused and the command is run again.
 
+- **What the scratch agent holds** is read with `$P sessions list`. An answer handed over
+  by `approve` with the once scope is listed as `challenge-response | once | on first use,
+  or in <N>s (…)`; with the agent started with `--max-session-secs 45` it is gone 45 s
+  later, unused. After a save, the timed `challenge-response` row of the earlier file stays
+  until the next open of the vault (`list < /dev/null`) and is gone after it. `vault rename`
+  and `vault remove` (a confirm under a pty) end with `Revoked <N> agent session(s) of vault
+  '<old name>'.`, and `lock --all` with no vault registered prints `No vaults configured`
+  (and `Revoked <N> agent session(s) of unregistered vaults` when the agent held any).
 - With a scratch `HOME` the macOS keychain is unreachable: every command prints
   `Warning: the master password stored for vault '<name>' could not be used (… A default
   keychain could not be found.); asking for it instead.` and asks `Master password of
