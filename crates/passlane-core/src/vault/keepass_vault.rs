@@ -104,12 +104,20 @@ fn lock_file_path(path: &Path) -> PathBuf {
 /// lock is released when the returned file is dropped.
 ///
 /// Another save holds it for milliseconds, so this waits; a lock that is
-/// not released within `wait` is an error. A filesystem that has no file
-/// locks (some network and synced folders) gives `None`, and the save
-/// goes on with the comparison alone, which is what protects against
-/// every other writer anyway.
+/// not released within `wait` is an error. So is a lock file that cannot
+/// be opened or locked (one that is read-only, a failing disk): the save
+/// does not go on without the protection it was to have. Only a
+/// filesystem that says it has no file locks (some network and synced
+/// folders) gives `None`: the save then goes on with the comparison
+/// alone, which is what protects against every other writer anyway.
 fn lock_for_save(path: &Path, wait: std::time::Duration) -> Result<Option<File>, Error> {
     let lock_path = lock_file_path(path);
+    let unusable = |e: std::io::Error| {
+        Error::new(&format!(
+            "The vault's lock file '{}' could not be used ({e}). Nothing was saved.",
+            lock_path.display()
+        ))
+    };
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -117,13 +125,7 @@ fn lock_for_save(path: &Path, wait: std::time::Duration) -> Result<Option<File>,
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let file = match options.open(&lock_path) {
-        Ok(file) => file,
-        Err(e) => {
-            debug!("No lock file at '{}': {e}", lock_path.display());
-            return Ok(None);
-        }
-    };
+    let file = options.open(&lock_path).map_err(unusable)?;
     let started = std::time::Instant::now();
     loop {
         match file.try_lock() {
@@ -138,12 +140,20 @@ fn lock_for_save(path: &Path, wait: std::time::Duration) -> Result<Option<File>,
                     lock_path.display()
                 )));
             }
-            Err(TryLockError::Error(e)) => {
+            Err(TryLockError::Error(e)) if has_no_file_locks(&e) => {
                 debug!("'{}' cannot be locked: {e}", lock_path.display());
                 return Ok(None);
             }
+            Err(TryLockError::Error(e)) => return Err(unusable(e)),
         }
     }
+}
+
+/// Whether a lock attempt failed because the filesystem has no file
+/// locks at all (ENOTSUP/EOPNOTSUPP, ERROR_NOT_SUPPORTED), as opposed to
+/// a lock that exists and could not be taken.
+fn has_no_file_locks(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::Unsupported
 }
 
 /// How long a save waits for another save's lock.
@@ -3819,6 +3829,24 @@ mod tests {
         );
         drop(held);
         assert!(lock_for_save(vault_path, short).unwrap().is_some());
+
+        // Only a filesystem without file locks is saved to without one.
+        assert!(has_no_file_locks(&std::io::ErrorKind::Unsupported.into()));
+        assert!(!has_no_file_locks(
+            &std::io::ErrorKind::PermissionDenied.into()
+        ));
+        // A lock file that cannot be opened fails the save: here a
+        // folder is where the lock file would be.
+        let blocked = dir.path().join("blocked.kdbx");
+        std::fs::create_dir(lock_file_path(&blocked)).unwrap();
+        let error = lock_for_save(&blocked, short)
+            .err()
+            .expect("a folder is no lock file");
+        assert!(
+            error.message.contains("could not be used"),
+            "{}",
+            error.message
+        );
 
         // The lock file stays, empty, and saves go on using it.
         let mut vault = open_shared(&path);

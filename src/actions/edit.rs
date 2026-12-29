@@ -39,6 +39,11 @@ trait Editable: Clone + serde::Serialize {
     fn update(&self, vault: &mut Box<dyn Vault>) -> Result<(), Error>;
     /// What the entry is called in a message.
     fn shown_as(&self) -> &str;
+    /// What the entry holds that its serialized form leaves out and an
+    /// edit writes back, for [`same`].
+    fn unserialized(&self) -> Option<&str> {
+        None
+    }
 }
 
 impl Editable for Credential {
@@ -103,6 +108,12 @@ impl Editable for Totp {
     fn shown_as(&self) -> &str {
         self.label()
     }
+
+    /// The `otpauth://` URL as the file holds it: it is what an edit
+    /// writes, and it can differ where the parsed fields do not.
+    fn unserialized(&self) -> Option<&str> {
+        Some(self.url())
+    }
 }
 
 /// The error a declined retry, or a declined replacement, ends the
@@ -122,17 +133,22 @@ struct EditSources<'a> {
     replace: &'a dyn Fn(&str) -> bool,
 }
 
-/// Whether two entries hold the same in every field, the secret ones
-/// included. The modification time is left out: an entry that has none
-/// in the file is read with the time of the read.
-fn same<T: serde::Serialize>(a: &T, b: &T) -> bool {
+/// Whether two entries hold the same in everything an edit writes: every
+/// serialized field, the secret ones included, and what
+/// [`Editable::unserialized`] adds. Left out are the modification time
+/// (an entry that has none in the file is read with the time of the
+/// read) and the agent policy, which an edit does not write: it stays
+/// as the file has it.
+fn same<T: Editable>(a: &T, b: &T) -> bool {
     let fields = |entry: &T| {
         let mut value = serde_json::to_value(entry).ok()?;
         value.as_object_mut()?.remove("last_modified");
         Some(value)
     };
     match (fields(a), fields(b)) {
-        (Some(a), Some(b)) => a == b,
+        (Some(fields_a), Some(fields_b)) => {
+            fields_a == fields_b && a.unserialized() == b.unserialized()
+        }
         _ => false,
     }
 }
@@ -774,5 +790,19 @@ mod tests {
         let unknown = Credential::new(None, "pw", "github.com", "alice", None, None);
         assert!(unknown.stored(vault).is_none());
         assert!(!same(&with_password(&credential, "other"), &credential));
+        // A code's URL counts although it is not serialized: another
+        // writer's change to it that the parsed fields do not show.
+        let other_url = Totp::new(
+            Some(totp.id()),
+            &format!("{}&image=elsewhere", totp.url()),
+            totp.label(),
+            totp.issuer(),
+            totp.secret(),
+            totp.algorithm(),
+            totp.period(),
+            totp.digits(),
+            None,
+        );
+        assert!(!same(&other_url, &totp));
     }
 }
