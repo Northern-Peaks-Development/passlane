@@ -306,12 +306,13 @@ async function run() {
   const profile = mkdtempSync(join(tmpdir(), "passlane-page-browser-"));
   const { child, address } = launch(chrome, profile);
   let failures = 0;
+  let cdp = null;
   const fail = (line) => {
     failures++;
     console.log(`FAIL ${line}`);
   };
   try {
-    const cdp = await connect(await address);
+    cdp = await connect(await address);
     const { product } = await cdp.send("Browser.getVersion");
     console.log(`${product}, pages from ${origin} with the headers of headers.json\n`);
 
@@ -340,15 +341,28 @@ async function run() {
         fail(`/${page}\n${lines.map((l) => `     ${l}`).join("\n")}`);
       }
     }
-    cdp.close();
   } finally {
+    // The browser is asked to close, so that its other processes have
+    // stopped writing to the profile before the profile is deleted, and
+    // is killed only when it does not.
     child.removeAllListeners("exit");
-    const exited = new Promise((resolve) => child.once("exit", resolve));
-    child.kill();
+    const exited =
+      child.exitCode !== null || child.signalCode !== null
+        ? Promise.resolve()
+        : new Promise((resolve) => child.once("exit", resolve));
+    await cdp?.send("Browser.close").catch(() => {});
     await Promise.race([exited, sleep(5000)]);
+    child.kill("SIGKILL");
+    cdp?.close();
     server.close();
     server.closeAllConnections?.();
-    rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    // A profile that cannot be deleted is left in the temporary
+    // directory and said so; it does not change the result of the run.
+    try {
+      rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    } catch (e) {
+      console.log(`note: the browser's profile was not deleted (${e.message})`);
+    }
   }
   console.log(failures === 0 ? "\nevery page is clean" : `\n${failures} failed`);
   return failures === 0 ? 0 : 1;
