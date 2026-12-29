@@ -212,5 +212,6 @@ The `keychain` module uses the OS keychain (Keychain on macOS, Credential Manage
 - Search functionality uses regex patterns
 - Clipboard integration automatically copies passwords/OTPs when displaying single results
 - The TOTP implementation continuously refreshes and copies codes to clipboard
+- A stored `otpauth://` URL is parsed only with `passlane_core`'s `vault::otp_url::parse_otp_url`, never with keepass-ng's `TOTP::from_str` directly: other clients leave `digits` out, the key-URI default is 6, and keepass-ng 0.12 reads it as 8. The stored URL is not rewritten on a read
 - CSV import expects columns: username, password, title (older exports with a `service` column are accepted; `url`, `tags`, `expires`, `expiry_time` and `custom_attributes` columns are optional)
 - Keepass compatibility is maintained through the `keepass-ng` crate

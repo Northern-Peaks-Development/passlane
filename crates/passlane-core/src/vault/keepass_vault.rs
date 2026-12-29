@@ -2,12 +2,13 @@ use crate::challenge::{ChallengeFactor, validate_for_enrollment};
 use crate::vault::entities::{
     Address, Credential, Error, Expiry, Note, PaymentCard, SecretField, Totp, TotpCode, codes_at,
 };
+use crate::vault::otp_url::parse_otp_url;
 use crate::vault::vault_trait::{NoteVault, PasswordVault, PaymentVault, TotpVault, Vault};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use keepass_ng::db::DatabaseSaveError;
 use keepass_ng::db::{
-    Database, Entry, Group, Node, NodeIterator, NodePtr, SerializableNodePtr, TOTP,
-    group_get_children, node_is_entry, node_is_group,
+    Database, Entry, Group, Node, NodeIterator, NodePtr, SerializableNodePtr, group_get_children,
+    node_is_entry, node_is_group,
 };
 // Only used by the usb-gated "Wrong CRC" explanation in explain_open_error.
 use keepass_ng::{
@@ -181,7 +182,7 @@ fn node_has_totp(node: &NodePtr) -> bool {
         // an entry leaves no seed material behind.
         Some(url) => {
             let mut normalized = normalize_otp_url(url);
-            let parses = TOTP::from_str(&normalized).is_ok();
+            let parses = parse_otp_url(&normalized).is_ok();
             normalized.zeroize();
             parses
         }
@@ -638,7 +639,7 @@ impl KeepassVault {
                 // parsed TOTP zeroizes itself on drop: scrub the URL the
                 // moment the parse is done with it.
                 let mut normalized = normalize_otp_url(raw);
-                let parsed = TOTP::from_str(&normalized);
+                let parsed = parse_otp_url(&normalized);
                 normalized.zeroize();
                 let totp = parsed
                     .map_err(|e| Error::new(&format!("Failed to parse totp url: {:?}", e)))?;
@@ -696,7 +697,7 @@ impl KeepassVault {
                 .to_string()
         };
         let mut normalized = normalize_otp_url(&raw);
-        let parsed = TOTP::from_str(&normalized);
+        let parsed = parse_otp_url(&normalized);
         normalized.zeroize();
         raw.zeroize();
         let totp = parsed.map_err(|e| Error::new(&format!("Failed to parse totp url: {:?}", e)))?;
@@ -1449,8 +1450,7 @@ impl KeepassVault {
             .get_raw_otp_value()
             .ok_or(Error::new("Failed to get URL from keepass node"))?;
         let normalized_url = normalize_otp_url(raw_url);
-        let otp: TOTP = normalized_url
-            .parse()
+        let otp = parse_otp_url(&normalized_url)
             .map_err(|e| Error::new(&format!("Failed to parse OTP URL: {:?}", e)))?;
         let last_modified = e.get_times().get_last_modification();
         Ok((
@@ -2336,6 +2336,107 @@ mod tests {
         assert_eq!(totps[0].website().as_deref(), Some("https://shop.example"));
     }
 
+    /// A vault with one entry whose `otp` field another client wrote:
+    /// `raw_url` is stored exactly as given, with keepass-ng's own setter.
+    fn vault_with_a_foreign_otp_entry(raw_url: &str) -> (KeepassVault, String, Uuid) {
+        let path = scratch_vault_path();
+        let mut vault = KeepassVault::new(&path, "otp-defaults-password", None, None).unwrap();
+        vault
+            .save_totp(&totp_entry("Example:alice", "Example"))
+            .unwrap();
+        let id = *vault.find_totp(None)[0].id();
+        vault
+            .update_entry(id, |entry| entry.set_raw_otp_value(Some(raw_url)))
+            .unwrap();
+        (vault, path, id)
+    }
+
+    fn stored_otp_value(vault: &KeepassVault, id: &Uuid) -> String {
+        let node = vault.db.search_node_by_uuid(*id).expect("the entry");
+        let node = node.borrow();
+        node.downcast_ref::<Entry>()
+            .unwrap()
+            .get_raw_otp_value()
+            .expect("the otp field")
+            .to_string()
+    }
+
+    /// passlane#177: other clients leave `digits`, `period` and
+    /// `algorithm` out of the URL. Every read of such an entry — the
+    /// listed entity, the entity's own code, the by-id code — uses the
+    /// key-URI defaults (6 digits, 30 seconds, SHA1), not keepass-ng's 8.
+    #[test]
+    fn an_otp_url_without_the_optional_parameters_reads_with_the_key_uri_defaults() {
+        const SECRET: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        for parameters in [
+            "",
+            "&issuer=Example",
+            "&issuer=Example&period=30&algorithm=SHA1",
+            "&issuer=Example&digits=6&algorithm=SHA1",
+            "&issuer=Example&digits=6&period=30",
+        ] {
+            let raw = format!("otpauth://totp/Example:alice?secret={SECRET}{parameters}");
+            let (vault, _path, id) = vault_with_a_foreign_otp_entry(&raw);
+
+            let totps = vault.find_totp(None);
+            assert_eq!(totps.len(), 1, "{raw}");
+            let totp = &totps[0];
+            assert_eq!(totp.digits(), 6, "{raw}");
+            assert_eq!(totp.period(), 30, "{raw}");
+            assert_eq!(totp.algorithm(), "SHA1", "{raw}");
+            assert_eq!(totp.secret(), SECRET, "{raw}");
+
+            // The entity's code and the by-id code (the iOS app's read)
+            // are the same six digits. Two reads can straddle a window
+            // boundary, so the later one may be the earlier one's next.
+            let from_entity = totp.get_code().unwrap();
+            let by_id = vault.get_totp_code(&id).unwrap();
+            for code in [&from_entity.value, &from_entity.next_value, &by_id.value] {
+                assert_eq!(code.len(), 6, "{raw}: {code}");
+                assert!(code.chars().all(|c| c.is_ascii_digit()), "{raw}: {code}");
+            }
+            assert!(
+                by_id.value == from_entity.value || by_id.value == from_entity.next_value,
+                "{raw}"
+            );
+            assert!((1..=30).contains(&by_id.valid_for_seconds), "{raw}");
+        }
+    }
+
+    #[test]
+    fn an_otp_url_that_names_its_digits_keeps_them() {
+        let (vault, _path, id) = vault_with_a_foreign_otp_entry(
+            "otpauth://totp/Example:alice?secret=JBSWY3DPEHPK3PXP&digits=8&period=60&algorithm=SHA256",
+        );
+        let totp = vault.find_totp(None).remove(0);
+        assert_eq!(totp.digits(), 8);
+        assert_eq!(totp.period(), 60);
+        assert_eq!(totp.algorithm(), "SHA256");
+        assert_eq!(totp.get_code().unwrap().value.len(), 8);
+        assert_eq!(vault.get_totp_code(&id).unwrap().value.len(), 8);
+    }
+
+    /// Reading with the defaults changes nothing in the file: the URL the
+    /// other client wrote is still there after the reads, after a save of
+    /// something else, and after a reopen.
+    #[test]
+    fn reading_an_otp_url_with_defaults_does_not_rewrite_the_entry() {
+        let raw = "otpauth://totp/Example:alice?secret=JBSWY3DPEHPK3PXP";
+        let (mut vault, path, id) = vault_with_a_foreign_otp_entry(raw);
+        assert_eq!(vault.find_totp(None)[0].digits(), 6);
+        vault.get_totp_code(&id).unwrap();
+        vault.get_secret_field(&id, SecretField::TotpSeed).unwrap();
+        assert_eq!(stored_otp_value(&vault, &id), raw);
+
+        vault.save_totp(&totp_entry("Other:bob", "Other")).unwrap();
+        assert_eq!(stored_otp_value(&vault, &id), raw);
+        drop(vault);
+
+        let reopened = KeepassVault::open("otp-defaults-password", &path, None, None).unwrap();
+        assert_eq!(stored_otp_value(&reopened, &id), raw);
+        assert_eq!(reopened.get_totp_code(&id).unwrap().value.len(), 6);
+    }
+
     #[test]
     fn get_totp_code_reads_one_entry_by_id() {
         let vault = vault_with_one_of_each_kind();
@@ -2431,7 +2532,7 @@ mod tests {
     #[test]
     fn normalized_braintree_url_parses_as_totp() {
         let url = "otpauth://totp/braintree:api@iki.fi?secret=ue5u4t4fzitipzo2&issuer=braintree&period=30&alorithm=SHA1&digits=6";
-        let parsed: Result<TOTP, _> = normalize_otp_url(url).parse();
+        let parsed: Result<keepass_ng::db::TOTP, _> = normalize_otp_url(url).parse();
         assert!(
             parsed.is_ok(),
             "expected parse to succeed, got {:?}",
