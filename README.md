@@ -518,6 +518,8 @@ passlane add -g
 
 When adding credentials, you will be prompted for a title, an optional URL, the username and an optional note. The note is useful for annotating entries, e.g., "work account" or "admin access".
 
+`add` opens the vault first (the master password, the hardware key's touch or your phone's approval) and asks for the entry's fields after that, so a vault that cannot be opened is found before anything is typed. This holds for `add -p`, `add -n` and `add -o` as well. If the save fails after the fields were typed, for example because the hardware key was unplugged, passlane shows the error and asks `Try to save again?`: what you typed is kept until you answer.
+
 Credentials also support **advanced fields** — tags, an expiry date and custom attributes (KeePass custom fields). They are never prompted by default; answer yes to the "Configure advanced fields?" question when adding or editing a credential to set them:
 
 - **Tags** — free-form labels, separated by semicolons; entries can be searched by tag with `show`/`list`

@@ -194,8 +194,9 @@ fn dispatch(command: ReplCommand) -> Result<(), String> {
                 clipboard: false,
                 item_type,
             };
-            match action.run() {
-                Ok(msg) => println!("{}", msg),
+            match action.execute() {
+                Ok(Some(msg)) => println!("{}", msg),
+                Ok(None) => {}
                 Err(e) => return Err(e.message),
             }
         }

@@ -554,7 +554,9 @@ fn run() {
         Some(("vault", sub_matches)) => {
             RoutedAction::Action(Box::new(VaultAction::new(sub_matches)))
         }
-        Some(("add", sub_matches)) => RoutedAction::Action(Box::new(AddAction::new(sub_matches))),
+        Some(("add", sub_matches)) => {
+            RoutedAction::UnlockingAction(Box::new(AddAction::new(sub_matches)))
+        }
         Some(("show", sub_matches)) => {
             RoutedAction::UnlockingAction(Box::new(ShowAction::new(sub_matches)))
         }

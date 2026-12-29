@@ -135,8 +135,16 @@ Rules:
   policy — check with a plain `list` run that `agent: ask` actually shows.
 
 - **TOTP / payment cards:** interactive `add -o` / `add -p` via expect (same pattern as
-  above; TOTP asks label → issuer → website (optional, Enter skips) → secret → defaults-confirm, cards ask name → color →
-  number → holder → month → year → cvv → address).
+  above). Every `add` opens the vault **before** its fields (passlane#187): with the vault
+  locked the first prompt is `Master password of vault '<name>':`, and a vault that does
+  not open ends the command with no field asked. Then TOTP asks label → issuer → website
+  (optional, Enter skips) → secret → defaults-confirm, cards ask name → color →
+  number → holder → month → year → cvv → address, and a credential asks `Enter password
+  to save` → title → URL → username → note → `Configure advanced fields` (y/N).
+- **A save that fails after the fields:** the error, then `Try to save again? (Y/n)`.
+  To get there at a pty, give the vault a keyfile and move the keyfile away once the
+  vault is open (expect's `exec mv` at the first field prompt); move it back before
+  answering `y`. `n` ends with `The entry was not saved.` and exit code 1.
 - **TOTP entries from a file:** `$P --vault $NAME csv -o codes.csv` (columns `label`,
   `secret`; optionally `issuer`, `algorithm`, `period`, `digits`, `website`). Imported
   entries have the default policy (`never`), and no passlane command sets the `agent`

@@ -602,6 +602,19 @@ pub fn ask_delete_all_listed(question: &str) -> bool {
         .or_cancel()
 }
 
+/// The question after a save that failed, once its error was shown: the
+/// entry that was typed is still in memory. Yes is the default.
+pub fn ask_save_again() -> bool {
+    Confirm::new("Try to save again?")
+        .with_default(true)
+        .with_help_message(
+            "What you typed is kept until you answer. Connect the hardware key or have \
+             your phone at hand first.",
+        )
+        .prompt()
+        .or_cancel()
+}
+
 fn ask_address() -> Address {
     println!("Enter billing address");
     let street = ask("Enter street address");
