@@ -197,13 +197,15 @@ active vault is the test vault), wait for `passlane> ` before each line:
 | `import otp <minimal file>` (`label,secret`) | `Imported 1 entries` |
 | `import otp <bad file>` (a row with algorithm `MD5`) | `row 3 (label '…'): the algorithm 'MD5' is not one of …`, and no master-password prompt before it |
 | `import otp <missing file>` | `Could not read '<absolute path>': No such file or directory` |
-| `import otp` | `Usage: import [otp] <file>` |
+| `import otp <good file>` again | `2 rows are already in the vault (same label and issuer) and were skipped. Import them anyway with --duplicates.`, `Imported 0 entries, skipped 2 already in the vault`, and, for a phone-keyed vault, the `open vault` approval block only (nothing is saved) |
+| `import otp --duplicates <good file>` | `Imported 2 entries` |
+| `import otp` | `Usage: import [otp] [--duplicates] <file>` |
 | `import otp ~/codes.csv`, `import otp "<dir with space>/m.csv"`, `…/my\ dir/m.csv` | `Imported 1 entries` each |
 | `import otp $HOME/x.csv` | `'$HOME' is not expanded: …` |
 | `export otp` | `Usage: export [type] <file>` |
 | `export otp <file>`, answer `n` | `Skipped N entries restricted by their agent policy.`, the plaintext warning, `Exported 1 entries` (the `allow` entry) |
 | `export otp '~/out yes.csv'`, answer `y` | the warning with the absolute path, `Exported <all> entries` |
-| `export otp <missing dir>/x.csv` | `Could not write '<path>': …` |
+| `export otp <missing dir>/x.csv` | `Could not write '<path>': …`, with no master-password prompt and no question before it, and no new line in the approval log |
 
 - The export asks `N entries are restricted by their agent policy (agent=never/ask).
   Include them in the export anyway? (y/N)` only when the vault has such entries and
@@ -213,8 +215,9 @@ active vault is the test vault), wait for `passlane> ` before each line:
 - Afterwards read the files: the `n` export holds only the `allow` entry, both are mode
   `0600`, and `PASSLANE_APPROVAL_LOG` has a `request` line for the `ask` entry per export
   (plus a `decision … approved` line for the `y` one) and nothing for the other two.
-- Importing the same file twice adds its entries twice: recreate the vault between runs
-  when the counts matter.
+- Importing the same file twice adds its entries once (the second run skips them), so the
+  counts of a rerun are those of the table. After an `import otp --duplicates` run the
+  vault holds the entries twice: recreate it when the counts matter.
 
 ## Phone-keyed vaults: the simulated phone
 

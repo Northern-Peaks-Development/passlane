@@ -21,6 +21,8 @@ pub enum ReplCommand {
     Import {
         item_type: ItemType,
         file_path: Option<String>,
+        /// `--duplicates`: import also what is already in the vault.
+        duplicates: bool,
     },
     Export {
         item_type: ItemType,
@@ -125,17 +127,19 @@ pub fn parse_input(line: &str) -> ReplCommand {
         }
         "gen" => ReplCommand::Gen,
         "import" => {
-            // import [otp] <file>: a first word that names the TOTP type
-            // imports TOTP entries, and the rest of the line is the file.
-            // The other type names are not imported and stay part of the
-            // file's name.
-            let (item_type, file_path) = match parse_type_and_file(argument_text(trimmed)) {
+            // import [otp] [--duplicates] <file>: a first word that names
+            // the TOTP type imports TOTP entries, and the rest of the line
+            // is the file. The other type names are not imported and stay
+            // part of the file's name.
+            let (item_type, rest) = match parse_type_and_file(argument_text(trimmed)) {
                 (Some(ItemType::Totp), file_path) => (ItemType::Totp, file_path),
                 _ => (ItemType::Credential, file_argument(argument_text(trimmed))),
             };
+            let (duplicates, file_path) = parse_duplicates_option(rest);
             ReplCommand::Import {
                 item_type,
                 file_path,
+                duplicates,
             }
         }
         "export" => {
@@ -197,6 +201,23 @@ fn argument_text(line: &str) -> &str {
 /// turns it into a path, since the REPL has no shell that would.
 fn file_argument(text: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.to_string())
+}
+
+/// Take the `--duplicates` option off the front of an import's file
+/// argument. Only the first word is looked at: the file is the rest of
+/// the line, and a file of that name can be given as `./--duplicates`.
+fn parse_duplicates_option(text: Option<String>) -> (bool, Option<String>) {
+    let Some(text) = text else {
+        return (false, None);
+    };
+    let (first, rest) = text
+        .split_once(char::is_whitespace)
+        .map_or((text.as_str(), ""), |(first, rest)| (first, rest.trim()));
+    if first == "--duplicates" {
+        (true, file_argument(rest))
+    } else {
+        (false, Some(text))
+    }
 }
 
 /// Split `[type] <file>`: a first word that names an entry type, then the
@@ -402,6 +423,7 @@ mod tests {
             ReplCommand::Import {
                 item_type,
                 file_path,
+                ..
             } => {
                 assert_eq!(item_type, ItemType::Credential);
                 assert_eq!(file_path, Some("/path/to/file.csv".to_string()));
@@ -417,6 +439,7 @@ mod tests {
                 ReplCommand::Import {
                     item_type,
                     file_path,
+                    ..
                 } => {
                     assert_eq!(item_type, ItemType::Totp);
                     assert_eq!(file_path, Some("codes.csv".to_string()));
@@ -430,6 +453,7 @@ mod tests {
             ReplCommand::Import {
                 item_type,
                 file_path,
+                ..
             } => {
                 assert_eq!(item_type, ItemType::Credential);
                 assert_eq!(file_path, Some("cards cards.csv".to_string()));
@@ -447,6 +471,7 @@ mod tests {
                 ReplCommand::Import {
                     item_type: ItemType::Totp,
                     file_path: None,
+                    duplicates: false,
                 }
             );
         }
@@ -477,6 +502,7 @@ mod tests {
                 ReplCommand::Import {
                     item_type,
                     file_path: Some(file.to_string()),
+                    duplicates: false,
                 },
                 "{input}"
             );
@@ -508,6 +534,44 @@ mod tests {
             ReplCommand::Export {
                 item_type: ItemType::Totp,
                 file_path: None,
+            }
+        );
+    }
+
+    #[test]
+    fn test_import_duplicates_option() {
+        for (input, item_type, file) in [
+            (
+                "import --duplicates logins.csv",
+                ItemType::Credential,
+                Some("logins.csv"),
+            ),
+            (
+                "import otp --duplicates  ~/my codes.csv",
+                ItemType::Totp,
+                Some("~/my codes.csv"),
+            ),
+            // The option alone names no file.
+            ("import otp --duplicates", ItemType::Totp, None),
+            ("import --duplicates", ItemType::Credential, None),
+        ] {
+            assert_eq!(
+                parse_input(input),
+                ReplCommand::Import {
+                    item_type,
+                    file_path: file.map(str::to_string),
+                    duplicates: true,
+                },
+                "{input}"
+            );
+        }
+        // Only the first word is the option: later it is part of the name.
+        assert_eq!(
+            parse_input("import my --duplicates.csv"),
+            ReplCommand::Import {
+                item_type: ItemType::Credential,
+                file_path: Some("my --duplicates.csv".to_string()),
+                duplicates: false,
             }
         );
     }

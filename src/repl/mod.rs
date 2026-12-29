@@ -236,14 +236,16 @@ fn dispatch(command: ReplCommand) -> Result<(), String> {
         ReplCommand::Import {
             item_type,
             file_path,
+            duplicates,
         } => {
             let file_path = resolve_file_argument(
                 file_path.as_deref(),
-                "Usage: import [otp] <file> — a CSV file path is required",
+                "Usage: import [otp] [--duplicates] <file> — a CSV file path is required",
             )?;
             let action = ImportCsvAction {
                 file_path,
                 item_type,
+                duplicates,
             };
             match action.execute() {
                 Ok(Some(msg)) => println!("{}", msg),

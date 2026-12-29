@@ -86,10 +86,15 @@ gen — Generate a random password
         ),
         "import" => println!(
             r#"
-import [otp] <file> — Import credentials, or TOTP entries, from a CSV file
+import [otp] [--duplicates] <file> — Import credentials, or TOTP entries, from a CSV file
 
   import /path/to/file.csv      Import credentials
   import otp codes.csv          Import TOTP entries
+  import --duplicates file.csv  Import also what is already in the vault
+
+  A row whose entry is already in the vault (a credential with the same
+  title and username, a TOTP entry with the same label and issuer) is
+  skipped, so a file can be imported again.
 
   A credentials file should have columns: username, password, title
   (older exports with a 'service' column are also accepted)

@@ -218,6 +218,90 @@ fn create_export_file(file_path: &str) -> Result<std::fs::File, Error> {
         .map_err(|e| Error::new(&format!("Could not write '{file_path}': {e}")))
 }
 
+/// Check that an export can write its file, before the vault is opened
+/// and before the owner is asked about the restricted entries: an export
+/// that fails at its last step has by then written "approved" lines to
+/// the approval log for secrets that went nowhere.
+///
+/// A file that exists is opened for writing and made owner-only, which
+/// are the export's own two steps on it and can each be refused (a file
+/// that a group may write is not one this user may chmod). Its content
+/// is left as it is: it is truncated only when the export writes it.
+///
+/// A file that does not exist is not created, so an export that ends
+/// early leaves nothing behind and nothing of that name is ever removed:
+/// the check creates an owner-only file of a name of its own in the same
+/// folder, as the export will create its file, and removes it. The error
+/// is the one the export itself would give.
+///
+/// This is a check for the owner's sake, not a reservation: the export
+/// opens the file by its name when it writes. What that open refuses (a
+/// symbolic link at the path, see [`create_private_file`]) it refuses
+/// whatever this check saw.
+pub(crate) fn check_export_target(file_path: &str) -> Result<(), Error> {
+    let path = Path::new(file_path);
+    let refused = |e: std::io::Error| Error::new(&format!("Could not write '{file_path}': {e}"));
+    // The path itself, not what a link at it points to: a link whose
+    // target is missing is still something at the path.
+    if path.symlink_metadata().is_ok() {
+        return check_existing_export_target(path).map_err(refused);
+    }
+    check_export_folder(path).map_err(refused)
+}
+
+/// Create and remove an owner-only file next to `path`, under a name no
+/// other file has: this process's id and the time are part of it, and it
+/// is created only if it does not exist.
+fn check_export_folder(path: &Path) -> std::io::Result<()> {
+    let Some(name) = path.file_name() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not the name of a file",
+        ));
+    };
+    let folder = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let mut probe_name = std::ffi::OsString::from(".");
+    probe_name.push(name);
+    probe_name.push(format!(".passlane-check-{}-{nanos}", std::process::id()));
+    let probe = folder.join(probe_name);
+
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    drop(options.open(&probe)?);
+    std::fs::remove_file(&probe)
+}
+
+/// What [`create_private_file`] does to a file that exists, without the
+/// truncation: a symbolic link is refused here as it is there.
+fn check_existing_export_target(path: &Path) -> std::io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path).map_err(link_refusal)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    drop(file);
+    Ok(())
+}
+
 pub fn read_from_csv(file_path: &str) -> anyhow::Result<Vec<Credential>> {
     let in_file = open_import_file(file_path)?;
     let mut reader = ReaderBuilder::new().has_headers(true).from_reader(in_file);
@@ -356,21 +440,47 @@ pub fn read_totp_from_csv(file_path: &str) -> anyhow::Result<Vec<Totp>> {
 /// is restricted to owner-only access (0o600), and existing files get their
 /// permissions tightened too, since they are about to receive fresh sensitive
 /// content. On other platforms the platform default ACLs apply.
+///
+/// On Unix a symbolic link at the path is refused, in the open itself
+/// (`O_NOFOLLOW`): the file that is written is the one that was named,
+/// never one a link points to, whenever the link was put there. An
+/// existing regular file is overwritten. Links in the folders of the path
+/// are followed, and on Windows the open is the platform's own and
+/// follows a link.
 pub(crate) fn create_private_file(path: impl AsRef<Path>) -> std::io::Result<std::fs::File> {
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    let file = options.open(&path)?;
+    let file = options.open(&path).map_err(link_refusal)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
     Ok(file)
+}
+
+/// The error of an open that `O_NOFOLLOW` refused, in words: the system's
+/// own ("Too many levels of symbolic links") does not say what is wrong.
+#[cfg(unix)]
+fn link_refusal(error: std::io::Error) -> std::io::Error {
+    if error.raw_os_error() == Some(libc::ELOOP) {
+        std::io::Error::new(
+            error.kind(),
+            "it is a symbolic link, and a file is not written through a link",
+        )
+    } else {
+        error
+    }
+}
+
+#[cfg(not(unix))]
+fn link_refusal(error: std::io::Error) -> std::io::Error {
+    error
 }
 
 pub(crate) fn write_credentials_to_csv(
@@ -873,5 +983,126 @@ mod tests {
         assert!(error.message.starts_with(&expected), "{}", error.message);
         let error = write_credentials_to_csv(path, &vec![]).unwrap_err();
         assert!(error.message.starts_with(&expected), "{}", error.message);
+    }
+
+    #[test]
+    fn test_export_target_check_refuses_a_missing_folder_and_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("no-such-folder").join("out.csv");
+        let path = path.to_str().unwrap();
+        let error = check_export_target(path).unwrap_err();
+        let expected = format!("Could not write '{path}': ");
+        assert!(error.message.starts_with(&expected), "{}", error.message);
+        // The same message as the export's own, at its last step.
+        assert_eq!(
+            error.message,
+            write_totps_to_csv(path, &[]).unwrap_err().message
+        );
+        // A folder is not a file to write.
+        let folder = dir.path().to_str().unwrap();
+        let error = check_export_target(folder).unwrap_err();
+        assert!(
+            error
+                .message
+                .starts_with(&format!("Could not write '{folder}': ")),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn test_export_target_check_leaves_no_file_and_keeps_an_existing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let new = dir.path().join("new.csv");
+        check_export_target(new.to_str().unwrap()).unwrap();
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "the check left a file behind"
+        );
+        // A bare file name is a file of the current folder.
+        assert!(check_export_folder(Path::new("passlane-178-never-created.csv")).is_ok());
+        assert!(!Path::new("passlane-178-never-created.csv").exists());
+
+        // An earlier export is not truncated by the check.
+        let old = dir.path().join("old.csv");
+        std::fs::write(&old, "kept").unwrap();
+        check_export_target(old.to_str().unwrap()).unwrap();
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "kept");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_export_target_check_makes_an_existing_file_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        // The export's own chmod, done early: where it is refused, the
+        // export is refused before anything is asked.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.csv");
+        std::fs::write(&path, "kept").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        check_export_target(path.to_str().unwrap()).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_export_target_check_refuses_a_read_only_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("read-only.csv");
+        std::fs::write(&path, "kept").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        // Root writes read-only files: nothing to check then.
+        if OpenOptions::new().write(true).open(&path).is_ok() {
+            return;
+        }
+        let error = check_export_target(path.to_str().unwrap()).unwrap_err();
+        assert!(error.message.starts_with("Could not write '"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_a_symbolic_link_at_the_export_path_is_refused_and_its_target_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, "kept").unwrap();
+        let link = dir.path().join("out.csv");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let path = link.to_str().unwrap();
+        let expected = format!(
+            "Could not write '{path}': it is a symbolic link, and a file is not written \
+             through a link"
+        );
+
+        // The writers, and the check before them.
+        let error = write_credentials_to_csv(
+            path,
+            &vec![Credential::new(None, "secret-pw", "t", "u", None, None)],
+        )
+        .unwrap_err();
+        assert_eq!(error.message, expected);
+        assert_eq!(write_totps_to_csv(path, &[]).unwrap_err().message, expected);
+        assert_eq!(check_export_target(path).unwrap_err().message, expected);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+
+        // A link to a file that does not exist creates nothing there.
+        let missing = dir.path().join("missing.txt");
+        let dangling = dir.path().join("dangling.csv");
+        std::os::unix::fs::symlink(&missing, &dangling).unwrap();
+        let path = dangling.to_str().unwrap();
+        assert!(check_export_target(path).is_err());
+        assert!(write_totps_to_csv(path, &[]).is_err());
+        assert!(!missing.exists());
+
+        // A regular file is overwritten, as before.
+        let regular = dir.path().join("regular.csv");
+        std::fs::write(&regular, "old").unwrap();
+        write_totps_to_csv(regular.to_str().unwrap(), &[]).unwrap();
+        assert!(!std::fs::read_to_string(&regular).unwrap().contains("old"));
     }
 }
