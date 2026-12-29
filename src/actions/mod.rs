@@ -628,11 +628,17 @@ fn unlock_with<T>(
 
 /// Run `use_sources` with the CLI's real unlock sources. They borrow
 /// each other, so they are built and used in one scope.
-fn with_real_sources<T>(interactive: bool, use_sources: impl FnOnce(&UnlockSources<'_>) -> T) -> T {
+fn with_real_sources<T>(
+    vault: &str,
+    interactive: bool,
+    use_sources: impl FnOnce(&UnlockSources<'_>) -> T,
+) -> T {
     let keychain_bound = (!interactive).then_some(KEYCHAIN_TIMEOUT);
     let keychain = move |vault: &str| keychain::lookup_master_password(vault, keychain_bound);
     let session = |vault: &str| crate::session_agent::unlock_factors(vault);
-    let hardware_key = |hwkey: &HwKeyConfig| ChallengeFactor::yubikey(hwkey.slot, hwkey.serial);
+    // A key that is not connected is reported with the vault it opens.
+    let hardware_key =
+        |hwkey: &HwKeyConfig| passlane_core::hwkey::enrolled_key_factor(vault, hwkey);
     let phone_answer = |config: &VaultConfig| crate::session_agent::held_phone_answer(config);
     let phone_transport = |config: &VaultConfig| crate::phone_key::transport_key(config);
     let prompt = |vault: &str| ask_master_password(Some(&master_password_question(vault)));
@@ -684,7 +690,7 @@ fn open_through_chain<T>(
     open: impl Fn(&str, &str, Option<String>, Option<&ChallengeFactor>) -> Result<T, Error>,
 ) -> Result<Unlocked<T>, Error> {
     let config = vault_registry::current()?;
-    with_real_sources(at_a_terminal(), |sources| {
+    with_real_sources(&config.name, at_a_terminal(), |sources| {
         let open = |factors: &VaultFactors| {
             open(
                 &factors.master_password,
@@ -718,10 +724,6 @@ pub(crate) fn unlock_reporting_factors() -> Result<Unlocked<Box<dyn Vault>>, Err
 }
 
 /// The vault's enrolled challenge-response factor, resolved directly: the
-/// hardware key as a connected device, the phone-held key as the link
-/// transport. For the commands that open the vault themselves (`passwd`,
-/// the completion-cache build) rather than through the unlock chain.
-/// The vault's enrolled challenge-response factor, resolved directly: the
 /// hardware key as a connected YubiKey, the phone-held key as the link
 /// transport. For the commands that open the vault themselves (`passwd`,
 /// the completion-cache build) rather than through the unlock chain.
@@ -729,7 +731,7 @@ pub(crate) fn enrolled_challenge_factor(
     config: &VaultConfig,
 ) -> Result<Option<ChallengeFactor>, Error> {
     if let Some(hwkey) = &config.hwkey {
-        return ChallengeFactor::yubikey(hwkey.slot, hwkey.serial).map(Some);
+        return passlane_core::hwkey::enrolled_key_factor(&config.name, hwkey).map(Some);
     }
     if config.phone_key.is_some() {
         return Ok(Some(crate::phone_key::transport_key(config)?));

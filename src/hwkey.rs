@@ -5,7 +5,7 @@
 
 use keepass_ng::ChallengeResponseKey;
 use passlane_core::challenge::ChallengeFactor;
-use passlane_core::hwkey::{HwKeyConfig, friendly_device_error};
+use passlane_core::hwkey::{HwKeyConfig, KeyLookup, key_lookup_error};
 
 use crate::ui::input::ask_with_options;
 use passlane_core::vault::entities::Error;
@@ -14,11 +14,15 @@ use zeroize::Zeroizing;
 /// List connected hardware keys and ask which slot to enroll (unless `slot`
 /// was given on the command line). Returns the factor to enroll the vault
 /// with plus the config to persist once the vault has been re-saved.
+/// `vault` is the vault the key is for: a key that is not connected is
+/// reported with its name.
 pub fn resolve_new_key(
+    vault: &str,
     slot: Option<u8>,
     serial: Option<u32>,
 ) -> Result<(ChallengeFactor, HwKeyConfig), Error> {
-    let device = ChallengeResponseKey::get_yubikey(serial).map_err(friendly_device_error)?;
+    let device = ChallengeResponseKey::get_yubikey(serial)
+        .map_err(|e| key_lookup_error(KeyLookup::New { vault, serial }, e))?;
     let config = HwKeyConfig {
         slot: match slot {
             Some(s) => s,
