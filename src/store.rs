@@ -84,6 +84,30 @@ struct CsvCardImportRow {
     billing_country: Option<String>,
 }
 
+impl CsvCardImportRow {
+    /// Whether every cell of the row is empty: such a row is skipped. A
+    /// row with a value in any column is a card, and is checked as one.
+    fn is_empty(&self) -> bool {
+        let optional = [
+            &self.name_on_card,
+            &self.cvv,
+            &self.color,
+            &self.billing_address,
+            &self.billing_street,
+            &self.billing_zip,
+            &self.billing_city,
+            &self.billing_state,
+            &self.billing_country,
+        ];
+        [&self.name, &self.number, &self.expiry]
+            .iter()
+            .all(|cell| cell.trim().is_empty())
+            && optional
+                .iter()
+                .all(|cell| cell.as_deref().unwrap_or("").trim().is_empty())
+    }
+}
+
 /// A row of a secure-note import: the columns `export -n` writes.
 #[derive(Debug, Deserialize)]
 struct CsvNoteImportRow {
@@ -563,10 +587,7 @@ pub fn read_payment_cards_from_csv(file_path: &str) -> anyhow::Result<Vec<Paymen
         // Row 1 is the header.
         let row_number = index + 2;
         let row = result.map_err(|e| anyhow::anyhow!("row {row_number}: {e}"))?;
-        if row.name.trim().is_empty()
-            && row.number.trim().is_empty()
-            && row.expiry.trim().is_empty()
-        {
+        if row.is_empty() {
             continue;
         }
         let fail =
@@ -1290,6 +1311,11 @@ mod tests {
             (
                 "Good,4111111111111111,4/2031,\nBad,,4/2031,\n",
                 "row 3 (card 'Bad'): the number is empty",
+            ),
+            // Only an optional cell has a value: not an empty row.
+            (
+                ",,,\"Katu 3, 00100, Helsinki, Finland\"\n",
+                "row 2 (card ''): the expiry '' is not MM/YYYY",
             ),
             (
                 "Bad,4111111111111111,2031-04,\n",

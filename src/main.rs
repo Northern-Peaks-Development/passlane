@@ -167,10 +167,10 @@ pub fn cli() -> Command {
             Command::new("csv")
                 .about("Imports credentials, or with -p, -n and -o payment cards, secure notes and one time password (OTP) entries, from a CSV file.")
                 .arg(arg!(
-                    -p --payments "Import payment cards, from the file 'export -p' writes. Columns: name, number and expiry (MM/YYYY); optionally name_on_card, cvv, color and the billing address (billing_street, billing_zip, billing_city, billing_state, billing_country)."
+                    -p --payments "Import payment cards from a file written by 'export -p'. Columns: name, number and expiry (MM/YYYY); optionally name_on_card, cvv, color and the billing address (billing_street, billing_zip, billing_city, billing_state, billing_country)."
                 ).action(ArgAction::SetTrue).conflicts_with_all(["notes", "otp"]))
                 .arg(arg!(
-                    -n --notes "Import secure notes, from the file 'export -n' writes. Columns: title and note."
+                    -n --notes "Import secure notes from a file written by 'export -n'. Columns: title and note."
                 ).action(ArgAction::SetTrue).conflicts_with("otp"))
                 .arg(arg!(
                     -o --otp "Import one time password (OTP) entries. Columns: label and secret; optionally issuer, algorithm, period, digits and website."

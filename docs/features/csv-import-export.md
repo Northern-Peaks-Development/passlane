@@ -63,7 +63,8 @@ A row must be an entry that the vault will list as that type:
   note);
 - a one-time-password entry must give codes.
 
-A row whose cells are all empty is skipped.
+A row whose cells are all empty is skipped; a card row with a value in
+any column is checked as a card.
 
 ## Rows that are already in the vault
 

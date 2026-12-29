@@ -101,9 +101,10 @@ import [cards|notes|otp] [--duplicates] <file> — Import entries from a CSV fil
 
   A credentials file should have columns: username, password, title
   (older exports with a 'service' column are also accepted)
-  A cards file is what 'export cards' writes: name, number, expiry (MM/YYYY)
-  (name_on_card, cvv, color and the billing_ address columns are optional)
-  A notes file is what 'export notes' writes: title, note
+  A cards file is a file written by 'export cards': name, number, expiry
+  (MM/YYYY); optional are name_on_card, cvv, color, billing_street,
+  billing_zip, billing_city, billing_state and billing_country
+  A notes file is a file written by 'export notes': title, note
   A TOTP file should have columns: label, secret
   (issuer, algorithm, period, digits and website are optional)
 
