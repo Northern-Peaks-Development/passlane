@@ -2,6 +2,13 @@
 resolver = "2"
 members = ["crates/*"]
 
+# The pairing confirmation codes are Argon2id over 64 MiB (passlane-approval,
+# SPEC §5). Unoptimized, one code takes seconds; the tests derive dozens.
+[profile.dev.package.rust-argon2]
+opt-level = 3
+[profile.dev.package.blake2b_simd]
+opt-level = 3
+
 [package]
 name = "passlane"
 version = "4.0.0"

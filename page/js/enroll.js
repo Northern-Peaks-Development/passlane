@@ -8,9 +8,11 @@
 //   1. generate the page's ECDH encryption identity (non-extractable);
 //   2. create a WebAuthn passkey (attestation: "none" — vendor attestation
 //      keys cannot bind anything to *this* credential);
-//   3. request a credentials.get() assertion whose challenge is
-//      SHA-256(nonce || ECDH public key) — the passkey's signature over
-//      it is what vouches that the passkey owner binds this exact ECDH key;
+//   3. request a credentials.get() assertion whose challenge is the
+//      enrollment challenge (enrollmentChallenge below: a labelled hash
+//      of the nonce, the ECDH public key and both CLI keys) — the
+//      passkey's signature over it is what vouches that the passkey
+//      owner binds this exact ECDH key;
 //   4. show the enrollment blob to paste back into the terminal.
 //
 // The CLI verifies the assertion and pins enc_pub/sig_pub + the WebAuthn
@@ -30,27 +32,53 @@ import { showRemovedKeysNotice } from "./retired-keys.js";
 const $ = (id) => document.getElementById(id);
 
 /**
+ * One byte string from a label and a list of fields (mirrored from
+ * passlane-approval's `framed`): each of them, the label first, is
+ * preceded by its length as four big-endian bytes. Two different lists
+ * never give the same bytes, wherever the boundaries between their
+ * fields lie.
+ */
+export function framed(label, ...fields) {
+  const parts = [];
+  for (const part of [new TextEncoder().encode(label), ...fields]) {
+    const length = new Uint8Array(4);
+    new DataView(length.buffer).setUint32(0, part.length, false);
+    parts.push(length, part);
+  }
+  return concat(...parts);
+}
+
+/**
+ * The enrollment challenge (SPEC §6, mirrored from passlane-approval's
+ * `enrollment_challenge`): the 32 bytes the passkey signs to bind this
+ * page's ECDH key, for this run's nonce, to the CLI whose keys the link
+ * carried. Its label keeps it apart from the challenge of an approval
+ * response, which the same passkey signs.
+ */
+export async function enrollmentChallenge(nonce, pageEncPub, cliEncPub, cliSigPub) {
+  return sha256(
+    framed("passlane-enrollment-challenge/v2", nonce, pageEncPub, cliEncPub, cliSigPub),
+  );
+}
+
+/**
  * The enrollment confirmation code (SPEC §5's human check, mirrored from
- * the CLI's passlane-approval derivation): twelve digits over BOTH
- * parties' public keys. The terminal derives it from its own keys plus
- * the pasted blob's; this page derives it from the link's CLI keys plus
- * its own. The human compares the two displays before the CLI persists
- * the pin — a substituted enrollment link produces a mismatch.
+ * the CLI's passlane-approval derivation): twelve digits over this run's
+ * nonce and BOTH parties' public keys. The terminal derives it from its
+ * own nonce and keys plus the pasted blob's; this page derives it from
+ * the link's nonce and CLI keys plus its own. The human compares the two
+ * displays before the CLI persists the pin — a substituted enrollment
+ * link produces a mismatch.
  */
 export async function enrollmentConfirmationCode(
+  nonce,
   cliEncPub,
   cliSigPub,
   pageEncPub,
   pageSigPub,
 ) {
   const digest = await sha256(
-    concat(
-      new TextEncoder().encode("passlane-enrollment-code/v1"),
-      cliEncPub,
-      cliSigPub,
-      pageEncPub,
-      pageSigPub,
-    ),
+    framed("passlane-enrollment-code/v2", nonce, cliEncPub, cliSigPub, pageEncPub, pageSigPub),
   );
   const n = digest.subarray(0, 8).reduce((acc, b) => acc * 256n + BigInt(b), 0n) % 1000000000000n;
   const s = n.toString().padStart(12, "0");
@@ -92,11 +120,12 @@ export async function runEnrollment({ nonce, cliPublicSec1, cliSigPubSec1 }, opt
   const created = await (options.createCredential ?? createPasskey)();
   const parsed = parseAttestationObject(new Uint8Array(created.response.attestationObject));
 
-  // 3. The binding assertion: the passkey signs
-  //    SHA-256(nonce ‖ ECDH pub ‖ CLI keys) — covering the CLI's keys
-  //    makes a swapped enrollment link produce a challenge the genuine
-  //    CLI never issued (it recomputes the challenge from its own keys).
-  const challenge = await sha256(concat(nonce, publicSec1, cliPublicSec1, cliSigPubSec1));
+  // 3. The binding assertion: the passkey signs the enrollment
+  //    challenge over the nonce, the ECDH public key and the CLI keys —
+  //    covering the CLI's keys makes a swapped enrollment link produce a
+  //    challenge the genuine CLI never issued (it recomputes the
+  //    challenge from its own keys).
+  const challenge = await enrollmentChallenge(nonce, publicSec1, cliPublicSec1, cliSigPubSec1);
   const assertion = await (options.assert ?? assertWithPasskey)(parsed.credentialId, challenge);
 
   // 4. Store and produce the paste-back blob. The record is keyed by the
@@ -105,6 +134,7 @@ export async function runEnrollment({ nonce, cliPublicSec1, cliSigPubSec1 }, opt
   // terminal displays the same value derived from ITS keys plus this
   // blob's; the human compares before the CLI pins anything.
   const confirmationCode = await enrollmentConfirmationCode(
+    nonce,
     cliPublicSec1,
     cliSigPubSec1,
     publicSec1,
@@ -126,7 +156,7 @@ export async function runEnrollment({ nonce, cliPublicSec1, cliSigPubSec1 }, opt
   if (!options.noStore) await putApprover(record);
   return {
     blob: {
-      v: 1,
+      v: 2,
       enc_pub: toHex(publicSec1),
       cose_key: toBase64Url(parsed.credentialPublicKey),
       assertion: {

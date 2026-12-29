@@ -15,7 +15,7 @@
 //! - **Enrollment** — `passlane approvals enroll` runs the SPEC §6
 //!   ceremony: the page enrolls a WebCrypto ECDH key (the encryption
 //!   identity) and a WebAuthn passkey (the signing identity), and the
-//!   passkey's assertion over `SHA-256(enrollment_nonce ‖ ECDH_public)`
+//!   passkey's assertion over the enrollment challenge (SPEC §6)
 //!   binds the two before anything is pinned.
 //!
 //! State lives under the approvals directory (default `~/.passlane`,
@@ -1100,19 +1100,27 @@ pub fn generate_enrollment_nonce() -> String {
     passlane_approval::encoding::hex_encode(&nonce)
 }
 
+/// The version of the enrollment blob this CLI reads. It names the
+/// enrollment ceremony: the challenge the passkey signs and the
+/// confirmation code (SPEC §6). Version 2 put a label and lengths into
+/// both and the enrollment nonce into the code, so a page and a CLI of
+/// different versions say so, in place of a challenge that does not match.
+pub const ENROLLMENT_BLOB_VERSION: u8 = 2;
+
 /// The enrollment blob the page pastes back (all strings exactly as the
 /// page produces them; the assertion field names match the crate's wire
 /// representation, SPEC §3).
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct EnrollmentBlob {
-    /// Blob format version; must be 1.
+    /// Blob format version; must be [`ENROLLMENT_BLOB_VERSION`].
     pub v: u8,
     /// The page's ECDH public key, 65-byte hex SEC1.
     pub enc_pub: String,
     /// The passkey's credential public key, base64url CBOR COSE_Key
     /// (verbatim from `attestedCredentialData`).
     pub cose_key: String,
-    /// The binding assertion over `SHA-256(nonce ‖ enc_pub)`.
+    /// The binding assertion over the enrollment challenge (SPEC §6):
+    /// a labelled hash of the nonce, `enc_pub` and both keys of this CLI.
     pub assertion: WebauthnAssertion,
 }
 
@@ -1122,8 +1130,8 @@ pub struct EnrollmentBlob {
 ///
 /// Verification is the SPEC §6 binding ceremony: the passkey must have
 /// signed (with user presence) the challenge
-/// `SHA-256(enrollment_nonce ‖ ECDH_public_key ‖ cli_enc_pub ‖
-/// cli_sig_pub)` on the page's origin — the signature vouches that this
+/// `SHA-256(framed("passlane-enrollment-challenge/v2", enrollment_nonce,
+/// ECDH_public_key, cli_enc_pub, cli_sig_pub))` on the page's origin — the signature vouches that this
 /// exact ECDH key belongs to this passkey's owner, and covering this
 /// CLI's keys means a relay that swapped the link's key material cannot
 /// elicit an assertion the genuine CLI will accept (the challenge is
@@ -1136,10 +1144,16 @@ pub fn verify_enrollment(
 ) -> Result<(String, String), String> {
     let blob: EnrollmentBlob = serde_json::from_str(blob_json)
         .map_err(|e| format!("the enrollment blob is not valid JSON: {e}"))?;
-    if blob.v != 1 {
+    if blob.v != ENROLLMENT_BLOB_VERSION {
+        let which = if blob.v < ENROLLMENT_BLOB_VERSION {
+            "the approval page is older than this passlane: enroll on a page of this version \
+             (the --page option names another one)"
+        } else {
+            "the approval page is newer than this passlane: update passlane"
+        };
         return Err(format!(
-            "unsupported enrollment blob version {}; expected 1",
-            blob.v
+            "the enrollment blob has version {}, and this passlane reads version {}; {which}",
+            blob.v, ENROLLMENT_BLOB_VERSION
         ));
     }
     let nonce = passlane_approval::encoding::hex_decode(enrollment_nonce)
@@ -2937,7 +2951,7 @@ mod tests {
 
     /// An enrollment blob with a real binding assertion, built the way the
     /// page builds it: ECDH pub + COSE passkey pub + a passkey signature
-    /// over SHA-256(nonce ‖ ECDH pub).
+    /// over the enrollment challenge.
     fn enrollment_blob(nonce_hex: &str, rp_id: &str, origin: &str, cli: &IdentityKeys) -> String {
         use p256::ecdsa::signature::hazmat::PrehashSigner;
         use sha2::{Digest, Sha256};
@@ -2987,7 +3001,7 @@ mod tests {
             sig.to_der().as_bytes(),
         );
         serde_json::json!({
-            "v": 1,
+            "v": ENROLLMENT_BLOB_VERSION,
             "enc_pub": passlane_approval::encoding::hex_encode(&page_pub),
             "cose_key": passlane_approval::encoding::base64url_encode(&cose),
             "assertion": {
@@ -3055,7 +3069,7 @@ mod tests {
         assert!(verify_enrollment("not json", ENROLL_NONCE, &origin, &cli).is_err());
         assert!(
             verify_enrollment(
-                &blob.replace("\"v\":1", "\"v\":2"),
+                &blob.replace("\"v\":2", "\"v\":9"),
                 ENROLL_NONCE,
                 &origin,
                 &cli
@@ -3066,18 +3080,45 @@ mod tests {
         assert!(verify_enrollment(&bad_cose, ENROLL_NONCE, &origin, &cli).is_err());
     }
 
+    /// A page and a CLI of different versions sign different challenges.
+    /// The blob's version says so before the challenge is compared.
+    #[test]
+    fn a_blob_of_another_version_says_which_side_is_older() {
+        let origin = PageOrigin {
+            rp_id: "page.test".into(),
+            origin: "https://page.test".into(),
+        };
+        let cli = IdentityKeys::generate(&mut OsRng).unwrap();
+        let blob = enrollment_blob(ENROLL_NONCE, &origin.rp_id, &origin.origin, &cli);
+        let current = format!("\"v\":{ENROLLMENT_BLOB_VERSION}");
+        assert!(blob.contains(&current), "{blob}");
+
+        let older = blob.replace(&current, "\"v\":1");
+        let err = verify_enrollment(&older, ENROLL_NONCE, &origin, &cli).unwrap_err();
+        assert!(
+            err.contains("has version 1") && err.contains("the approval page is older"),
+            "{err}"
+        );
+        let newer = blob.replace(&current, "\"v\":3");
+        let err = verify_enrollment(&newer, ENROLL_NONCE, &origin, &cli).unwrap_err();
+        assert!(
+            err.contains("has version 3") && err.contains("update passlane"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn page_enrollment_fixture_verifies_in_rust() {
         // A blob produced by the page's real ceremony code (run.mjs drives
         // page/js/enroll.js under node's WebCrypto, committed as a
         // fixture). Verifying it here — recomputing the binding challenge
         // from the CLI's own identity keys — proves both sides derive the
-        // identical SHA-256(nonce ‖ ECDH pub ‖ cli_enc ‖ cli_sig).
+        // identical enrollment challenge (SPEC §6).
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("page")
             .join("tests")
             .join("fixtures")
-            .join("page-enrollment-v1.json");
+            .join("page-enrollment-v2.json");
         let doc: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).expect("enrollment fixture committed"))
                 .expect("fixture is valid JSON");
