@@ -46,6 +46,24 @@ pub enum VaultCommand {
     },
 }
 
+/// The line `vault rename` and `vault remove` add about the sessions the
+/// session agent held under `name`, the vault's name until now: how many
+/// ended, or that they may still be live. Empty when there were none, or
+/// no agent is running.
+fn ended_sessions_note(name: &str, outcome: crate::session_agent::RevokeOutcome) -> String {
+    use crate::session_agent::RevokeOutcome;
+    match outcome {
+        RevokeOutcome::Revoked(count) if count > 0 => {
+            format!("\nRevoked {count} agent session(s) of vault '{name}'.")
+        }
+        RevokeOutcome::Revoked(_) | RevokeOutcome::AgentAbsent => String::new(),
+        RevokeOutcome::Failed => format!(
+            "\nWARNING: agent sessions of vault '{name}' may still be live (see the warning \
+             above). End them with 'passlane sessions revoke all'."
+        ),
+    }
+}
+
 impl VaultAction {
     pub fn new(matches: &ArgMatches) -> VaultAction {
         match matches.subcommand() {
@@ -164,9 +182,12 @@ impl VaultAction {
             );
         }
         completion_cache::clear_cache_for(name);
+        // And what the session agent holds for it: once the vault is not
+        // registered, no 'passlane lock' names it any more.
+        let sessions = ended_sessions_note(name, crate::session_agent::revoke_vault_sessions(name));
         Ok(format!(
-            "Vault '{}' removed. The vault file {} was NOT deleted.",
-            removed.name, removed.path
+            "Vault '{}' removed. The vault file {} was NOT deleted.{}",
+            removed.name, removed.path, sessions
         ))
     }
 
@@ -182,6 +203,13 @@ impl VaultAction {
         let password = keychain::get_master_password(old_name).ok();
         vault_registry::rename_vault(old_name, new_name)?;
         completion_cache::clear_cache_for(old_name);
+        // The session agent files what it holds under the vault's name:
+        // sessions of the old name end here, where 'passlane lock' can
+        // still be told about them.
+        let sessions = ended_sessions_note(
+            old_name,
+            crate::session_agent::revoke_vault_sessions(old_name),
+        );
 
         let mut warning = String::new();
         if let Some(password) = &password {
@@ -197,8 +225,8 @@ impl VaultAction {
             }
         }
         Ok(format!(
-            "Vault '{}' renamed to '{}'{}",
-            old_name, new_name, warning
+            "Vault '{}' renamed to '{}'{}{}",
+            old_name, new_name, warning, sessions
         ))
     }
 
@@ -1237,6 +1265,20 @@ pub(crate) fn register_phone_protected_vault(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_renamed_or_removed_vault_says_what_became_of_its_agent_sessions() {
+        use crate::session_agent::RevokeOutcome;
+        assert_eq!(ended_sessions_note("work", RevokeOutcome::AgentAbsent), "");
+        assert_eq!(ended_sessions_note("work", RevokeOutcome::Revoked(0)), "");
+        assert_eq!(
+            ended_sessions_note("work", RevokeOutcome::Revoked(2)),
+            "\nRevoked 2 agent session(s) of vault 'work'."
+        );
+        let failed = ended_sessions_note("work", RevokeOutcome::Failed);
+        assert!(failed.starts_with("\nWARNING: agent sessions of vault 'work' may still be live"));
+        assert!(failed.contains("passlane sessions revoke all"), "{failed}");
+    }
     use crate::phone_key::tests::MockPhone;
     use crate::phone_key::{open_key, save_only_key};
     use passlane_approval::message::Operation;

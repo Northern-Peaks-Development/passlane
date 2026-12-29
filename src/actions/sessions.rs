@@ -82,14 +82,18 @@ fn render_scope(scope: &Scope) -> String {
 }
 
 fn render_expiry(session: &SessionInfo) -> String {
-    match session.expires_at {
-        Some(exp) => {
-            let remaining = exp.saturating_sub(now_secs());
-            chrono::DateTime::from_timestamp(exp as i64, 0)
-                .map(|t| format!("in {remaining}s ({})", t.to_rfc3339()))
-                .unwrap_or_else(|| format!("in {remaining}s"))
-        }
-        None => "on first use".to_string(),
+    let at = session.expires_at.map(|exp| {
+        let remaining = exp.saturating_sub(now_secs());
+        chrono::DateTime::from_timestamp(exp as i64, 0)
+            .map(|t| format!("in {remaining}s ({})", t.to_rfc3339()))
+            .unwrap_or_else(|| format!("in {remaining}s"))
+    });
+    // A once session ends with its one use, and unused at its deadline.
+    match (&session.scope, at) {
+        (Scope::Once, Some(at)) => format!("on first use, or {at}"),
+        (Scope::Once, None) => "on first use".to_string(),
+        (Scope::Timed { .. }, Some(at)) => at,
+        (Scope::Timed { .. }, None) => "never".to_string(),
     }
 }
 
@@ -240,7 +244,7 @@ mod tests {
                     field: "password".into(),
                 },
                 Scope::Once,
-                None,
+                Some(now_secs() + 1800),
             ),
         ];
         let table = render_sessions(&sessions);
@@ -266,8 +270,25 @@ mod tests {
         assert!(table.contains("reveal github.com/password"), "{table}");
         assert!(table.contains("900s"), "{table}");
         assert!(table.contains("once"), "{table}");
-        assert!(table.contains("on first use"), "{table}");
         assert!(table.contains("in "), "{table}");
+        // A once session says both ways it ends.
+        let once = table
+            .lines()
+            .find(|line| line.contains("once"))
+            .expect("the once session's row");
+        assert!(once.contains("on first use, or in 1"), "{once}");
+    }
+
+    #[test]
+    fn a_once_session_listed_without_a_deadline_ends_on_first_use() {
+        let session = info(
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "work",
+            GrantInfo::ChallengeResponse,
+            Scope::Once,
+            None,
+        );
+        assert_eq!(render_expiry(&session), "on first use");
     }
 
     #[test]

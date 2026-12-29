@@ -2,7 +2,8 @@
 //! wiped.
 //!
 //! A session is one granted approval. Its scope comes from the approval
-//! protocol (`passlane_approval::Scope`): `Once` dies on first use,
+//! protocol (`passlane_approval::Scope`): `Once` dies on first use, or
+//! unused at its deadline ([`ONCE_SESSION_SECS`] at the latest);
 //! `Timed { seconds }` is reusable until it expires. The key material a
 //! session may hold (a vault's master password, the challenge-response
 //! material a session can carry, or a phone-held key's answer for one
@@ -16,6 +17,13 @@ use zeroize::Zeroizing;
 
 use crate::locked::LockedSecret;
 use crate::protocol::{ChallengeResponseMaterial, GrantInfo, SecretString};
+
+/// The longest a `once` session waits for its one use: the window in which
+/// an approval response can be redeemed after its request was made (twice
+/// the approval protocol's longest request lifetime). A session granted
+/// once is for the command that asked, which runs within that window; one
+/// that is not used by then ends like a timed session at its expiry.
+pub const ONCE_SESSION_SECS: u64 = 1800;
 
 /// The unlock factors a session holds in memory: a vault's master
 /// password and, for a hardware-key vault, the challenge-response
@@ -135,6 +143,12 @@ impl Grant {
         }
     }
 
+    /// Whether this grant holds a challenge response for another
+    /// challenge than `challenge`.
+    pub fn answers_another_challenge(&self, challenge: &str) -> bool {
+        matches!(self, Grant::ChallengeResponse(material) if material.challenge() != challenge)
+    }
+
     /// Whether this grant holds a challenge response (for any challenge).
     pub fn is_challenge_response(&self) -> bool {
         matches!(self, Grant::ChallengeResponse(_))
@@ -185,16 +199,19 @@ pub struct Session {
     pub scope: Scope,
     /// Creation time, unix seconds.
     pub created_at: u64,
-    /// Expiry, unix seconds; `None` for `once` (dies on first use).
+    /// Expiry, unix seconds. A `once` session dies on first use, and
+    /// unused at this deadline.
     pub expires_at: Option<u64>,
 }
 
 impl Session {
-    /// Create a session with a fresh id; `expires_at` follows the scope.
+    /// Create a session with a fresh id; `expires_at` follows the scope:
+    /// a timed session lasts its seconds, a once session waits
+    /// [`ONCE_SESSION_SECS`] for its use.
     pub fn new(vault: impl Into<String>, grant: Grant, scope: Scope, now: u64) -> Self {
         let expires_at = match scope {
-            Scope::Once => None,
-            Scope::Timed { seconds } => Some(now + seconds as u64),
+            Scope::Once => Some(now.saturating_add(ONCE_SESSION_SECS)),
+            Scope::Timed { seconds } => Some(now.saturating_add(seconds as u64)),
         };
         Self {
             id: uuid::Uuid::new_v4().to_string(),
@@ -204,6 +221,13 @@ impl Session {
             created_at: now,
             expires_at,
         }
+    }
+
+    /// The same session, ending at `deadline` (unix seconds) when that is
+    /// earlier than its own expiry.
+    pub fn ending_by(mut self, deadline: u64) -> Self {
+        self.expires_at = Some(self.expires_at.map_or(deadline, |exp| exp.min(deadline)));
+        self
     }
 
     /// Whether the session is past its expiry at `now`.
@@ -247,9 +271,8 @@ mod tests {
         assert!(!s.expired(500));
     }
 
-    #[test]
-    fn once_sessions_have_no_time_expiry() {
-        let s = Session::new(
+    fn once_reveal(now: u64) -> Session {
+        Session::new(
             "work",
             Grant::Reveal {
                 id: "11111111-1111-1111-1111-111111111111".into(),
@@ -257,10 +280,42 @@ mod tests {
                 field: "password".into(),
             },
             Scope::Once,
+            now,
+        )
+    }
+
+    #[test]
+    fn once_sessions_wait_for_their_use_until_a_deadline() {
+        let s = once_reveal(1_000);
+        assert_eq!(s.expires_at, Some(1_000 + ONCE_SESSION_SECS));
+        assert!(!s.expired(1_000 + ONCE_SESSION_SECS - 1));
+        assert!(s.expired(1_000 + ONCE_SESSION_SECS), "expiry is inclusive");
+        assert_eq!(s.info().expires_at, Some(1_000 + ONCE_SESSION_SECS));
+    }
+
+    #[test]
+    fn the_once_window_is_the_approval_protocols_redemption_window() {
+        let policy = passlane_approval::policy::Policy::default();
+        assert_eq!(
+            ONCE_SESSION_SECS,
+            policy.redemption_deadline(0, policy.max_ttl_secs)
+        );
+    }
+
+    #[test]
+    fn a_session_can_be_given_an_earlier_end_and_never_a_later_one() {
+        let s = once_reveal(1_000).ending_by(1_060);
+        assert_eq!(s.expires_at, Some(1_060));
+        assert!(s.expired(1_060));
+        let s = once_reveal(1_000).ending_by(u64::MAX);
+        assert_eq!(s.expires_at, Some(1_000 + ONCE_SESSION_SECS));
+        let timed = Session::new(
+            "work",
+            Grant::Unlock(KeyMaterial::new("pw")),
+            Scope::Timed { seconds: 60 },
             1_000,
         );
-        assert_eq!(s.expires_at, None);
-        assert!(!s.expired(10_000_000), "once dies on use, not on time");
+        assert_eq!(timed.ending_by(1_030).expires_at, Some(1_030));
     }
 
     #[test]
@@ -310,6 +365,12 @@ mod tests {
         // version is not an answer for the current one.
         assert!(g.challenge_response_for(&"ac".repeat(32)).is_none());
         assert!(g.challenge_response_for("").is_none());
+        assert!(g.answers_another_challenge(&"ac".repeat(32)));
+        assert!(!g.answers_another_challenge(&"ab".repeat(32)));
+        assert!(
+            !Grant::Unlock(KeyMaterial::new("pw")).answers_another_challenge(&"ab".repeat(32)),
+            "an unlock grant answers no challenge of its own"
+        );
         // Other grant kinds hold no answer.
         assert!(
             Grant::Unlock(KeyMaterial::new("pw"))
