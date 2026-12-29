@@ -83,4 +83,13 @@ pub trait Vault: PasswordVault + PaymentVault + NoteVault + TotpVault {
     /// there is deliberately no delete that runs a search of its own
     /// (passlane#151).
     fn delete_entries(&mut self, ids: &[Uuid]) -> Result<usize, Error>;
+
+    /// Open the vault's file again and take what it holds now, with the
+    /// key the vault was opened with. For a save that was refused because
+    /// another writer changed the file since it was read
+    /// ([`crate::vault::keepass_vault::is_changed_elsewhere`]): after this
+    /// the change can be made to what the file holds now. What was changed
+    /// in memory and not saved is dropped; when the file cannot be opened,
+    /// the vault in memory stays as it was.
+    fn reload(&mut self) -> Result<(), Error>;
 }

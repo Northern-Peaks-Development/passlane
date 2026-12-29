@@ -1,5 +1,6 @@
 use clap::ArgMatches;
 
+use crate::actions::saving::{self, SaveSources};
 use crate::agent::{self, RevealContext};
 use crate::completion_cache;
 use crate::ui::output::{
@@ -29,6 +30,170 @@ fn gate_edit(
     )
 }
 
+/// An entry `edit` changes: how it is found again in a vault that was
+/// opened a second time, and how its edit is saved.
+trait Editable: Clone + serde::Serialize {
+    /// The entry with this entry's id, as `vault` holds it now.
+    fn stored(&self, vault: &dyn Vault) -> Option<Self>;
+    /// Save this entry over the one with its id.
+    fn update(&self, vault: &mut Box<dyn Vault>) -> Result<(), Error>;
+    /// What the entry is called in a message.
+    fn shown_as(&self) -> &str;
+}
+
+impl Editable for Credential {
+    fn stored(&self, vault: &dyn Vault) -> Option<Self> {
+        let mut all = vault.grep(None);
+        let index = all.iter().position(|c| c.uuid() == self.uuid())?;
+        Some(all.swap_remove(index))
+    }
+
+    fn update(&self, vault: &mut Box<dyn Vault>) -> Result<(), Error> {
+        vault.update_credential(self.clone())
+    }
+
+    fn shown_as(&self) -> &str {
+        self.title()
+    }
+}
+
+impl Editable for PaymentCard {
+    fn stored(&self, vault: &dyn Vault) -> Option<Self> {
+        let mut all = vault.find_payments();
+        let index = all.iter().position(|c| c.id() == self.id())?;
+        Some(all.swap_remove(index))
+    }
+
+    fn update(&self, vault: &mut Box<dyn Vault>) -> Result<(), Error> {
+        vault.update_payment(self.clone())
+    }
+
+    fn shown_as(&self) -> &str {
+        self.name()
+    }
+}
+
+impl Editable for Note {
+    fn stored(&self, vault: &dyn Vault) -> Option<Self> {
+        let mut all = vault.find_notes();
+        let index = all.iter().position(|n| n.id() == self.id())?;
+        Some(all.swap_remove(index))
+    }
+
+    fn update(&self, vault: &mut Box<dyn Vault>) -> Result<(), Error> {
+        vault.update_note(self.clone())
+    }
+
+    fn shown_as(&self) -> &str {
+        self.title()
+    }
+}
+
+impl Editable for Totp {
+    fn stored(&self, vault: &dyn Vault) -> Option<Self> {
+        let mut all = vault.find_totp(None);
+        let index = all.iter().position(|t| t.id() == self.id())?;
+        Some(all.swap_remove(index))
+    }
+
+    fn update(&self, vault: &mut Box<dyn Vault>) -> Result<(), Error> {
+        vault.update_totp(self.clone())
+    }
+
+    fn shown_as(&self) -> &str {
+        self.label()
+    }
+}
+
+/// The error a declined retry, or a declined replacement, ends the
+/// command with.
+const NOT_SAVED: &str = "The edit was not saved.";
+
+/// The notice before the vault is opened a second time.
+const VAULT_CHANGED: &str = "The vault's file changed while the entry was edited. Opening it again \
+                             to make the edit to what it holds now.";
+
+/// What the save of an edit asks of the world. The tests inject each one.
+struct EditSources<'a> {
+    save: SaveSources<'a>,
+    /// Asked when the entry itself was changed elsewhere while it was
+    /// edited, with the entry's name: whether the edit replaces that
+    /// version.
+    replace: &'a dyn Fn(&str) -> bool,
+}
+
+/// Whether two entries hold the same in every field, the secret ones
+/// included. The modification time is left out: an entry that has none
+/// in the file is read with the time of the read.
+fn same<T: serde::Serialize>(a: &T, b: &T) -> bool {
+    let fields = |entry: &T| {
+        let mut value = serde_json::to_value(entry).ok()?;
+        value.as_object_mut()?.remove("last_modified");
+        Some(value)
+    };
+    match (fields(a), fields(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Save `updated`, the edit of the entry `shown` in the prompts
+/// (passlane#190). A save that fails can be tried again, and the edit is
+/// kept until then. When the vault's file was changed by another writer
+/// since the unlock, the vault is opened again and the edit is made to
+/// what it holds now ([`saving::save_with`]) — but the prompts showed the
+/// older copy of the entry, so the edit is made without a question only
+/// when the entry itself is still what was shown. An entry that was
+/// changed elsewhere too is replaced only when `sources.replace` says so,
+/// and one that was deleted elsewhere ends the command.
+fn save_edit<T: Editable>(
+    vault: &mut Box<dyn Vault>,
+    shown: &T,
+    updated: &T,
+    sources: &EditSources,
+) -> Result<(), Error> {
+    saving::save_with(
+        vault,
+        &sources.save,
+        &|vault| match shown.stored(vault) {
+            None => Err(Error::new(&format!(
+                "'{}' was deleted from the vault while it was edited. {NOT_SAVED}",
+                shown.shown_as()
+            ))),
+            Some(now) if same(&now, shown) => Ok(()),
+            Some(_) if (sources.replace)(shown.shown_as()) => Ok(()),
+            Some(_) => Err(Error::new(NOT_SAVED)),
+        },
+        &|vault| {
+            println!("Saving...");
+            updated.update(vault)
+        },
+    )
+}
+
+/// [`save_edit`] at the real terminal.
+fn save_edit_at_terminal<T: Editable>(
+    vault: &mut Box<dyn Vault>,
+    shown: &T,
+    updated: &T,
+) -> Result<Option<String>, Error> {
+    save_edit(
+        vault,
+        shown,
+        updated,
+        &EditSources {
+            save: SaveSources {
+                changed: &|| eprintln!("{VAULT_CHANGED}"),
+                retry: &|error| saving::ask_to_save_again(error, NOT_SAVED),
+            },
+            replace: &|name| {
+                ui::cancel::noting(NOT_SAVED, || ui::input::ask_replace_changed_entry(name))
+            },
+        },
+    )?;
+    Ok(Some("Saved".to_string()))
+}
+
 struct EditCredentialsTemplate<'a> {
     vault: &'a mut Box<dyn Vault>,
 }
@@ -45,9 +210,7 @@ impl<'a> EditCredentialsTemplate<'a> {
             "password",
         )?;
         let updated = ui::input::ask_modified_credential(credential);
-        println!("Saving...");
-        self.vault.update_credential(updated)?;
-        Ok(Some("Saved".to_string()))
+        save_edit_at_terminal(self.vault, credential, &updated)
     }
 }
 
@@ -102,9 +265,7 @@ impl<'a> EditNoteTemplate<'a> {
             "content",
         )?;
         let updated = ui::input::ask_modified_note(note);
-        println!("Saving...");
-        self.vault.update_note(updated)?;
-        Ok(Some("Saved".to_string()))
+        save_edit_at_terminal(self.vault, note, &updated)
     }
 }
 
@@ -151,9 +312,7 @@ impl<'a> EditPaymentTemplate<'a> {
             "number",
         )?;
         let updated = ui::input::ask_modified_payment_info(card);
-        println!("Saving...");
-        self.vault.update_payment(updated)?;
-        Ok(Some("Saved".to_string()))
+        save_edit_at_terminal(self.vault, card, &updated)
     }
 }
 
@@ -201,9 +360,7 @@ impl<'a> EditTotpTemplate<'a> {
             "secret",
         )?;
         let updated = ui::input::ask_modified_totp(totp);
-        println!("Saving...");
-        self.vault.update_totp(updated)?;
-        Ok(Some("Saved".to_string()))
+        save_edit_at_terminal(self.vault, totp, &updated)
     }
 }
 
@@ -285,5 +442,337 @@ impl UnlockingAction for EditAction {
             completion_cache::update_cache(vault);
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use keepass_ng::ChallengeResponseKeyError;
+    use passlane_core::challenge::ChallengeFactor;
+    use passlane_core::vault::keepass_vault::KeepassVault;
+    use passlane_core::vault::vault_trait::PasswordVault;
+    use std::cell::RefCell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const PASSWORD: &str = "edit-test-password";
+
+    /// A scratch vault with the credential `github.com` in it, and a
+    /// factor that can be unplugged: while it is, a save fails.
+    struct Scratch {
+        _dir: tempfile::TempDir,
+        path: String,
+        connected: Arc<AtomicBool>,
+        factor: ChallengeFactor,
+    }
+
+    impl Scratch {
+        fn new() -> Scratch {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("edit.kdbx").to_str().unwrap().to_string();
+            let connected = Arc::new(AtomicBool::new(true));
+            let factor = {
+                let connected = Arc::clone(&connected);
+                ChallengeFactor::External {
+                    responder: Arc::new(move |_: &[u8]| {
+                        if connected.load(Ordering::SeqCst) {
+                            Ok(vec![7; 20])
+                        } else {
+                            Err(ChallengeResponseKeyError::External(
+                                "The key is not connected.".to_string(),
+                            ))
+                        }
+                    }),
+                }
+            };
+            let mut vault =
+                KeepassVault::new_with_challenge_factor(&path, PASSWORD, None, Some(&factor))
+                    .unwrap();
+            vault
+                .save_one_credential(Credential::new(
+                    None,
+                    "first-password",
+                    "github.com",
+                    "alice",
+                    None,
+                    None,
+                ))
+                .unwrap();
+            Scratch {
+                _dir: dir,
+                path,
+                connected,
+                factor,
+            }
+        }
+
+        fn open(&self) -> Box<dyn Vault> {
+            Box::new(
+                KeepassVault::open_with_challenge_factor(
+                    PASSWORD,
+                    &self.path,
+                    None,
+                    Some(&self.factor),
+                )
+                .unwrap(),
+            )
+        }
+
+        /// The stored credential with `title`.
+        fn stored(&self, title: &str) -> Option<Credential> {
+            self.open()
+                .grep(None)
+                .into_iter()
+                .find(|c| c.title() == title)
+        }
+    }
+
+    /// `credential` with another password: what the edit prompts return.
+    fn with_password(credential: &Credential, password: &str) -> Credential {
+        Credential::new(
+            Some(credential.uuid()),
+            password,
+            credential.title(),
+            credential.username(),
+            None,
+            None,
+        )
+    }
+
+    /// Save `updated` over `shown` with every source recorded in the
+    /// order it was used. `retry` answers a failed save, `replace` the
+    /// question about an entry that was changed elsewhere.
+    fn run(
+        vault: &mut Box<dyn Vault>,
+        shown: &Credential,
+        updated: &Credential,
+        retry: &dyn Fn(Error) -> Result<(), Error>,
+        replace: Option<bool>,
+    ) -> (Result<(), Error>, Vec<&'static str>) {
+        let used = RefCell::new(Vec::new());
+        let result = save_edit(
+            vault,
+            shown,
+            updated,
+            &EditSources {
+                save: SaveSources {
+                    changed: &|| used.borrow_mut().push("changed"),
+                    retry: &|error| {
+                        used.borrow_mut().push("retry");
+                        retry(error)
+                    },
+                },
+                replace: &|name| {
+                    assert_eq!(name, "github.com");
+                    used.borrow_mut().push("replace");
+                    replace.expect("the replacement is not asked here")
+                },
+            },
+        );
+        (result, used.into_inner())
+    }
+
+    fn no_retry(error: Error) -> Result<(), Error> {
+        panic!("no save should fail here: {}", error.message)
+    }
+
+    #[test]
+    fn a_failed_save_of_an_edit_is_tried_again_with_what_was_typed() {
+        let scratch = Scratch::new();
+        let mut vault = scratch.open();
+        let shown = vault.grep(None).remove(0);
+        let updated = with_password(&shown, "second-password");
+
+        // The key is gone for the save, and back for the second try.
+        scratch.connected.store(false, Ordering::SeqCst);
+        let (result, used) = run(
+            &mut vault,
+            &shown,
+            &updated,
+            &|error| {
+                assert_eq!(error.message, "The key is not connected.");
+                scratch.connected.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            None,
+        );
+        assert!(result.is_ok());
+        assert_eq!(used, ["retry"]);
+        assert_eq!(
+            scratch.stored("github.com").unwrap().password(),
+            "second-password"
+        );
+    }
+
+    #[test]
+    fn a_failed_save_that_is_not_tried_again_ends_the_edit_with_nothing_saved() {
+        let scratch = Scratch::new();
+        let mut vault = scratch.open();
+        let shown = vault.grep(None).remove(0);
+        scratch.connected.store(false, Ordering::SeqCst);
+        let (result, used) = run(
+            &mut vault,
+            &shown,
+            &with_password(&shown, "second-password"),
+            &|_| Err(Error::new(NOT_SAVED)),
+            None,
+        );
+        assert_eq!(result.unwrap_err().message, "The edit was not saved.");
+        assert_eq!(used, ["retry"]);
+        scratch.connected.store(true, Ordering::SeqCst);
+        assert_eq!(
+            scratch.stored("github.com").unwrap().password(),
+            "first-password"
+        );
+    }
+
+    #[test]
+    fn an_edit_is_made_to_a_vault_that_another_writer_changed_meanwhile() {
+        let scratch = Scratch::new();
+        let mut vault = scratch.open();
+        let shown = vault.grep(None).remove(0);
+        // Another command adds an entry while this one is edited.
+        scratch
+            .open()
+            .save_one_credential(Credential::new(
+                None,
+                "other",
+                "gitlab.com",
+                "bob",
+                None,
+                None,
+            ))
+            .unwrap();
+
+        let (result, used) = run(
+            &mut vault,
+            &shown,
+            &with_password(&shown, "second-password"),
+            &no_retry,
+            None,
+        );
+        assert!(result.is_ok());
+        // The entry itself is as it was shown: nothing is asked.
+        assert_eq!(used, ["changed"]);
+        assert_eq!(
+            scratch.stored("github.com").unwrap().password(),
+            "second-password"
+        );
+        assert!(scratch.stored("gitlab.com").is_some());
+    }
+
+    #[test]
+    fn an_entry_that_was_changed_elsewhere_is_replaced_only_on_a_yes() {
+        for (answer, password) in [(false, "changed-elsewhere"), (true, "second-password")] {
+            let scratch = Scratch::new();
+            let mut vault = scratch.open();
+            let shown = vault.grep(None).remove(0);
+            // Another command changes the same entry meanwhile.
+            scratch
+                .open()
+                .update_credential(with_password(&shown, "changed-elsewhere"))
+                .unwrap();
+
+            let (result, used) = run(
+                &mut vault,
+                &shown,
+                &with_password(&shown, "second-password"),
+                &no_retry,
+                Some(answer),
+            );
+            assert_eq!(used, ["changed", "replace"]);
+            match answer {
+                true => assert!(result.is_ok()),
+                false => assert_eq!(result.unwrap_err().message, "The edit was not saved."),
+            }
+            assert_eq!(scratch.stored("github.com").unwrap().password(), password);
+        }
+    }
+
+    #[test]
+    fn an_entry_that_was_deleted_elsewhere_ends_the_edit() {
+        let scratch = Scratch::new();
+        let mut vault = scratch.open();
+        let shown = vault.grep(None).remove(0);
+        scratch.open().delete_credentials(shown.uuid()).unwrap();
+
+        let (result, used) = run(
+            &mut vault,
+            &shown,
+            &with_password(&shown, "second-password"),
+            &no_retry,
+            None,
+        );
+        assert_eq!(
+            result.unwrap_err().message,
+            "'github.com' was deleted from the vault while it was edited. The edit was not saved."
+        );
+        assert_eq!(used, ["changed"]);
+        assert!(scratch.stored("github.com").is_none());
+    }
+
+    #[test]
+    fn every_entry_type_is_found_again_by_its_id() {
+        let scratch = Scratch::new();
+        let mut vault = scratch.open();
+        vault
+            .save_payment(PaymentCard::new(
+                None,
+                "Visa",
+                "Test User",
+                "4111111111111111",
+                "123",
+                passlane_core::vault::entities::Expiry {
+                    month: 12,
+                    year: 2030,
+                },
+                None,
+                None,
+                None,
+            ))
+            .unwrap();
+        vault
+            .save_note(&Note::new(None, "A note", "its content", None))
+            .unwrap();
+        vault
+            .save_totp(&Totp::new(
+                None,
+                "otpauth://totp/GitHub:alice?secret=JBSWY3DPEHPK3PXP&issuer=GitHub",
+                "GitHub:alice",
+                "GitHub",
+                "JBSWY3DPEHPK3PXP",
+                "SHA1",
+                30,
+                6,
+                None,
+            ))
+            .unwrap();
+        let reopened = scratch.open();
+        let vault: &dyn Vault = reopened.as_ref();
+
+        let credential = vault.grep(None).remove(0);
+        let card = vault.find_payments().remove(0);
+        let note = vault.find_notes().remove(0);
+        let totp = vault.find_totp(None).remove(0);
+        // What was read is what is found again, field for field.
+        assert!(same(&credential.stored(vault).unwrap(), &credential));
+        assert!(same(&card.stored(vault).unwrap(), &card));
+        assert!(same(&note.stored(vault).unwrap(), &note));
+        assert!(same(&totp.stored(vault).unwrap(), &totp));
+        assert_eq!(
+            (
+                credential.shown_as(),
+                card.shown_as(),
+                note.shown_as(),
+                totp.shown_as()
+            ),
+            ("github.com", "Visa", "A note", "GitHub:alice")
+        );
+        // An entry with another id is not there, and one that differs
+        // in a field is not the same.
+        let unknown = Credential::new(None, "pw", "github.com", "alice", None, None);
+        assert!(unknown.stored(vault).is_none());
+        assert!(!same(&with_password(&credential, "other"), &credential));
     }
 }

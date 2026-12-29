@@ -110,6 +110,7 @@ src/                     # The passlane CLI package
 │   ├── import.rs       # Import from CSV
 │   ├── init.rs         # First-time setup (creates the first vault)
 │   ├── lock.rs         # Lock vaults (remove from keychain)
+│   ├── saving.rs       # The save of add and edit: retry a failed save, reopen a vault that changed
 │   ├── show.rs         # Display entries
 │   ├── unlock.rs       # Unlock vaults (store in keychain)
 │   └── vault.rs        # Manage vaults: list/add/use/remove/rename/info
@@ -157,6 +158,14 @@ A vault's composite key can include a challenge-response factor (HMAC-SHA1 over 
 Both map onto keepass-ng's `ChallengeResponseKey` and protect one vault format, so a vault enrolled with a virtual key opens with a `LocalChallenge` and vice versa. A **new** virtual key is always a 20-byte key in hex: `from_secret_hex` validates it, and so do `new_with_challenge_factor` and `update_challenge_factor` — keepass-ng alone would accept any hex string, an empty one included. Opening is never stricter than the file format: a vault that another tool protected with a secret of another length still opens and re-saves, and `from_existing_secret_hex` builds the factor for it (`hwkey remove --secret` tries it with a note when the secret is not 40 characters). `KeepassVault::open_with_challenge_factor`, `new_with_challenge_factor` and `update_challenge_factor` take the factor (and re-challenge it on every save); `open`, `new` and `update_challenge_response` still accept keepass-ng's own key type. Only a YubiKey gets the "Touch your hardware key" notice. A YubiKey that is not connected is reported by `passlane_core::hwkey` alone: `enrolled_key_factor(vault, config)` resolves a vault's enrolled key and fails with `key_lookup_error`'s message, which names the vault, the recorded serial and slot and the recovery route; use it (not `ChallengeFactor::yubikey`) wherever the vault is known, so that the USB library's own `Device not found` is never printed. The vault registry (`vaults.json`) records physical keys only (`hwkey: {slot, serial}`) and never a secret.
 
 Never match keepass-ng's `ChallengeResponseKey` in `passlane-core` without a wildcard fallback arm: its YubiKey variant exists whenever *any* crate in the build enables keepass-ng's USB feature, which need not be core's `usb`, so an exhaustive match with a cfg-gated arm does not compile in that combination (see `ChallengeFactor::try_from`; CI builds it).
+
+### Saving
+
+A save replaces the whole vault file, so `KeepassVault` (passlane#190) replaces it only while it still holds what was read: it keeps a SHA-256 digest of the bytes it was opened from (or last wrote) and compares the file with it before the factor is challenged and again immediately before the rename, with the vault's lock file held (`.<file name>.lock` next to the vault; `std::fs::File::try_lock`, no dependency). A file that changed gives the error `is_changed_elsewhere` recognises, and nothing is written; a file that cannot be read fails the save too. Never write a vault file around `KeepassVault` (a copy, a rename over it) while a handle is open, and in tests give each writer its own handle: the second handle's save is refused until it calls `reload`.
+
+- The keyfile is read once, at the open or the creation, and kept as bytes: no save reads its path again, so only `change_master_password` and `update_challenge_factor` change the composite key. A test that needs a failing save uses an `External` factor that can be switched off, not a keyfile that is moved away.
+- A failed save leaves the vault in memory as its file is for added and edited entries (`save_*` take the new entries out again, `update_*` put the entry back), so the call can be repeated. A failed delete does not; its caller ends or reloads.
+- In the CLI, `actions/saving.rs` (`save_with`) is the save of a command that asked for something first: it retries a failed save (`Try to save again?`) and, on a changed vault, calls `Vault::reload` and makes the change to what the file holds now. `add` and `edit` use it; every other command ends with core's message.
 
 ### Configuration Files
 

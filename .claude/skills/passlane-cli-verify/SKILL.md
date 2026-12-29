@@ -142,9 +142,24 @@ Rules:
   number → holder → month → year → cvv → address, and a credential asks `Enter password
   to save` → title → URL → username → note → `Configure advanced fields` (y/N).
 - **A save that fails after the fields:** the error, then `Try to save again? (Y/n)`.
-  To get there at a pty, give the vault a keyfile and move the keyfile away once the
-  vault is open (expect's `exec mv` at the first field prompt); move it back before
-  answering `y`. `n` ends with `The entry was not saved.` and exit code 1.
+  To get there at a pty, move the vault's file away once the vault is open (expect's
+  `exec mv` at the first field prompt): the save fails with `Failed to read vault file
+  ... nothing was saved.`; move it back before answering `y`. `n` ends with `The entry
+  was not saved.` (`The edit was not saved.` in `edit`) and exit code 1. A keyfile that
+  is moved away no longer fails a save: it is read once, at the unlock (passlane#190).
+- **Two processes on one vault (passlane#190):** hold one command at a prompt and let a
+  second one write (a `csv` import or an `edit` run from the shell, or expect's `exec`
+  of a second expect script at the first field prompt). `add` and `edit` then print
+  `The vault's file changed while the entry was typed.` / `... was edited. Opening it
+  again ...` and save; an `edit` of an entry the other process changed too asks
+  `'<title>' was also changed elsewhere. Save your edit over it? (y/N)` (match `also
+  changed elsewhere`: at 80 columns a long question wraps, and a pattern that spans the
+  wrap never matches); `delete` and every other command end with `The vault's file was
+  changed after it was opened, ...` and exit code 1. The prompts of `edit` for a
+  credential: title → URL → username → `Do you want to change the password?` (a select,
+  Enter is `y`) → `Enter new password` → `Confirmation:` → note → `Configure advanced
+  fields`. `delete <pattern>` asks for a row only when several entries match. Each
+  vault gets an empty `.<file name>.lock` beside it at its first save.
 - **Payment cards and notes from a file:** `$P --vault $NAME csv -p cards.csv` (columns
   `name`, `number`, `expiry` as `MM/YYYY`; optionally `name_on_card`, `cvv`, `color`,
   `billing_street`, `billing_zip`, `billing_city`, `billing_state`, `billing_country`) and

@@ -615,6 +615,19 @@ pub fn ask_save_again() -> bool {
         .or_cancel()
 }
 
+/// The question of an edit whose entry was changed by another writer
+/// while it was edited: the prompts showed the older version. No is the
+/// default.
+pub fn ask_replace_changed_entry(name: &str) -> bool {
+    Confirm::new(&format!(
+        "'{name}' was also changed elsewhere. Save your edit over it?"
+    ))
+    .with_default(false)
+    .with_help_message("No keeps the entry as it is in the vault now; your edit is not saved.")
+    .prompt()
+    .or_cancel()
+}
+
 fn ask_address() -> Address {
     println!("Enter billing address");
     let street = ask("Enter street address");

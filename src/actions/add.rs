@@ -1,7 +1,7 @@
-use crate::actions::{ItemType, UnlockingAction, at_a_terminal, copy_to_clipboard_timed, unlock};
+use crate::actions::saving::{self, SaveSources};
+use crate::actions::{ItemType, UnlockingAction, copy_to_clipboard_timed, unlock};
 use crate::completion_cache;
 use crate::ui;
-use crate::ui::style::{self, Stream};
 use arboard::Clipboard;
 use clap::ArgMatches;
 use passlane_core::generator;
@@ -42,9 +42,6 @@ impl NewEntry {
 struct AddSources<'a> {
     /// The password in the clipboard, checked (`--clipboard`).
     clipboard: &'a dyn Fn() -> Result<String, Error>,
-    /// What the vault's file holds right now: a digest of its bytes, or
-    /// `None` when it cannot be read. See [`AddAction::add_with`].
-    fingerprint: &'a dyn Fn() -> Option<Vec<u8>>,
     /// Opens the vault: the unlock chain.
     open: &'a dyn Fn() -> Result<Box<dyn Vault>, Error>,
     /// Says that the vault's file changed and is opened again.
@@ -67,57 +64,9 @@ struct AddSources<'a> {
 /// was shown above the question.
 const NOT_SAVED: &str = "The entry was not saved.";
 
-/// What happens after a save failed with `error`. At a terminal the error
-/// is shown and `ask` offers another try: the typed entry is still in
-/// memory, and a hardware key can be connected or the phone picked up
-/// before answering. Without a terminal nobody can answer, and the
-/// command ends with the save's error as it is.
-fn retry_decision(
-    interactive: bool,
-    error: Error,
-    show: impl FnOnce(&Error),
-    ask: impl FnOnce() -> bool,
-) -> Result<(), Error> {
-    if !interactive {
-        return Err(error);
-    }
-    show(&error);
-    if ask() {
-        Ok(())
-    } else {
-        Err(Error::new(NOT_SAVED))
-    }
-}
-
 /// The notice before the vault is opened a second time.
 const VAULT_CHANGED: &str = "The vault's file changed while the entry was typed. Opening it again \
                              to add the entry to what it holds now.";
-
-/// The error of a save that could not compare the vault's file with what
-/// it held when the vault was opened.
-const VAULT_UNREADABLE: &str = "The vault's file could not be read to check that it is unchanged since \
-                                it was opened. Nothing was saved.";
-
-/// The digest of the current vault's file.
-fn vault_file_fingerprint() -> Option<Vec<u8>> {
-    use sha2::{Digest, Sha256};
-    let config = crate::vault_registry::current().ok()?;
-    let bytes = std::fs::read(&config.path).ok()?;
-    Some(Sha256::digest(&bytes).to_vec())
-}
-
-/// [`retry_decision`] at the real terminal.
-fn ask_to_save_again(error: Error) -> Result<(), Error> {
-    retry_decision(
-        at_a_terminal(),
-        error,
-        |error| eprintln!("{}", style::error(Stream::Stderr, &error.message)),
-        // Esc or Ctrl+C at the question ends the command as at any
-        // prompt (`Cancelled.`, and exit code 130 for Ctrl+C), with the
-        // line that says the entry was not saved under it.
-        || ui::cancel::noting(NOT_SAVED, ui::input::ask_save_again),
-    )
-}
 
 fn password_from_clipboard() -> Result<String, Error> {
     let mut ctx =
@@ -148,13 +97,13 @@ impl AddAction {
     /// and a clipboard that holds no valid password needs no vault.
     ///
     /// The vault is now open for as long as the fields take to type, and
-    /// a save writes the whole file. So the file is compared with what it
-    /// held when the vault was opened before every save: when another
-    /// passlane command, another KeePass client or a file sync changed it
-    /// meanwhile, the vault is opened again and the entry is added to
-    /// that, instead of replacing the file with the older copy. A second
-    /// open that fails is a failed save: it can be tried again, and the
-    /// typed entry is kept.
+    /// a save writes the whole file. The vault refuses a save when its
+    /// file no longer holds what was read at the unlock (passlane#190):
+    /// when another passlane command, another KeePass client or a file
+    /// sync changed it meanwhile, the vault is opened again and the entry
+    /// is added to that ([`saving::save_with`]). A second open that fails
+    /// is a failed save: it can be tried again, and the typed entry is
+    /// kept.
     ///
     /// Returns the vault and the saved entry.
     fn add_with(&self, sources: &AddSources) -> Result<(Box<dyn Vault>, NewEntry), Error> {
@@ -165,9 +114,6 @@ impl AddAction {
         } else {
             None
         };
-        // Taken before the open, here and below: a change during the open
-        // itself is then found at the next comparison.
-        let mut opened_from = (sources.fingerprint)();
         let mut vault = (sources.open)()?;
         let entry = match self.item_type {
             ItemType::Credential => {
@@ -182,34 +128,22 @@ impl AddAction {
             ItemType::Note => NewEntry::Note((sources.note)()),
             ItemType::Totp => NewEntry::Totp((sources.totp)()),
         };
-        loop {
-            if !is_credential {
-                println!("Saving...");
-            }
-            let saved = (|| {
-                loop {
-                    // A file that cannot be read is not a file that is
-                    // unchanged: the save waits until it can be compared.
-                    let Some(now) = (sources.fingerprint)() else {
-                        return Err(Error::new(VAULT_UNREADABLE));
-                    };
-                    let now = Some(now);
-                    if now == opened_from {
-                        break;
-                    }
-                    (sources.changed)();
-                    vault = (sources.open)()?;
-                    // Only now: after an open that failed, the vault
-                    // in memory is still the older copy.
-                    opened_from = now;
+        saving::save_with(
+            &mut vault,
+            &SaveSources {
+                changed: sources.changed,
+                retry: sources.retry,
+            },
+            // An entry that is new can be added to whatever the file holds.
+            &|_| Ok(()),
+            &|vault| {
+                if !is_credential {
+                    println!("Saving...");
                 }
-                entry.save_to(&mut vault)
-            })();
-            match saved {
-                Ok(()) => return Ok((vault, entry)),
-                Err(error) => (sources.retry)(error)?,
-            }
-        }
+                entry.save_to(vault)
+            },
+        )?;
+        Ok((vault, entry))
     }
 
     /// [`Self::add_with`] at the real terminal, with the vault opened by
@@ -220,7 +154,6 @@ impl AddAction {
     ) -> Result<Option<String>, Error> {
         let sources = AddSources {
             clipboard: &password_from_clipboard,
-            fingerprint: &vault_file_fingerprint,
             open,
             changed: &|| eprintln!("{VAULT_CHANGED}"),
             generate: &generator::generate,
@@ -229,7 +162,7 @@ impl AddAction {
             payment: &ui::input::ask_payment_info,
             note: &ui::input::ask_note_info,
             totp: &ui::input::ask_totp_info,
-            retry: &ask_to_save_again,
+            retry: &|error| saving::ask_to_save_again(error, NOT_SAVED),
         };
         let (vault, entry) = self.add_with(&sources)?;
         Ok(Some(match entry {
@@ -259,56 +192,83 @@ impl UnlockingAction for AddAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use keepass_ng::ChallengeResponseKeyError;
+    use passlane_core::challenge::ChallengeFactor;
     use passlane_core::vault::entities::Expiry;
     use passlane_core::vault::keepass_vault::KeepassVault;
+    use passlane_core::vault::vault_trait::PasswordVault;
     use std::cell::{Cell, RefCell};
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     const PASSWORD: &str = "add-test-password";
-    const KEYFILE: &[u8] = b"passlane add test keyfile";
 
-    /// A scratch vault with a keyfile. Taking the keyfile away after the
-    /// vault is open makes the next save fail, the way a hardware key
-    /// that was unplugged before its touch does; putting it back lets the
-    /// save go through.
+    /// A scratch vault with a challenge-response factor that can be
+    /// unplugged: while it is, a save fails the way a hardware key that
+    /// is not there for its touch makes it fail; plugged in again, the
+    /// save goes through.
     struct Scratch {
         _dir: tempfile::TempDir,
         vault: PathBuf,
-        keyfile: PathBuf,
+        connected: Arc<AtomicBool>,
+        factor: ChallengeFactor,
     }
 
     impl Scratch {
         fn new() -> Scratch {
             let dir = tempfile::tempdir().unwrap();
             let vault = dir.path().join("add.kdbx");
-            let keyfile = dir.path().join("add.key");
-            std::fs::write(&keyfile, KEYFILE).unwrap();
-            KeepassVault::new(path_str(&vault), PASSWORD, Some(path_str(&keyfile)), None).unwrap();
+            let connected = Arc::new(AtomicBool::new(true));
+            let factor = {
+                let connected = Arc::clone(&connected);
+                ChallengeFactor::External {
+                    responder: Arc::new(move |_: &[u8]| {
+                        if connected.load(Ordering::SeqCst) {
+                            Ok(vec![7; 20])
+                        } else {
+                            Err(ChallengeResponseKeyError::External(
+                                "The key is not connected.".to_string(),
+                            ))
+                        }
+                    }),
+                }
+            };
+            KeepassVault::new_with_challenge_factor(
+                path_str(&vault),
+                PASSWORD,
+                None,
+                Some(&factor),
+            )
+            .unwrap();
             Scratch {
                 _dir: dir,
                 vault,
-                keyfile,
+                connected,
+                factor,
             }
         }
 
-        fn open(&self) -> Box<dyn Vault> {
-            Box::new(
-                KeepassVault::open(
-                    PASSWORD,
-                    path_str(&self.vault),
-                    Some(path_str(&self.keyfile).to_string()),
-                    None,
-                )
-                .unwrap(),
+        fn open_with(&self, password: &str) -> KeepassVault {
+            KeepassVault::open_with_challenge_factor(
+                password,
+                path_str(&self.vault),
+                None,
+                Some(&self.factor),
             )
+            .unwrap()
+        }
+
+        fn open(&self) -> Box<dyn Vault> {
+            Box::new(self.open_with(PASSWORD))
         }
 
         fn unplug(&self) {
-            std::fs::remove_file(&self.keyfile).unwrap();
+            self.connected.store(false, Ordering::SeqCst);
         }
 
         fn plug_in(&self) {
-            std::fs::write(&self.keyfile, KEYFILE).unwrap();
+            self.connected.store(true, Ordering::SeqCst);
         }
     }
 
@@ -363,18 +323,6 @@ mod tests {
         clipboard: Result<&'static str, &'static str>,
         retry: &dyn Fn(Error) -> Result<(), Error>,
     ) -> (Result<NewEntry, Error>, Vec<&'static str>) {
-        // A file that never changes.
-        run_watching(action, &|| Some(Vec::new()), open, clipboard, retry)
-    }
-
-    /// [`run`] with the vault file's fingerprint given by `fingerprint`.
-    fn run_watching(
-        action: &AddAction,
-        fingerprint: &dyn Fn() -> Option<Vec<u8>>,
-        open: &dyn Fn() -> Result<Box<dyn Vault>, Error>,
-        clipboard: Result<&'static str, &'static str>,
-        retry: &dyn Fn(Error) -> Result<(), Error>,
-    ) -> (Result<NewEntry, Error>, Vec<&'static str>) {
         let used = RefCell::new(Vec::new());
         let log = |what: &'static str| used.borrow_mut().push(what);
         let result = action.add_with(&AddSources {
@@ -382,7 +330,6 @@ mod tests {
                 log("clipboard");
                 clipboard.map(str::to_string).map_err(Error::new)
             },
-            fingerprint: &|| fingerprint(),
             open: &|| {
                 log("open");
                 open()
@@ -608,33 +555,25 @@ mod tests {
             .unwrap();
     }
 
-    fn file_digest(scratch: &Scratch) -> Option<Vec<u8>> {
-        std::fs::read(&scratch.vault).ok()
-    }
-
     #[test]
     fn a_vault_file_that_changed_during_the_prompts_is_opened_again_not_overwritten() {
         let scratch = Scratch::new();
-        let opens = Cell::new(0);
-        let (result, used) = run_watching(
+        let (result, used) = run(
             &action(ItemType::Credential),
-            &|| file_digest(&scratch),
             &|| {
                 let vault = scratch.open();
-                opens.set(opens.get() + 1);
                 // Once the vault is open for the add, another command
                 // saves an entry of its own.
-                if opens.get() == 1 {
-                    add_elsewhere(&scratch, "added-elsewhere");
-                }
+                add_elsewhere(&scratch, "added-elsewhere");
                 Ok(vault)
             },
             Ok("unused"),
             &no_retry,
         );
         assert!(result.is_ok());
-        // The fields were asked once; the second open came before the save.
-        assert_eq!(used, ["open", "password", "credential", "changed", "open"]);
+        // The fields were asked once, and the vault was unlocked once:
+        // it opens its file again itself.
+        assert_eq!(used, ["open", "password", "credential", "changed"]);
         let mut titles: Vec<String> = scratch
             .open()
             .grep(None)
@@ -648,108 +587,75 @@ mod tests {
     #[test]
     fn a_file_that_cannot_be_read_is_not_taken_for_unchanged() {
         let scratch = Scratch::new();
-        // The file cannot be read when the vault is opened (the open's
-        // own read got through) nor at the first save; meanwhile another
-        // command saved an entry. Once it can be read, the vault is
-        // opened again: the first copy in memory is never saved.
-        let reads = Cell::new(0);
-        let opens = Cell::new(0);
-        let (result, used) = run_watching(
+        // The file is away when the entry is saved (a sync client that
+        // is replacing it): nothing is written until it is back, and it
+        // then holds what another command saved meanwhile.
+        let away = scratch.vault.with_extension("away");
+        let (result, used) = run(
             &action(ItemType::Note),
             &|| {
-                reads.set(reads.get() + 1);
-                if reads.get() <= 2 {
-                    None
-                } else {
-                    file_digest(&scratch)
-                }
-            },
-            &|| {
-                opens.set(opens.get() + 1);
                 let vault = scratch.open();
-                if opens.get() == 1 {
-                    add_elsewhere(&scratch, "added-elsewhere");
-                }
+                add_elsewhere(&scratch, "added-elsewhere");
+                std::fs::rename(&scratch.vault, &away).unwrap();
                 Ok(vault)
             },
             Ok("unused"),
             &|error| {
-                assert_eq!(error.message, VAULT_UNREADABLE);
+                assert!(
+                    error.message.contains("nothing was saved"),
+                    "{}",
+                    error.message
+                );
+                assert!(!scratch.vault.exists(), "the save put a file there");
+                std::fs::rename(&away, &scratch.vault).unwrap();
                 Ok(())
             },
         );
         assert!(result.is_ok());
-        assert_eq!(used, ["open", "note", "retry", "changed", "open"]);
+        assert_eq!(used, ["open", "note", "retry", "changed"]);
         assert_eq!(stored(&scratch), (1, 0, 1, 0));
     }
 
     #[test]
     fn a_second_open_that_fails_can_be_tried_again_with_the_typed_entry() {
         let scratch = Scratch::new();
-        let opens = Cell::new(0);
-        let (result, used) = run_watching(
+        let (result, used) = run(
             &action(ItemType::Totp),
-            &|| file_digest(&scratch),
             &|| {
-                opens.set(opens.get() + 1);
-                match opens.get() {
-                    1 => {
-                        let vault = scratch.open();
-                        add_elsewhere(&scratch, "added-elsewhere");
-                        Ok(vault)
-                    }
-                    // The second open: say, a wrong master password.
-                    2 => Err(Error::new("Incorrect key")),
-                    _ => Ok(scratch.open()),
-                }
+                let vault = scratch.open();
+                // Another command adds an entry and changes the master
+                // password: the second open is refused.
+                let mut elsewhere = scratch.open_with(PASSWORD);
+                elsewhere
+                    .save_one_credential(Credential::new(
+                        None,
+                        "other-pw",
+                        "added-elsewhere",
+                        "bob",
+                        None,
+                        None,
+                    ))
+                    .unwrap();
+                elsewhere
+                    .change_master_password("changed-elsewhere".to_string())
+                    .unwrap();
+                Ok(vault)
             },
             Ok("unused"),
             &|error| {
                 assert_eq!(error.message, "Incorrect key");
+                // The password is changed back before the next try.
+                scratch
+                    .open_with("changed-elsewhere")
+                    .change_master_password(PASSWORD.to_string())
+                    .unwrap();
                 Ok(())
             },
         );
         assert!(result.is_ok());
         // After the open that failed the vault in memory is still the
         // older copy: the next try opens the file again before it saves.
-        assert_eq!(
-            used,
-            [
-                "open", "totp", "changed", "open", "retry", "changed", "open"
-            ]
-        );
+        assert_eq!(used, ["open", "totp", "changed", "retry", "changed"]);
         assert_eq!(stored(&scratch), (1, 0, 0, 1));
-    }
-
-    #[test]
-    fn another_try_is_offered_at_a_terminal_only() {
-        let failure = || Error::new("the key did not answer");
-
-        // Without a terminal: the save's own error, nothing shown or asked.
-        let result = retry_decision(
-            false,
-            failure(),
-            |_| panic!("nothing is shown"),
-            || panic!("nothing is asked"),
-        );
-        assert_eq!(result.unwrap_err().message, "the key did not answer");
-
-        // At a terminal the error is shown before the question.
-        let shown = RefCell::new(Vec::new());
-        let result = retry_decision(
-            true,
-            failure(),
-            |error| shown.borrow_mut().push(error.message.clone()),
-            || {
-                shown.borrow_mut().push("asked".to_string());
-                true
-            },
-        );
-        assert!(result.is_ok());
-        assert_eq!(*shown.borrow(), ["the key did not answer", "asked"]);
-
-        // Declined: the error was shown already, so it is not repeated.
-        let result = retry_decision(true, failure(), |_| {}, || false);
-        assert_eq!(result.unwrap_err().message, "The entry was not saved.");
     }
 }
