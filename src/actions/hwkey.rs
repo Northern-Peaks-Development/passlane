@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use clap::ArgMatches;
 use keepass_ng::ChallengeResponseKey;
+use passlane_core::challenge::ChallengeFactor;
 use passlane_core::hwkey::HwKeyConfig;
 use passlane_core::vault::keepass_vault::KeepassVault;
 
@@ -124,6 +125,48 @@ fn confirm_removal(vault: &str, enrolled: &Enrolled) -> bool {
         .or_cancel()
 }
 
+/// Everything `hwkey add` asks of the world, in the order
+/// [`enroll_hwkey`] uses it. The tests inject each one and check the
+/// order.
+struct HwkeyAddSources<'a> {
+    /// The serial number of the connected key. Asks nothing.
+    connected: &'a dyn Fn() -> Result<u32, Error>,
+    /// Opens the vault on the factors it has today: the unlock chain.
+    open: &'a dyn Fn() -> Result<KeepassVault, Error>,
+    /// The factor and its config for the key with that serial number:
+    /// the slot question, unless the slot was given.
+    key: &'a dyn Fn(u32) -> Result<(ChallengeFactor, HwKeyConfig), Error>,
+    /// Writes the enrollment to the registry.
+    record: &'a dyn Fn(&HwKeyConfig) -> Result<(), Error>,
+}
+
+/// Enroll a hardware key for `vault_name` (passlane#191). The vault is
+/// opened before anything is asked about the key, so a wrong master
+/// password ends the command at the password, not after the slot was
+/// chosen. Only the lookup of the key comes first: it asks nothing, and
+/// with no key connected there is nothing to open the vault for.
+fn enroll_hwkey(vault_name: &str, sources: &HwkeyAddSources) -> Result<(), Error> {
+    let serial = (sources.connected)()?;
+    let mut vault = (sources.open)()?;
+    let (factor, config) = (sources.key)(serial)?;
+    // The re-save challenges the new key, proving the enrollment before
+    // the config is persisted.
+    vault.update_challenge_factor(Some(factor))?;
+    if let Err(e) = (sources.record)(&config) {
+        // The vault now requires the key but passlane would not know to
+        // use it (no persisted config): roll the factor back or the vault
+        // can no longer be opened via passlane.
+        if let Err(rollback) = vault.update_challenge_factor(None) {
+            eprintln!(
+                "Warning: failed to roll back the hardware key enrollment for vault '{}': {}",
+                vault_name, rollback
+            );
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// The second half of a removal, once the vault is open: forget the
 /// enrollment, save the vault without the factor, and write the removal
 /// to the log. `record` writes the registry; `by_secret` says that the
@@ -241,27 +284,17 @@ impl HwKeyAction {
                 config.name
             )));
         }
-        // Fail fast if no key is connected, before asking for the password.
-        let (challenge_factor, hwkey_config) = hwkey::resolve_new_key(&config.name, slot, serial)?;
-
-        // The vault takes no challenge-response factor yet; the new one is
-        // challenged by the save below.
-        let mut vault = unlock_keepass(ChallengeKey::Given(None))?.vault;
-        // The re-save challenges the new key, proving the enrollment
-        // before the config is persisted.
-        vault.update_challenge_factor(Some(challenge_factor))?;
-        if let Err(e) = vault_registry::set_hwkey(&config.name, Some(hwkey_config.clone())) {
-            // The vault now requires the key but passlane would not know
-            // to use it (no persisted config): roll the factor back or
-            // the vault can no longer be opened via passlane.
-            if let Err(rollback) = vault.update_challenge_factor(None) {
-                eprintln!(
-                    "Warning: failed to roll back the hardware key enrollment: {}",
-                    rollback
-                );
-            }
-            return Err(e);
-        }
+        enroll_hwkey(
+            &config.name,
+            &HwkeyAddSources {
+                connected: &|| hwkey::connected_new_key(&config.name, serial),
+                // The vault takes no challenge-response factor yet; the
+                // new one is challenged by the save.
+                open: &|| Ok(unlock_keepass(ChallengeKey::Given(None))?.vault),
+                key: &|serial| hwkey::new_key_in_slot(serial, slot),
+                record: &|key| vault_registry::set_hwkey(&config.name, Some(key.clone())),
+            },
+        )?;
 
         hwkey::print_backup_reminder();
         Ok(format!("Hardware key enrolled for vault '{}'", config.name))
@@ -873,7 +906,6 @@ mod tests {
     use crate::phone_key::tests::MockPhone;
     use crate::phone_key::{Answer, open_key};
     use passlane_approval::message::Operation;
-    use passlane_core::challenge::ChallengeFactor;
     use passlane_core::vault::vault_trait::PasswordVault;
 
     const SECRET: [u8; 20] = [0x3c; 20];
@@ -1113,6 +1145,142 @@ mod tests {
             .unwrap();
         config.hwkey = Some(hwkey.clone());
         (config, key, Enrolled::Hwkey(hwkey))
+    }
+
+    /// What an enrollment did, in order, and the sources that record it.
+    /// A virtual factor stands in for the connected key: it answers the
+    /// same HMAC-SHA1 challenge a YubiKey slot does, without a device.
+    struct AddRun {
+        config: VaultConfig,
+        log: std::cell::RefCell<Vec<String>>,
+        recorded: std::cell::RefCell<Option<HwKeyConfig>>,
+    }
+
+    const STAND_IN_SECRET: &str = "0102030405060708090a0b0c0d0e0f1011121314";
+
+    impl AddRun {
+        fn new(dir: &std::path::Path) -> AddRun {
+            AddRun {
+                config: plain_vault(dir).0,
+                log: Default::default(),
+                recorded: Default::default(),
+            }
+        }
+
+        fn step(&self, name: &str) {
+            self.log.borrow_mut().push(name.to_string());
+        }
+
+        /// Run the enrollment with `password` typed at the password
+        /// prompt, a key connected or not, and a registry that takes the
+        /// enrollment or not.
+        fn enroll(&self, password: &str, connected: bool, registry_ok: bool) -> Result<(), Error> {
+            enroll_hwkey(
+                &self.config.name,
+                &HwkeyAddSources {
+                    connected: &|| {
+                        self.step("look for the key");
+                        if connected {
+                            Ok(1234)
+                        } else {
+                            Err(Error::new("no hardware key is connected"))
+                        }
+                    },
+                    open: &|| {
+                        self.step("open the vault");
+                        KeepassVault::open(password, &self.config.path, None, None)
+                    },
+                    key: &|serial| {
+                        self.step("ask for the slot");
+                        Ok((
+                            ChallengeFactor::from_secret_hex(STAND_IN_SECRET).unwrap(),
+                            HwKeyConfig {
+                                slot: 2,
+                                serial: Some(serial),
+                            },
+                        ))
+                    },
+                    record: &|key| {
+                        self.step("record the key");
+                        if !registry_ok {
+                            return Err(Error::new("the registry is read-only"));
+                        }
+                        *self.recorded.borrow_mut() = Some(key.clone());
+                        Ok(())
+                    },
+                },
+            )
+        }
+
+        fn log(&self) -> Vec<String> {
+            self.log.borrow().clone()
+        }
+
+        /// Whether the vault's file opens with the master password alone.
+        fn opens_without_the_key(&self) -> bool {
+            KeepassVault::open("master-pw", &self.config.path, None, None).is_ok()
+        }
+    }
+
+    #[test]
+    fn a_hardware_key_enrollment_opens_the_vault_before_it_asks_for_the_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = AddRun::new(dir.path());
+        run.enroll("master-pw", true, true).unwrap();
+        assert_eq!(
+            run.log(),
+            [
+                "look for the key",
+                "open the vault",
+                "ask for the slot",
+                "record the key"
+            ]
+        );
+        // The key that was found is the one recorded, with the slot chosen.
+        assert_eq!(
+            *run.recorded.borrow(),
+            Some(HwKeyConfig {
+                slot: 2,
+                serial: Some(1234),
+            })
+        );
+        // And the vault needs it from now on.
+        assert!(!run.opens_without_the_key());
+        let key = ChallengeFactor::from_secret_hex(STAND_IN_SECRET).unwrap();
+        KeepassVault::open_with_challenge_factor("master-pw", &run.config.path, None, Some(&key))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_wrong_master_password_ends_the_enrollment_before_the_slot_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = AddRun::new(dir.path());
+        let before = std::fs::read(&run.config.path).unwrap();
+        run.enroll("not-the-password", true, true).unwrap_err();
+        assert_eq!(run.log(), ["look for the key", "open the vault"]);
+        assert_eq!(*run.recorded.borrow(), None);
+        assert_eq!(std::fs::read(&run.config.path).unwrap(), before);
+    }
+
+    #[test]
+    fn a_key_that_is_not_connected_is_reported_before_the_vault_is_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = AddRun::new(dir.path());
+        let err = run.enroll("master-pw", false, true).unwrap_err();
+        assert_eq!(err.message, "no hardware key is connected");
+        assert_eq!(run.log(), ["look for the key"]);
+    }
+
+    #[test]
+    fn a_hardware_key_the_registry_refuses_is_taken_off_the_vault_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = AddRun::new(dir.path());
+        let err = run.enroll("master-pw", true, false).unwrap_err();
+        assert_eq!(err.message, "the registry is read-only");
+        assert_eq!(*run.recorded.borrow(), None);
+        // Nothing tells passlane to use the key, so the vault must not
+        // need it.
+        assert!(run.opens_without_the_key());
     }
 
     /// The removal of a hardware key, from the open the key answers to

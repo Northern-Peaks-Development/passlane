@@ -11,28 +11,34 @@ use crate::ui::input::ask_with_options;
 use passlane_core::vault::entities::Error;
 use zeroize::Zeroizing;
 
-/// List connected hardware keys and ask which slot to enroll (unless `slot`
-/// was given on the command line). Returns the factor to enroll the vault
-/// with plus the config to persist once the vault has been re-saved.
-/// `vault` is the vault the key is for: a key that is not connected is
-/// reported with its name.
-pub fn resolve_new_key(
-    vault: &str,
+/// The serial number of the connected hardware key that a vault is about
+/// to be enrolled with (the one with `serial`, when it is given). Nothing
+/// is asked: a key that is not connected is an error that names `vault`,
+/// so it can be reported before the vault is opened.
+pub fn connected_new_key(vault: &str, serial: Option<u32>) -> Result<u32, Error> {
+    ChallengeResponseKey::get_yubikey(serial)
+        .map(|device| device.serial_number)
+        .map_err(|e| key_lookup_error(KeyLookup::New { vault, serial }, e))
+}
+
+/// The factor to enroll a vault with, for the connected key `serial` (see
+/// [`connected_new_key`]), plus the config to persist once the vault has
+/// been re-saved. Asks which slot to use unless `slot` was given on the
+/// command line: the one question of a hardware key's enrollment.
+pub fn new_key_in_slot(
+    serial: u32,
     slot: Option<u8>,
-    serial: Option<u32>,
 ) -> Result<(ChallengeFactor, HwKeyConfig), Error> {
-    let device = ChallengeResponseKey::get_yubikey(serial)
-        .map_err(|e| key_lookup_error(KeyLookup::New { vault, serial }, e))?;
     let config = HwKeyConfig {
         slot: match slot {
             Some(s) => s,
             None => ask_slot()?,
         },
-        serial: Some(device.serial_number),
+        serial: Some(serial),
     };
     println!(
         "Enrolling hardware key with serial {} (slot {})",
-        device.serial_number, config.slot
+        serial, config.slot
     );
     Ok((
         ChallengeFactor::Yubikey {
@@ -41,6 +47,19 @@ pub fn resolve_new_key(
         },
         config,
     ))
+}
+
+/// Find the connected hardware key and ask which slot to enroll, in one
+/// step: for a setup whose vault is already open or cannot be opened
+/// before its factor is known (`vault add`, `init`). `hwkey add` opens the
+/// vault between the two. `vault` is the vault the key is for: a key that
+/// is not connected is reported with its name.
+pub fn resolve_new_key(
+    vault: &str,
+    slot: Option<u8>,
+    serial: Option<u32>,
+) -> Result<(ChallengeFactor, HwKeyConfig), Error> {
+    new_key_in_slot(connected_new_key(vault, serial)?, slot)
 }
 
 fn ask_slot() -> Result<u8, Error> {
