@@ -1609,23 +1609,40 @@ impl KeepassVault {
         }
     }
 
-    /// Add entries with `create` and write the vault. When an entry
+    /// Add entries with `create` and write the vault. The entries go into
+    /// the group named `group_name`, which is created when the vault has
+    /// none of that name, or under the root without a name; `create` is
+    /// given the group. When an entry
     /// cannot be created or the save fails — a hardware key that is not
     /// there for its touch, an approval that is refused, a file that
     /// cannot be written — the new entries are taken out of memory
     /// again: the vault in memory is then what its file holds, and the
     /// same call can be made again without adding anything twice
-    /// (passlane#187). They are taken out directly, not deleted: nothing
-    /// goes to the recycle bin and no deletion is recorded for an entry
-    /// that no file ever held.
+    /// (passlane#187). So is a group that was created for them. They are
+    /// taken out directly, not deleted: nothing goes to the recycle bin
+    /// and no deletion is recorded for an entry that no file ever held.
     fn save_new_entries(
         &mut self,
-        create: impl FnOnce(&mut Self, &mut Vec<Uuid>) -> Result<(), Error>,
+        group_name: Option<&str>,
+        create: impl FnOnce(&mut Self, &Uuid, &mut Vec<Uuid>) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let mut created = Vec::new();
-        let result = create(self, &mut created).and_then(|()| self.save_database());
+        let group = match group_name {
+            None => self.get_root_uuid(),
+            Some(name) => match self.find_group(name) {
+                Some(group) => group,
+                None => {
+                    let group = self.find_or_create_group(name);
+                    // After its entries: a group is taken out empty.
+                    created.push(group);
+                    group
+                }
+            },
+        };
+        let result = create(self, &group, &mut created).and_then(|()| self.save_database());
         if result.is_err() {
-            for uuid in created {
+            // The entries first, the group they were in last.
+            for uuid in created.into_iter().rev() {
                 if let Err(e) = group_remove_node_by_uuid(&self.db.root, uuid) {
                     debug!("An entry that was not saved could not be taken out: {e}");
                 }
@@ -1694,10 +1711,9 @@ impl PasswordVault for KeepassVault {
     }
 
     fn save_credentials(&mut self, credentials: &Vec<Credential>) -> Result<i8, Error> {
-        let group = self.find_or_create_group("Passwords");
-        self.save_new_entries(|vault, created| {
+        self.save_new_entries(Some("Passwords"), |vault, group, created| {
             for c in credentials {
-                vault.create_entry(&group, created, |entry| {
+                vault.create_entry(group, created, |entry| {
                     Ok(Self::apply_credential_fields(entry, c)?)
                 })?;
             }
@@ -1757,10 +1773,9 @@ impl PaymentVault for KeepassVault {
     }
 
     fn save_payments(&mut self, payments: &[PaymentCard]) -> Result<(), Error> {
-        let group = self.find_or_create_group("Payments");
-        self.save_new_entries(|vault, created| {
+        self.save_new_entries(Some("Payments"), |vault, group, created| {
             for payment in payments {
-                vault.create_entry(&group, created, |entry| {
+                vault.create_entry(group, created, |entry| {
                     Ok(Self::apply_payment_fields(entry, payment)?)
                 })?;
             }
@@ -1814,10 +1829,9 @@ impl NoteVault for KeepassVault {
     }
 
     fn save_notes(&mut self, notes: &[Note]) -> Result<(), Error> {
-        let group = self.find_or_create_group("Notes");
-        self.save_new_entries(|vault, created| {
+        self.save_new_entries(Some("Notes"), |vault, group, created| {
             for note in notes {
-                vault.create_entry(&group, created, |entry| {
+                vault.create_entry(group, created, |entry| {
                     entry.set_title(Some(note.title()));
                     entry.set_notes(Some(note.content()));
                     Ok(())
@@ -1850,10 +1864,9 @@ impl TotpVault for KeepassVault {
     }
 
     fn save_totps(&mut self, totps: &[Totp]) -> Result<(), Error> {
-        let group = self.db.root.borrow().get_uuid();
-        self.save_new_entries(|vault, created| {
+        self.save_new_entries(None, |vault, group, created| {
             for totp in totps {
-                vault.create_entry(&group, created, |entry| {
+                vault.create_entry(group, created, |entry| {
                     Self::apply_totp_fields(entry, totp);
                     Ok(())
                 })?;
@@ -3104,9 +3117,13 @@ mod tests {
         vault.save_payment(a_card()).unwrap_err();
         vault.save_note(&note).unwrap_err();
         vault.save_totp(&totp).unwrap_err();
-        // Nothing that was not saved stays in memory, and nothing was
-        // recorded as deleted either.
+        // Nothing that was not saved stays in memory — not the groups
+        // that were created for the entries either — and nothing was
+        // recorded as deleted.
         assert_eq!(counts(&vault), (0, 0, 0, 0));
+        for group in ["Passwords", "Payments", "Notes"] {
+            assert!(vault.find_group(group).is_none(), "{group} was kept");
+        }
         assert!(vault.db.deleted_objects.is_empty());
 
         // The same calls again, now that the save can go through: each
@@ -3117,6 +3134,13 @@ mod tests {
         vault.save_note(&note).unwrap();
         vault.save_totp(&totp).unwrap();
         assert_eq!(counts(&vault), (1, 1, 1, 1));
+
+        // A group that was there before a failed save stays.
+        std::fs::remove_file(&keyfile_path).unwrap();
+        vault.save_payment(a_card()).unwrap_err();
+        assert!(vault.find_group("Payments").is_some());
+        assert_eq!(counts(&vault), (1, 1, 1, 1));
+        std::fs::write(&keyfile_path, &keyfile).unwrap();
         drop(vault);
 
         let vault = KeepassVault::open(
