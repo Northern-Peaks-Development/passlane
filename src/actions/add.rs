@@ -93,6 +93,11 @@ fn retry_decision(
 const VAULT_CHANGED: &str = "The vault's file changed while the entry was typed. Opening it again \
                              to add the entry to what it holds now.";
 
+/// The error of a save that could not compare the vault's file with what
+/// it held when the vault was opened.
+const VAULT_UNREADABLE: &str = "The vault's file could not be read to check that it is unchanged since \
+                                it was opened. Nothing was saved.";
+
 /// The digest of the current vault's file.
 fn vault_file_fingerprint() -> Option<Vec<u8>> {
     use sha2::{Digest, Sha256};
@@ -183,7 +188,12 @@ impl AddAction {
             }
             let saved = (|| {
                 loop {
-                    let now = (sources.fingerprint)();
+                    // A file that cannot be read is not a file that is
+                    // unchanged: the save waits until it can be compared.
+                    let Some(now) = (sources.fingerprint)() else {
+                        return Err(Error::new(VAULT_UNREADABLE));
+                    };
+                    let now = Some(now);
                     if now == opened_from {
                         break;
                     }
@@ -354,7 +364,7 @@ mod tests {
         retry: &dyn Fn(Error) -> Result<(), Error>,
     ) -> (Result<NewEntry, Error>, Vec<&'static str>) {
         // A file that never changes.
-        run_watching(action, &|| None, open, clipboard, retry)
+        run_watching(action, &|| Some(Vec::new()), open, clipboard, retry)
     }
 
     /// [`run`] with the vault file's fingerprint given by `fingerprint`.
@@ -633,6 +643,44 @@ mod tests {
             .collect();
         titles.sort();
         assert_eq!(titles, ["added-elsewhere", "github.com"]);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_taken_for_unchanged() {
+        let scratch = Scratch::new();
+        // The file cannot be read when the vault is opened (the open's
+        // own read got through) nor at the first save; meanwhile another
+        // command saved an entry. Once it can be read, the vault is
+        // opened again: the first copy in memory is never saved.
+        let reads = Cell::new(0);
+        let opens = Cell::new(0);
+        let (result, used) = run_watching(
+            &action(ItemType::Note),
+            &|| {
+                reads.set(reads.get() + 1);
+                if reads.get() <= 2 {
+                    None
+                } else {
+                    file_digest(&scratch)
+                }
+            },
+            &|| {
+                opens.set(opens.get() + 1);
+                let vault = scratch.open();
+                if opens.get() == 1 {
+                    add_elsewhere(&scratch, "added-elsewhere");
+                }
+                Ok(vault)
+            },
+            Ok("unused"),
+            &|error| {
+                assert_eq!(error.message, VAULT_UNREADABLE);
+                Ok(())
+            },
+        );
+        assert!(result.is_ok());
+        assert_eq!(used, ["open", "note", "retry", "changed", "open"]);
+        assert_eq!(stored(&scratch), (1, 0, 1, 0));
     }
 
     #[test]
