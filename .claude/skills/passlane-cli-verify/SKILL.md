@@ -158,8 +158,13 @@ Rules:
   again ...` and save; an `edit` of an entry the other process changed too asks
   `'<title>' was also changed elsewhere. Save your edit over it? (y/N)` (match `also
   changed elsewhere`: at 80 columns a long question wraps, and a pattern that spans the
-  wrap never matches); `delete` and every other command end with `The vault's file was
-  changed after it was opened, ...` and exit code 1. The prompts of `edit` for a
+  wrap never matches); `delete` prints `The vault's file changed after the
+  entries were listed. Opening it again ...` and deletes (passlane#195), or ends with
+  `'<title>' was changed in the vault after it was listed. Nothing was deleted.` (`was
+  deleted from the vault` for an entry that is gone) and exit code 1 when the other
+  process touched a listed entry; a `delete` whose save fails asks `Try to save again?`
+  and ends with `Nothing was deleted.` after `n`; every other command ends with `The
+  vault's file was changed after it was opened, ...` and exit code 1. The prompts of `edit` for a
   credential: title → URL → username → `Do you want to change the password?` (a select,
   Enter is `y`) → `Enter new password` → `Confirmation:` → note → `Configure advanced
   fields`. `delete <pattern>` asks for a row only when several entries match. Each

@@ -1884,14 +1884,34 @@ impl KeepassVault {
         entry.set_url(totp.stored_website());
     }
 
-    fn do_delete(&mut self, uuid: &Uuid, save: bool) -> Result<(), Error> {
-        debug!("Deleting with uuid '{}'", uuid);
-        self.db.remove_node_by_uuid(*uuid)?;
-        if save {
-            self.save_database()?;
+    /// Delete the nodes `ids` and write the vault. When a node cannot be
+    /// removed or the save fails — the file changed, a hardware key that
+    /// is not there for its touch, an approval that is refused — the
+    /// vault in memory is put back as it was before the call: the vault
+    /// in memory is then what its file holds, and the same call can be
+    /// made again (passlane#195).
+    ///
+    /// A deletion changes more than the entry: it moves to the recycle
+    /// bin, which is created when the vault has none, the deletion and
+    /// the bin's change are recorded, and the entry's place in its group
+    /// is lost. So the whole database is copied before the first removal
+    /// and put back, not the removals undone one by one.
+    fn delete_and_save(&mut self, ids: &[Uuid]) -> Result<(), Error> {
+        let before = self.db.clone();
+        let result = ids
+            .iter()
+            .try_for_each(|id| {
+                debug!("Deleting with uuid '{}'", id);
+                self.db.remove_node_by_uuid(*id).map(|_| ())
+            })
+            .map_err(Error::from)
+            .and_then(|()| self.save_database());
+        if result.is_err() {
+            self.db = before;
         }
-        Ok(())
+        result
     }
+
     fn find_or_create_group(&mut self, group_name: &str) -> Uuid {
         self.find_group(group_name)
             .unwrap_or_else(|| self.create_group(self.get_root_uuid(), group_name).unwrap())
@@ -1972,8 +1992,7 @@ impl PasswordVault for KeepassVault {
     }
 
     fn delete_credentials(&mut self, uuid: &Uuid) -> Result<(), Error> {
-        self.do_delete(uuid, true)?;
-        Ok(())
+        self.delete_and_save(&[*uuid])
     }
 }
 
@@ -1998,8 +2017,7 @@ impl PaymentVault for KeepassVault {
     }
 
     fn delete_payment(&mut self, id: &Uuid) -> Result<(), Error> {
-        self.do_delete(id, true)?;
-        Ok(())
+        self.delete_and_save(&[*id])
     }
 
     fn update_payment(&mut self, payment: PaymentCard) -> Result<(), Error> {
@@ -2033,7 +2051,7 @@ impl NoteVault for KeepassVault {
     }
 
     fn delete_note(&mut self, id: &Uuid) -> Result<(), Error> {
-        self.do_delete(id, true)
+        self.delete_and_save(&[*id])
     }
 
     fn update_note(&mut self, note: Note) -> Result<(), Error> {
@@ -2068,7 +2086,7 @@ impl TotpVault for KeepassVault {
     }
 
     fn delete_totp(&mut self, uuid: &Uuid) -> Result<(), Error> {
-        self.do_delete(uuid, true)
+        self.delete_and_save(&[*uuid])
     }
 
     fn update_totp(&mut self, totp: Totp) -> Result<(), Error> {
@@ -2104,10 +2122,7 @@ impl Vault for KeepassVault {
         if unique.is_empty() {
             return Ok(0);
         }
-        for id in &unique {
-            self.do_delete(id, false)?;
-        }
-        self.save_database()?;
+        self.delete_and_save(&unique)?;
         Ok(unique.len())
     }
 
@@ -3811,6 +3826,105 @@ mod tests {
         assert_eq!(vault.find_notes()[0].content(), "after");
         assert_eq!(vault.find_totp(None)[0].label(), "GitLab:user");
         assert_eq!(history_len(&vault, &id), history_before + 1);
+    }
+
+    /// A delete whose save fails is put back in memory (passlane#195):
+    /// the entries are where they were, no recycle bin was created for
+    /// them and no deletion is recorded, so the vault is what its file
+    /// holds and the delete can be made again.
+    #[test]
+    fn a_delete_whose_save_failed_is_put_back_and_can_be_made_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut vault, connected, factor) = vault_whose_save_can_fail(&dir);
+        vault
+            .save_credentials(&vec![
+                a_credential("GitHub"),
+                a_credential("GitLab"),
+                a_credential("Bank"),
+            ])
+            .unwrap();
+        vault.save_payment(a_card()).unwrap();
+        vault
+            .save_note(&Note::new(None, "A note", "content", None))
+            .unwrap();
+        vault
+            .save_totp(&totp_entry("GitHub:user", "GitHub"))
+            .unwrap();
+        let github = saved_id(&vault, "GitHub");
+        let gitlab = saved_id(&vault, "GitLab");
+        let card = *vault.find_payments()[0].id();
+        let note = vault.find_notes()[0].id();
+        let totp = *vault.find_totp(None)[0].id();
+        let before = vault.db.clone();
+        let titles_before = titles(&vault);
+
+        connected.store(false, Ordering::SeqCst);
+        vault.delete_credentials(&github).unwrap_err();
+        vault.delete_payment(&card).unwrap_err();
+        vault.delete_note(&note).unwrap_err();
+        vault.delete_totp(&totp).unwrap_err();
+        vault
+            .delete_entries(&[github, card, note, totp, gitlab])
+            .unwrap_err();
+        // Everything is back: the entries in their groups and in their
+        // order, no recycle bin, no recorded deletion.
+        assert_eq!(counts(&vault), (3, 1, 1, 1));
+        assert_eq!(titles(&vault), titles_before);
+        assert!(vault.db.get_recycle_bin().is_none());
+        assert!(vault.db.deleted_objects.is_empty());
+        assert!(vault.db == before, "the vault in memory changed");
+
+        // The same deletes again, now that the save can go through.
+        connected.store(true, Ordering::SeqCst);
+        vault.delete_credentials(&github).unwrap();
+        assert_eq!(vault.delete_entries(&[card, note, totp]).unwrap(), 3);
+        assert_eq!(counts(&vault), (2, 0, 0, 0));
+
+        // A recycle bin that the file already has stays after a failed
+        // delete, with what it holds.
+        let with_bin = vault.db.clone();
+        connected.store(false, Ordering::SeqCst);
+        vault.delete_credentials(&gitlab).unwrap_err();
+        assert!(vault.db == with_bin, "the vault in memory changed");
+        assert_eq!(counts(&vault), (2, 0, 0, 0));
+        connected.store(true, Ordering::SeqCst);
+        drop(vault);
+
+        let vault = KeepassVault::open_with_challenge_factor(
+            "master-pw",
+            dir.path().join("vault.kdbx").to_str().unwrap(),
+            None,
+            Some(&factor),
+        )
+        .unwrap();
+        assert_eq!(counts(&vault), (2, 0, 0, 0));
+    }
+
+    /// A delete that is refused because the file changed leaves the
+    /// vault in memory as it was read, too.
+    #[test]
+    fn a_delete_refused_for_a_changed_file_is_put_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = shared_vault(&dir);
+        let mut first = open_shared(&path);
+        let mut second = open_shared(&path);
+        let listed: Vec<Uuid> = first.grep(None).iter().map(|c| *c.uuid()).collect();
+        assert!(!listed.is_empty());
+        let before = first.db.clone();
+        second
+            .save_one_credential(a_credential("elsewhere"))
+            .unwrap();
+
+        let error = first.delete_entries(&listed).unwrap_err();
+        assert!(is_changed_elsewhere(&error), "{}", error.message);
+        let error = first.delete_credentials(&listed[0]).unwrap_err();
+        assert!(is_changed_elsewhere(&error), "{}", error.message);
+        assert!(first.db == before, "the vault in memory changed");
+
+        // Opened again, the delete is made to what the file holds now.
+        first.reload().unwrap();
+        assert_eq!(first.delete_entries(&listed).unwrap(), listed.len());
+        assert_eq!(titles(&first), ["elsewhere"]);
     }
 
     /// The lock file is held for the last step of a save; a second save
