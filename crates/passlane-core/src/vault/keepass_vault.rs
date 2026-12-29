@@ -5,11 +5,11 @@ use crate::vault::entities::{
 use crate::vault::otp_url::parse_otp_url;
 use crate::vault::vault_trait::{NoteVault, PasswordVault, PaymentVault, TotpVault, Vault};
 use chrono::{DateTime, NaiveDateTime, Utc};
-use keepass_ng::db::DatabaseSaveError;
 use keepass_ng::db::{
     Database, Entry, Group, Node, NodeIterator, NodePtr, SerializableNodePtr, group_get_children,
     node_is_entry, node_is_group,
 };
+use keepass_ng::db::{DatabaseSaveError, group_remove_node_by_uuid};
 // Only used by the usb-gated "Wrong CRC" explanation in explain_open_error.
 use keepass_ng::{
     ChallengeResponseKey, DatabaseConfig, DatabaseKey, DatabaseOpenError, DatabaseVersion,
@@ -1589,20 +1589,66 @@ impl KeepassVault {
         Ok(())
     }
 
-    fn create_password_entry(
+    /// Create an entry under `parent_uuid` and write its fields with
+    /// `apply`. Its id goes into `created` as soon as the entry exists,
+    /// before the fields are written: [`Self::save_new_entries`] takes
+    /// out of memory whatever is listed there when the save does not
+    /// happen, a half-written entry included.
+    fn create_entry(
         &mut self,
         parent_uuid: &Uuid,
-        credentials: &Credential,
-    ) -> keepass_ng::Result<Option<Uuid>> {
-        let node = self.db.create_new_entry(parent_uuid.clone(), 0)?;
+        created: &mut Vec<Uuid>,
+        apply: impl FnOnce(&mut Entry) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let node = self.db.create_new_entry(*parent_uuid, 0)?;
         let mut node_ref = node.borrow_mut();
+        created.push(node_ref.get_uuid());
         match node_ref.downcast_mut::<Entry>() {
-            Some(entry) => {
-                Self::apply_credential_fields(entry, credentials)?;
-                Ok(Some(entry.get_uuid()))
-            }
-            None => Ok(None),
+            Some(entry) => apply(entry),
+            None => Err(Error::new("The new entry could not be created.")),
         }
+    }
+
+    /// Add entries with `create` and write the vault. The entries go into
+    /// the group named `group_name`, which is created when the vault has
+    /// none of that name, or under the root without a name; `create` is
+    /// given the group. When an entry
+    /// cannot be created or the save fails — a hardware key that is not
+    /// there for its touch, an approval that is refused, a file that
+    /// cannot be written — the new entries are taken out of memory
+    /// again: the vault in memory is then what its file holds, and the
+    /// same call can be made again without adding anything twice
+    /// (passlane#187). So is a group that was created for them. They are
+    /// taken out directly, not deleted: nothing goes to the recycle bin
+    /// and no deletion is recorded for an entry that no file ever held.
+    fn save_new_entries(
+        &mut self,
+        group_name: Option<&str>,
+        create: impl FnOnce(&mut Self, &Uuid, &mut Vec<Uuid>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let mut created = Vec::new();
+        let group = match group_name {
+            None => self.get_root_uuid(),
+            Some(name) => match self.find_group(name) {
+                Some(group) => group,
+                None => {
+                    let group = self.find_or_create_group(name);
+                    // After its entries: a group is taken out empty.
+                    created.push(group);
+                    group
+                }
+            },
+        };
+        let result = create(self, &group, &mut created).and_then(|()| self.save_database());
+        if result.is_err() {
+            // The entries first, the group they were in last.
+            for uuid in created.into_iter().rev() {
+                if let Err(e) = group_remove_node_by_uuid(&self.db.root, uuid) {
+                    debug!("An entry that was not saved could not be taken out: {e}");
+                }
+            }
+        }
+        result
     }
 
     /// Write a TOTP entry's fields: the label as the title, the `otpauth://`
@@ -1612,51 +1658,6 @@ impl KeepassVault {
         entry.set_title(Some(totp.label()));
         entry.set_raw_otp_value(Some(totp.url()));
         entry.set_url(totp.stored_website());
-    }
-
-    fn create_totp_entry(
-        &mut self,
-        parent_uuid: &Uuid,
-        totp: &Totp,
-    ) -> Result<Option<Uuid>, Error> {
-        Ok(self.db.create_new_entry(*parent_uuid, 0).map(|node| {
-            node.borrow_mut().downcast_mut::<Entry>().map(|entry| {
-                Self::apply_totp_fields(entry, totp);
-                entry.get_uuid()
-            })
-        })?)
-    }
-
-    fn create_payment_entry(
-        &mut self,
-        parent_uuid: &Uuid,
-        payment: &PaymentCard,
-    ) -> keepass_ng::Result<Option<Uuid>> {
-        let node = self.db.create_new_entry(parent_uuid.clone(), 0)?;
-        let mut node_ref = node.borrow_mut();
-        match node_ref.downcast_mut::<Entry>() {
-            Some(entry) => {
-                Self::apply_payment_fields(entry, payment)?;
-                Ok(Some(entry.get_uuid()))
-            }
-            None => Ok(None),
-        }
-    }
-
-    fn create_note_entry(
-        &mut self,
-        parent_uuid: &Uuid,
-        note: &Note,
-    ) -> keepass_ng::Result<Option<Uuid>> {
-        self.db
-            .create_new_entry(parent_uuid.clone(), 0)
-            .map(|node| {
-                node.borrow_mut().downcast_mut::<Entry>().map(|entry| {
-                    entry.set_title(Some(note.title()));
-                    entry.set_notes(Some(note.content()));
-                    entry.get_uuid()
-                })
-            })
     }
 
     fn do_delete(&mut self, uuid: &Uuid, save: bool) -> Result<(), Error> {
@@ -1710,11 +1711,14 @@ impl PasswordVault for KeepassVault {
     }
 
     fn save_credentials(&mut self, credentials: &Vec<Credential>) -> Result<i8, Error> {
-        let group = self.find_or_create_group("Passwords");
-        for c in credentials {
-            self.create_password_entry(&group, c)?;
-        }
-        self.save_database()?;
+        self.save_new_entries(Some("Passwords"), |vault, group, created| {
+            for c in credentials {
+                vault.create_entry(group, created, |entry| {
+                    Ok(Self::apply_credential_fields(entry, c)?)
+                })?;
+            }
+            Ok(())
+        })?;
         Ok(credentials.len() as i8)
     }
 
@@ -1769,12 +1773,14 @@ impl PaymentVault for KeepassVault {
     }
 
     fn save_payments(&mut self, payments: &[PaymentCard]) -> Result<(), Error> {
-        let group = self.find_or_create_group("Payments");
-        for payment in payments {
-            self.create_payment_entry(&group, payment)?;
-        }
-        self.save_database()?;
-        Ok(())
+        self.save_new_entries(Some("Payments"), |vault, group, created| {
+            for payment in payments {
+                vault.create_entry(group, created, |entry| {
+                    Ok(Self::apply_payment_fields(entry, payment)?)
+                })?;
+            }
+            Ok(())
+        })
     }
 
     fn delete_payment(&mut self, id: &Uuid) -> Result<(), Error> {
@@ -1823,12 +1829,16 @@ impl NoteVault for KeepassVault {
     }
 
     fn save_notes(&mut self, notes: &[Note]) -> Result<(), Error> {
-        let group = self.find_or_create_group("Notes");
-        for note in notes {
-            self.create_note_entry(&group, note)?;
-        }
-        self.save_database()?;
-        Ok(())
+        self.save_new_entries(Some("Notes"), |vault, group, created| {
+            for note in notes {
+                vault.create_entry(group, created, |entry| {
+                    entry.set_title(Some(note.title()));
+                    entry.set_notes(Some(note.content()));
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })
     }
 
     fn delete_note(&mut self, id: &Uuid) -> Result<(), Error> {
@@ -1854,12 +1864,15 @@ impl TotpVault for KeepassVault {
     }
 
     fn save_totps(&mut self, totps: &[Totp]) -> Result<(), Error> {
-        let group = self.db.root.borrow().get_uuid();
-        for totp in totps {
-            self.create_totp_entry(&group, totp)?;
-        }
-        self.save_database()?;
-        Ok(())
+        self.save_new_entries(None, |vault, group, created| {
+            for totp in totps {
+                vault.create_entry(group, created, |entry| {
+                    Self::apply_totp_fields(entry, totp);
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })
     }
 
     fn delete_totp(&mut self, uuid: &Uuid) -> Result<(), Error> {
@@ -3041,6 +3054,158 @@ mod tests {
         assert!(stored.custom_attributes().is_empty());
     }
 
+    /// A vault with a keyfile, and the keyfile's path and bytes: taking
+    /// the keyfile away makes the next save fail the way a hardware key
+    /// that is not there for its touch does, and putting it back lets the
+    /// save go through.
+    fn vault_whose_save_can_fail(
+        dir: &tempfile::TempDir,
+    ) -> (KeepassVault, std::path::PathBuf, Vec<u8>) {
+        let path = dir.path().join("vault.kdbx");
+        let keyfile_path = dir.path().join("vault.key");
+        let keyfile = b"passlane test keyfile".to_vec();
+        std::fs::write(&keyfile_path, &keyfile).unwrap();
+        let vault = KeepassVault::new(
+            path.to_str().unwrap(),
+            "master-pw",
+            Some(keyfile_path.to_str().unwrap()),
+            None,
+        )
+        .unwrap();
+        (vault, keyfile_path, keyfile)
+    }
+
+    fn a_card() -> PaymentCard {
+        PaymentCard::new(
+            None,
+            "Visa",
+            "Test User",
+            "4111111111111111",
+            "123",
+            Expiry {
+                month: 12,
+                year: 2030,
+            },
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// What the vault holds: credentials, cards, notes and TOTP entries.
+    fn counts(vault: &KeepassVault) -> (usize, usize, usize, usize) {
+        (
+            vault.grep(None).len(),
+            vault.find_payments().len(),
+            vault.find_notes().len(),
+            vault.find_totp(None).len(),
+        )
+    }
+
+    #[test]
+    fn an_entry_whose_save_failed_is_not_kept_and_the_save_can_be_made_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut vault, keyfile_path, keyfile) = vault_whose_save_can_fail(&dir);
+        let credential = Credential::new(None, "secret", "GitHub", "user", None, None);
+        let note = Note::new(None, "A note", "its content", None);
+        let totp = totp_entry("GitHub:user", "GitHub");
+
+        std::fs::remove_file(&keyfile_path).unwrap();
+        vault
+            .save_one_credential(credential.clone())
+            .expect_err("the save must fail without the keyfile");
+        vault.save_payment(a_card()).unwrap_err();
+        vault.save_note(&note).unwrap_err();
+        vault.save_totp(&totp).unwrap_err();
+        // Nothing that was not saved stays in memory — not the groups
+        // that were created for the entries either — and nothing was
+        // recorded as deleted.
+        assert_eq!(counts(&vault), (0, 0, 0, 0));
+        for group in ["Passwords", "Payments", "Notes"] {
+            assert!(vault.find_group(group).is_none(), "{group} was kept");
+        }
+        assert!(vault.db.deleted_objects.is_empty());
+
+        // The same calls again, now that the save can go through: each
+        // entry is there once.
+        std::fs::write(&keyfile_path, &keyfile).unwrap();
+        vault.save_one_credential(credential).unwrap();
+        vault.save_payment(a_card()).unwrap();
+        vault.save_note(&note).unwrap();
+        vault.save_totp(&totp).unwrap();
+        assert_eq!(counts(&vault), (1, 1, 1, 1));
+
+        // A group that was there before a failed save stays.
+        std::fs::remove_file(&keyfile_path).unwrap();
+        vault.save_payment(a_card()).unwrap_err();
+        assert!(vault.find_group("Payments").is_some());
+        assert_eq!(counts(&vault), (1, 1, 1, 1));
+        std::fs::write(&keyfile_path, &keyfile).unwrap();
+        drop(vault);
+
+        let vault = KeepassVault::open(
+            "master-pw",
+            dir.path().join("vault.kdbx").to_str().unwrap(),
+            Some(keyfile_path.to_str().unwrap().to_string()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(counts(&vault), (1, 1, 1, 1));
+    }
+
+    #[test]
+    fn a_failed_save_of_several_entries_keeps_none_of_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut vault, keyfile_path, keyfile) = vault_whose_save_can_fail(&dir);
+        let credentials = vec![
+            Credential::new(None, "pw1", "GitHub", "alice", None, None),
+            Credential::new(None, "pw2", "GitHub", "bob", None, None),
+        ];
+        let totps = [totp_entry("a:b", "a"), totp_entry("c:d", "c")];
+        let cards = [a_card(), a_card()];
+        let notes = [
+            Note::new(None, "Wifi", "home", None),
+            Note::new(None, "Door", "4711", None),
+        ];
+
+        std::fs::remove_file(&keyfile_path).unwrap();
+        vault.save_credentials(&credentials).unwrap_err();
+        vault.save_totps(&totps).unwrap_err();
+        vault.save_payments(&cards).unwrap_err();
+        vault.save_notes(&notes).unwrap_err();
+        assert_eq!(counts(&vault), (0, 0, 0, 0));
+
+        std::fs::write(&keyfile_path, &keyfile).unwrap();
+        vault.save_credentials(&credentials).unwrap();
+        vault.save_totps(&totps).unwrap();
+        vault.save_payments(&cards).unwrap();
+        vault.save_notes(&notes).unwrap();
+        assert_eq!(counts(&vault), (2, 2, 2, 2));
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_created_leaves_nothing_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut vault, _, _) = vault_whose_save_can_fail(&dir);
+        // A reserved KeePass field name is refused while the entry's
+        // fields are written: the half-written entry must not be saved by
+        // the next save.
+        let rejected = Credential::new(None, "secret", "GitHub", "user", None, None)
+            .with_custom_attributes(&[("Title".to_string(), "hijack".to_string())]);
+        let err = vault.save_one_credential(rejected).unwrap_err();
+        assert!(err.message.contains("Title"), "unexpected: {}", err.message);
+        assert_eq!(counts(&vault), (0, 0, 0, 0));
+
+        vault
+            .save_one_credential(Credential::new(
+                None, "secret", "GitLab", "user", None, None,
+            ))
+            .unwrap();
+        let stored = vault.grep(None);
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].title(), "GitLab");
+    }
+
     #[test]
     fn grep_matches_tags() {
         let dir = tempfile::tempdir().unwrap();
@@ -3858,7 +4023,7 @@ mod tests {
     fn payment_note_with_reordered_lines_loads() {
         // Field detection is order-independent ("any Number: and Expiry:
         // line"), so parsing must not assume the line layout written by
-        // create_payment_entry either.
+        // apply_payment_fields either.
         let node = payment_entry_node(
             "Reordered Card",
             "Expiry: 12/30\nName on card: Reordered User\nNumber: 4111111111111111\nCVV: 123\nColor: \nBilling Address: ",

@@ -1060,7 +1060,7 @@ Scan the code with the Passlane app and approve, then paste the response here.
 Expires 08:13 (15 min).
 > Paste the approval response (empty to cancel) [input is not shown]:
 Received 1008 characters.
-Imported 1 entries
+Imported 1 entry
 ```
 
 ### 10.9 `show` without a terminal
