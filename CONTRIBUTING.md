@@ -1,0 +1,96 @@
+# Contributing to Passlane
+
+Bug reports, ideas and pull requests are welcome. This page says how a change gets in, and which
+changes need a signed contributor agreement first.
+
+## Reporting
+
+- A bug or an idea: open an [issue](https://github.com/Northern-Peaks-Development/passlane/issues).
+- A vulnerability: report it privately, as [SECURITY.md](SECURITY.md) describes. Do not open a public
+  issue or pull request for it.
+
+## Making a change
+
+1. For anything larger than a small fix, open an issue first, so the approach is agreed before you
+   write the code.
+2. Fork the repository and work on a branch. One pull request per issue.
+3. Add unit tests for what you change, in the same pull request.
+4. Before you push:
+   ```bash
+   cargo fmt --all
+   cargo build --locked --workspace --all-targets
+   cargo test --locked --workspace
+   ```
+   A change to `passlane-core` must also pass `cargo test -p passlane-core --no-default-features`
+   (the configuration the iOS app uses).
+5. Run the commands you changed with the built binary, against a scratch vault, and say in the pull
+   request what you ran. Never test against a vault you care about.
+6. Open the pull request and describe what changed and why. Write `Fixes #<issue>` when it closes one.
+
+What happens next: a maintainer reads the change before CI runs on a pull request from a fork, GitHub
+Copilot reviews every pull request, and review comments are settled before the merge. Pull requests
+are squash-merged; your commit keeps you as its author.
+
+[AGENTS.md](AGENTS.md) describes the architecture and the conventions of the code and of the CLI's
+texts.
+
+## Licence of your contribution
+
+Passlane is licensed under [GPL-3.0-or-later](LICENSE). A contribution is made under the same
+licence: by opening a pull request you state that you wrote the change, or otherwise have the right to
+submit it, and that it may be distributed under GPL-3.0-or-later.
+
+For most of the repository that is all. For three crates it is not enough.
+
+## The contributor agreement for the core crates
+
+The Passlane iOS app links three crates of this repository:
+
+| Crate | Path |
+| --- | --- |
+| `passlane-core` | `crates/passlane-core/` |
+| `passlane-approval` | `crates/passlane-approval/` |
+| `passlane-ffi` | `crates/passlane-ffi/` |
+
+The app is distributed through the App Store under its own licence. That is possible only because
+the code of these crates has one copyright holder, who can license it under terms other than the GPL.
+Code that somebody else contributed under GPL-3.0-or-later alone could not be shipped in the app.
+
+So a pull request from outside the organization that changes a file under these three paths can be
+merged only after its author has signed the
+[contributor agreement](docs/contributor-agreement.md). The same holds for any file that these crates
+compile in, should one ever live outside the three paths. In the agreement you keep the copyright of
+your contribution and grant the project owner a licence that allows relicensing it.
+
+**Everything else needs no agreement**: the CLI (`src/`), `crates/passlane-agent`, the binding
+generators (`crates/uniffi-bindgen*`), the approval page (`page/`), tests, documentation and CI. Those
+contributions stay GPL-3.0-or-later like the rest.
+
+> The agreement is a **draft** that the project owner has not adopted yet (see the notice at its top).
+> Until it is adopted, it cannot be signed, and outside changes to the three crates wait. If your
+> change can be made in the CLI alone, it does not have to wait.
+
+### How to sign
+
+Signing is one comment on your pull request, from the GitHub account that authored the commits:
+
+> I have read the Passlane Contributor License Agreement, version 1.0, and I agree to it for this
+> and my future contributions to Passlane. My full name is ______________.
+
+You sign once; the agreement covers your later contributions too. A maintainer records the signature
+in [docs/outside-contributions.md](docs/outside-contributions.md) and labels the pull request
+`agreement-signed`.
+
+If you make the contribution as part of your job, or your employer has rights to what you write,
+read section 4 of the agreement first: you need your employer's permission, and the comment says you
+have it.
+
+### The check
+
+The `Contributor agreement` workflow runs on every pull request. It fails when the pull request comes
+from a fork, its author is not a member of the organization, and it changes a file under the three
+paths; it passes again when a maintainer adds the `agreement-signed` label. A failed check is not a
+judgement of the change. It tells the maintainer and you that a signature is needed.
+
+The check does not replace the maintainer's own look: it does not see a change that reaches the three
+crates in another way (a file they include from elsewhere, code copied from a third party).

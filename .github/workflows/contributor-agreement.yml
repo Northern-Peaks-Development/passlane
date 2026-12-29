@@ -1,0 +1,57 @@
+name: Contributor agreement
+
+# Flags a pull request from outside the organization that changes
+# passlane-core, passlane-approval or passlane-ffi: the iOS app links those
+# crates and is distributed under its own licence, so such a change needs a
+# signed contributor agreement before it can be merged (CONTRIBUTING.md,
+# passlane#204). A maintainer's `agreement-signed` label turns the check green.
+#
+# pull_request_target, not pull_request: the workflow and the script then come
+# from the base branch, so a pull request cannot edit its own check away, and
+# the check runs without waiting for a maintainer to approve a first-time
+# contributor's run. That trigger is safe here only because of three things,
+# which must stay true:
+#   - nothing from the pull request is checked out or run: the checkout below
+#     is the base branch, and the pull request is read through the API as a
+#     list of paths;
+#   - the token can read and nothing else, and no secret is used;
+#   - values from the pull request reach the shell as environment variables,
+#     never as text inside the script.
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, labeled, unlabeled]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: contributor-agreement-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Contributor agreement
+    runs-on: ubuntu-latest
+    steps:
+      # The base branch (the default for pull_request_target): this
+      # repository's own copy of the script, never the pull request's.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Does this pull request need a signed agreement?
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_REPO: ${{ github.repository }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          AUTHOR_ASSOCIATION: ${{ github.event.pull_request.author_association }}
+          LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          FILE_COUNT: ${{ github.event.pull_request.changed_files }}
+        run: |
+          set -o pipefail
+          gh api --paginate "repos/$BASE_REPO/pulls/$PR_NUMBER/files?per_page=100" \
+            --jq '.[] | .filename, (.previous_filename // empty)' > "$RUNNER_TEMP/changed-paths"
+          .github/scripts/contributor-agreement-check.sh < "$RUNNER_TEMP/changed-paths" | tee -a "$GITHUB_STEP_SUMMARY"

@@ -62,6 +62,7 @@ See the [full changelog](CHANGELOG.md) for earlier releases.
   - [Shell Completion](#shell-completion)
 - [Syncing data to your devices](#syncing-data-to-your-devices)
 - [Security](#security)
+- [Contributing and licence](#contributing-and-licence)
 - [Other Keepass compatible applications](#other-keepass-compatible-applications)
 
 ## Interactive Mode (REPL)
@@ -1024,6 +1025,12 @@ dependencies. The audit found 9 issues —
 All of them have been fixed.
 
 The full report is available in [docs/security-audit-2026-07-19.md](docs/security-audit-2026-07-19.md).
+
+## Contributing and licence
+
+Passlane is free software under [GPL-3.0-or-later](LICENSE). [CONTRIBUTING.md](CONTRIBUTING.md) says
+how to contribute, and which changes (those to the crates the iOS app links) need a signed
+contributor agreement first.
 
 ## Other Keepass compatible applications
 

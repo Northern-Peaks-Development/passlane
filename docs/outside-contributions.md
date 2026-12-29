@@ -1,0 +1,55 @@
+# Outside contributions and signed agreements
+
+The record behind the [contributor agreement](contributor-agreement.md): which merged changes came
+from outside the organization, whether any of them is in the code the iOS app links, and who has
+signed the agreement. [CONTRIBUTING.md](../CONTRIBUTING.md) says why this matters.
+
+The three crates the app links are `crates/passlane-core`, `crates/passlane-approval` and
+`crates/passlane-ffi`. They depend on each other and on no other crate of this workspace, and they
+include no file from outside their own directories.
+
+## Merged outside contributions
+
+As of 2026-12-29 (master at `134a589`):
+
+| Commit | Pull request | Author | Merged | Files | Touches the three crates |
+| --- | --- | --- | --- | --- | --- |
+| `ee77e49` | [#137](https://github.com/Northern-Peaks-Development/passlane/pull/137) Fix Ctrl+C after timed clipboard copies | Ashwath-001 | 2026-12-11 | `src/actions/{add,generate,mod,show}.rs`, `Cargo.toml` (the CLI package's dependencies), `Cargo.lock`, `CHANGELOG.md` | No: CLI only |
+| `afeac93` | [#140](https://github.com/Northern-Peaks-Development/passlane/pull/140) Lock session secrets in memory, best-effort | mortezashojaei | 2026-12-13 | `crates/passlane-agent/{Cargo.toml,src/lib.rs,src/locked.rs,src/server.rs,src/session.rs}`, `docs/features/session-agent.md`, `Cargo.lock`, `CHANGELOG.md` | No: `passlane-agent`, which the app does not link |
+
+Both are licensed under GPL-3.0-or-later like the rest of the repository, and neither needs an
+agreement. `passlane-agent` depends on `passlane-approval`, not the other way round, so nothing of
+`afeac93` is compiled into the three crates.
+
+Every commit that touches the three crates was authored by the project owner. Some carry
+`Co-Authored-By` lines of the AI tools the owner worked with; no commit there has an outside author
+or co-author.
+
+### How to check this again
+
+```bash
+# Authors of every commit that touches the three crates
+git log --format='%an <%ae>' -- crates/passlane-core crates/passlane-approval crates/passlane-ffi | sort | uniq -c
+
+# Co-authors named in those commits
+git log --format='%(trailers:key=Co-authored-by,valueonly)' -- crates/passlane-core crates/passlane-approval crates/passlane-ffi | sort | uniq -c
+
+# Merged pull requests that came from a fork
+gh pr list --state merged --limit 1000 --json number,author,isCrossRepository,title \
+  --jq '.[] | select(.isCrossRepository) | "\(.number) \(.author.login) \(.title)"'
+
+# Workspace crates the three crates depend on (expect only the three themselves)
+grep -n 'path = ' crates/passlane-core/Cargo.toml crates/passlane-approval/Cargo.toml crates/passlane-ffi/Cargo.toml
+```
+
+## Signed agreements
+
+Nobody has signed yet: the agreement is a draft.
+
+| GitHub account | Full name | Agreement version | Signing comment | Date |
+| --- | --- | --- | --- | --- |
+| | | | | |
+
+A maintainer adds a row when a contributor signs (the link goes to the comment itself), and only
+then labels the pull request `agreement-signed`. A later pull request by the same account gets the
+label once the row is found here.

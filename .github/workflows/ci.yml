@@ -23,6 +23,15 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all -- --check
 
+  contributor-agreement-check:
+    # The script behind the "Contributor agreement" workflow
+    # (contributor-agreement.yml), which decides whether an outside pull
+    # request needs a signed agreement (CONTRIBUTING.md, passlane#204).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: .github/scripts/contributor-agreement-check.test.sh
+
   test:
     runs-on: ubuntu-latest
     steps:
