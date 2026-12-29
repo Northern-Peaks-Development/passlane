@@ -240,7 +240,7 @@ fn dispatch(command: ReplCommand) -> Result<(), String> {
         } => {
             let file_path = resolve_file_argument(
                 file_path.as_deref(),
-                "Usage: import [otp] [--duplicates] <file> — a CSV file path is required",
+                "Usage: import [cards|notes|otp] [--duplicates] <file> — a CSV file path is required",
             )?;
             let action = ImportCsvAction {
                 file_path,

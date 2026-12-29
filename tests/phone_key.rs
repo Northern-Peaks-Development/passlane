@@ -1013,7 +1013,7 @@ fn saving_without_a_terminal_waits_for_its_approval() {
         String::from_utf8_lossy(&done.stderr)
     );
     assert!(
-        String::from_utf8_lossy(&done.stdout).contains("Imported 1 entries"),
+        String::from_utf8_lossy(&done.stdout).contains("Imported 1 entry"),
         "{}",
         String::from_utf8_lossy(&done.stdout)
     );
@@ -2200,7 +2200,7 @@ Received N characters.
     for gone in ["(request ", "accepted until", "Tip:", "Approval needed"] {
         assert!(!save.contains(gone), "'{gone}' left the block: {save}");
     }
-    assert!(save.contains("Imported 1 entries"), "{save}");
+    assert!(save.contains("Imported 1 entry"), "{save}");
 
     // An open, styled: the heading is the one emphasised line, the
     // expiry is dimmed, and the paste prompt carries no escape code.

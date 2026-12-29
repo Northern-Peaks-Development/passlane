@@ -1765,8 +1765,14 @@ impl PaymentVault for KeepassVault {
     }
 
     fn save_payment(&mut self, payment: PaymentCard) -> Result<(), Error> {
+        self.save_payments(std::slice::from_ref(&payment))
+    }
+
+    fn save_payments(&mut self, payments: &[PaymentCard]) -> Result<(), Error> {
         let group = self.find_or_create_group("Payments");
-        self.create_payment_entry(&group, &payment)?;
+        for payment in payments {
+            self.create_payment_entry(&group, payment)?;
+        }
         self.save_database()?;
         Ok(())
     }
@@ -1813,9 +1819,14 @@ impl NoteVault for KeepassVault {
     }
 
     fn save_note(&mut self, note: &Note) -> Result<(), Error> {
+        self.save_notes(std::slice::from_ref(note))
+    }
+
+    fn save_notes(&mut self, notes: &[Note]) -> Result<(), Error> {
         let group = self.find_or_create_group("Notes");
-        self.create_note_entry(&group, &note)
-            .expect("Failed to save note");
+        for note in notes {
+            self.create_note_entry(&group, note)?;
+        }
         self.save_database()?;
         Ok(())
     }
@@ -2313,6 +2324,63 @@ mod tests {
         assert_eq!(by_issuer_host.len(), 1);
         assert_eq!(by_issuer_host[0].website().as_deref(), Some("gitlab.com"));
         assert!(vault.find_totp(Some("example.org")).is_empty());
+    }
+
+    #[test]
+    fn save_payments_and_save_notes_save_every_entry() {
+        let path = scratch_vault_path();
+        let mut vault = KeepassVault::new(&path, "website-test-password", None, None).unwrap();
+        let card = |name: &str, number: &str| {
+            PaymentCard::new(
+                None,
+                name,
+                "Alice Example",
+                number,
+                "123",
+                Expiry {
+                    month: 4,
+                    year: 2031,
+                },
+                Some("blue"),
+                Some(&Address::new(
+                    None,
+                    "1 Main St, Apt 2",
+                    "Springfield",
+                    "US",
+                    Some("IL"),
+                    "62701",
+                )),
+                None,
+            )
+        };
+        vault
+            .save_payments(&[
+                card("Visa", "4111111111111111"),
+                card("Debit", "5500005555555559"),
+            ])
+            .unwrap();
+        vault
+            .save_notes(&[
+                Note::new(None, "Wifi", "ssid: home\nkey: 1234", None),
+                Note::new(None, "Door", "4711", None),
+            ])
+            .unwrap();
+        // Nothing to save is not an error.
+        vault.save_payments(&[]).unwrap();
+        vault.save_notes(&[]).unwrap();
+        drop(vault);
+        let vault = KeepassVault::open("website-test-password", &path, None, None).unwrap();
+        let cards = vault.find_payments();
+        assert_eq!(cards.len(), 2);
+        let visa = cards.iter().find(|c| c.name() == "Visa").unwrap();
+        assert_eq!(visa.number(), "4111111111111111");
+        let address = visa.billing_address().unwrap();
+        assert_eq!(address.street(), "1 Main St, Apt 2");
+        assert_eq!(address.state().map(String::as_str), Some("IL"));
+        let notes = vault.find_notes();
+        assert_eq!(notes.len(), 2);
+        let wifi = notes.iter().find(|n| n.title() == "Wifi").unwrap();
+        assert_eq!(wifi.content(), "ssid: home\nkey: 1234");
     }
 
     #[test]

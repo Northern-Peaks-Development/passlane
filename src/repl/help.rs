@@ -15,7 +15,7 @@ Available commands:
   edit [type] [pattern]   Edit an existing entry
   delete [type] [pattern] Delete an entry
   gen                     Generate a random password
-  import [otp] <file>     Import credentials (or TOTP entries) from a CSV file
+  import [type] <file>    Import credentials (or cards, notes, otp) from a CSV file
   export [type] <file>    Export entries to a CSV file
   unlock                  Store the active vault's master password in keychain
   lock                    Remove the active vault's master password from keychain
@@ -86,18 +86,25 @@ gen — Generate a random password
         ),
         "import" => println!(
             r#"
-import [otp] [--duplicates] <file> — Import credentials, or TOTP entries, from a CSV file
+import [cards|notes|otp] [--duplicates] <file> — Import entries from a CSV file
 
   import /path/to/file.csv      Import credentials
+  import cards cards.csv        Import payment cards
+  import notes notes.csv        Import secure notes
   import otp codes.csv          Import TOTP entries
   import --duplicates file.csv  Import also what is already in the vault
 
-  A row whose entry is already in the vault (a credential with the same
-  title and username, a TOTP entry with the same label and issuer) is
-  skipped, so a file can be imported again.
+  A row whose entry is already in the vault is skipped, so a file can be
+  imported again: a credential with the same title and username, a card
+  with the same name and number, a note with the same title and content,
+  a TOTP entry with the same label and issuer.
 
   A credentials file should have columns: username, password, title
   (older exports with a 'service' column are also accepted)
+  A cards file is a file written by 'export cards': name, number, expiry
+  (MM/YYYY); optional are name_on_card, cvv, color, billing_street,
+  billing_zip, billing_city, billing_state and billing_country
+  A notes file is a file written by 'export notes': title, note
   A TOTP file should have columns: label, secret
   (issuer, algorithm, period, digits and website are optional)
 
