@@ -780,6 +780,8 @@ format `passlane csv -o` imports.
 
 An export checks first that it can write the file: when its folder does not exist, the export ends
 with `Could not write '<file>': …` before the vault is opened and before anything is asked.
+On macOS and Linux an export does not write through a symbolic link: a link at the export's path is
+refused, and an existing regular file is overwritten.
 
 ### Scripting and Automation
 
