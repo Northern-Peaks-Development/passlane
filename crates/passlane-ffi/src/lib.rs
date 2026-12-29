@@ -14,10 +14,18 @@
 //! secret inside a list or DTO. A password, a TOTP seed, a note body or a
 //! card field is fetched through [`PasslaneVault::secret`] — one field per
 //! call — as [`SecretBytes`], whose buffer is zeroized when the foreign
-//! side releases it. The master password and the challenge secret are
-//! zeroized at this boundary too, on every path including failure: core
-//! zeroizes its own copies on drop, and this crate scrubs the copies the
-//! foreign side handed over.
+//! side releases it. A search reads the listed fields from the stored
+//! entries (core's `KeepassVault::summaries`) and builds no entry with
+//! its secrets on the way.
+//!
+//! # The key is used for the open and not kept
+//!
+//! The vault is opened for reading (core's
+//! `KeepassVault::open_for_reading`): the phone never saves, so the open
+//! vault holds no master password, no keyfile content and no challenge
+//! secret. This crate scrubs the copies of the password and the secret
+//! that the foreign side handed over as soon as the open has used them,
+//! on every path including failure.
 //!
 //! # Known limitation: UniFFI's transport buffers are not wiped
 //!
@@ -29,10 +37,12 @@
 //! constructed from a string param would cross the very same buffer).
 //! Every copy this crate and core own *is* scrubbed: the decoded inputs,
 //! the fetch intermediates, the `SecretBytes` buffer, the worker's
-//! opening credentials. What remains is one unwiped transport copy per
-//! crossing, freed back to the allocator — the same residual exposure
+//! opening credentials. What remains is the unwiped transport copy of
+//! each crossing, freed back to the allocator — the same residual exposure
 //! UniFFI gives every secret-bearing consumer, accepted here explicitly
-//! rather than papered over.
+//! rather than papered over. A secret going out has a second one: the
+//! byte vector `as_bytes` returns, which the transport copy is written
+//! from (see [`SecretBytes::as_bytes`]).
 //!
 //! # Threading
 //!
@@ -65,7 +75,7 @@ use passlane_core::vault::kdf_params::{
     KdfLimitExceeded, KdfLimits, KdfParameter as CoreKdfParameter, OpenError,
 };
 use passlane_core::vault::keepass_vault::KeepassVault;
-use passlane_core::vault::vault_trait::{NoteVault, PasswordVault, PaymentVault, TotpVault};
+use passlane_core::vault::summary::EntryKind;
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -97,6 +107,17 @@ pub enum SecretField {
     CardCvv,
 }
 
+impl From<ItemType> for EntryKind {
+    fn from(item_type: ItemType) -> Self {
+        match item_type {
+            ItemType::Credential => EntryKind::Credential,
+            ItemType::Payment => EntryKind::Payment,
+            ItemType::Note => EntryKind::Note,
+            ItemType::Totp => EntryKind::Totp,
+        }
+    }
+}
+
 impl From<SecretField> for CoreSecretField {
     fn from(field: SecretField) -> Self {
         match field {
@@ -115,9 +136,15 @@ impl From<SecretField> for CoreSecretField {
 /// keys (convenience mode) and recovery secrets — the same key material.
 /// A hardware-key variant would need USB, which the phone does not have.
 ///
-/// The secret never appears in `Debug` output, and is scrubbed in place
-/// the moment the factor is converted to core's own
-/// [`CoreChallengeFactor`] — the only thing this crate ever does with it.
+/// The Rust value is scrubbed in place the moment the factor is converted
+/// to core's own [`CoreChallengeFactor`] — the only thing this crate ever
+/// does with it — and its Rust `Debug` output leaves the secret out.
+///
+/// Both are the Rust type's. The generated foreign type is a plain enum
+/// that holds the secret as a string: what it prints as is the
+/// consumer's to define (in Swift, a `CustomStringConvertible` and
+/// `CustomDebugStringConvertible` conformance), and the foreign copy of
+/// the string is the consumer's to drop.
 #[derive(uniffi::Enum)]
 pub enum ChallengeFactor {
     /// The HMAC-SHA1 secret as hex (40 characters for a 20-byte key;
@@ -290,8 +317,8 @@ impl fmt::Display for CoreError {
 }
 
 /// A secret fetched one field at a time. The buffer is zeroized when the
-/// object is released — the foreign side's own copies of the bytes are
-/// its business, and `as_bytes` says so.
+/// object is released — the copies `as_bytes` makes are not, and it says
+/// which they are.
 #[derive(uniffi::Object)]
 pub struct SecretBytes {
     bytes: Zeroizing<Vec<u8>>,
@@ -299,9 +326,18 @@ pub struct SecretBytes {
 
 #[uniffi::export]
 impl SecretBytes {
-    /// The secret as raw bytes. This is a copy: whatever the foreign side
-    /// builds from it (`String`, `Data`, …) outlives this object and is
-    /// *not* zeroized with it, so the caller should wipe it when done.
+    /// The secret as raw bytes. Each call makes copies that are *not*
+    /// zeroized with this object:
+    ///
+    /// - two on the Rust side, freed without a wipe once the call has
+    ///   returned: the byte vector this method returns, and the transport
+    ///   buffer UniFFI writes it into (which it grows as it writes, so an
+    ///   earlier, smaller block can hold a part of the secret too);
+    /// - whatever the foreign side builds from the bytes (`String`,
+    ///   `Data`, …), which outlives this object, so the caller should
+    ///   wipe it when done.
+    ///
+    /// So call it once per use and not in a loop.
     pub fn as_bytes(&self) -> Vec<u8> {
         self.bytes.to_vec()
     }
@@ -325,7 +361,8 @@ impl fmt::Debug for SecretBytes {
 
 /// An open, read-only view of one vault. Built by [`PasslaneVault::open`],
 /// which runs the key derivation and fails on a wrong password, a missing
-/// keyfile or a challenge factor that does not answer.
+/// keyfile or a challenge factor that does not answer. The open vault
+/// holds the decrypted entries and nothing of its key.
 ///
 /// The keepass-ng database behind it lives on a dedicated worker thread
 /// (see the module docs); each method call is served there in order.
@@ -369,7 +406,8 @@ impl PasslaneVault {
     /// Open the vault at `path` with its master password, an optional
     /// keyfile and an optional challenge-response factor. The password and
     /// the challenge secret are zeroized on this side once the open has
-    /// used them, whether it succeeded or failed.
+    /// used them, whether it succeeded or failed, and the open vault keeps
+    /// neither, nor the keyfile's content: it is opened for reading.
     ///
     /// `max_kdf_memory_bytes` is the most memory the vault's key
     /// derivation may ask for, for a process with a small budget (the
@@ -389,26 +427,25 @@ impl PasslaneVault {
             None => KdfLimits::default(),
         };
         // Zeroizing from the moment it arrives: the param is the copy the
-        // foreign side handed over; core makes (and zeroizes on drop) its
-        // own copies.
+        // foreign side handed over, and core keeps none of its own.
         let password = Zeroizing::new(password);
         // Converted (and the FFI copy of the secret scrubbed) before the
         // thread exists, so a conversion error or a failed spawn leaves
         // nothing behind either.
         let challenge = challenge.map(ChallengeFactor::into_core).transpose()?;
         Self::open_on_worker(move || {
-            let vault = KeepassVault::open_with_limits(
+            let vault = KeepassVault::open_for_reading(
                 &password,
                 &path,
                 keyfile_path,
                 challenge.as_ref(),
                 limits,
             );
-            // Core has copied both into the vault it returned, so the
-            // boundary copies have nothing left to protect — scrub
-            // them now (Zeroizing/ZeroizeOnDrop on drop) instead of
-            // holding them for the whole session the request loop
-            // runs. A panic inside the open drops them as it unwinds.
+            // The open has used both and the vault it returned keeps
+            // neither — scrub them now (Zeroizing/ZeroizeOnDrop on
+            // drop) instead of holding them for the whole session the
+            // request loop runs. A panic inside the open drops them as
+            // it unwinds.
             drop(password);
             drop(challenge);
             vault.map_err(CoreError::from)
@@ -514,7 +551,7 @@ impl PasslaneVault {
 }
 
 /// Serve the vault's requests until the `PasslaneVault` side drops its
-/// sender — then drop the vault, zeroizing the master password core keeps.
+/// sender — then drop the vault.
 fn serve_requests(vault: KeepassVault, requests: mpsc::Receiver<Request>) {
     for request in requests {
         match request {
@@ -576,87 +613,40 @@ fn worker_gone() -> CoreError {
     }
 }
 
-/// The metadata-only summaries one search returns. Core loads whole
-/// entities (the decrypted database is in memory anyway); the secrets in
-/// them stay on this side of the boundary and are dropped with the
-/// entities here.
+/// The metadata-only summaries one search returns: core's list read
+/// (`KeepassVault::summaries`), which takes the listed fields from the
+/// stored entries and copies no secret field. The matching is core's: the
+/// CLI's rule for credentials and TOTP entries, and for notes and cards
+/// (which the CLI lists whole) a case-insensitive substring match over
+/// the title or the name. An empty query matches everything.
 fn search_entries(
     vault: &KeepassVault,
     query: &str,
     item_type: ItemType,
 ) -> Result<Vec<EntrySummary>, CoreError> {
-    let summaries = match item_type {
-        ItemType::Credential => vault
-            .grep(Some(query))
-            .into_iter()
-            .map(|c| EntrySummary {
-                id: c.uuid().to_string(),
-                title: c.title().to_string(),
-                username: summary_username(c.username()),
-                url: c.url().map(str::to_string),
-                item_type,
-                website: None,
-            })
-            .collect(),
-        ItemType::Payment => vault
-            .find_payments()
-            .into_iter()
-            .filter(|p| matches_query(query, &[p.name()]))
-            .map(|p| EntrySummary {
-                id: p.id().to_string(),
-                title: p.name().to_string(),
-                username: None,
-                url: None,
-                item_type,
-                website: None,
-            })
-            .collect(),
-        ItemType::Note => vault
-            .find_notes()
-            .into_iter()
-            .filter(|n| matches_query(query, &[n.title()]))
-            .map(|n| EntrySummary {
-                id: n.id().to_string(),
-                title: n.title().to_string(),
-                username: None,
-                url: None,
-                item_type,
-                website: None,
-            })
-            .collect(),
-        ItemType::Totp => vault
-            .find_totp(Some(query))
-            .into_iter()
-            .map(|t| EntrySummary {
-                id: t.id().to_string(),
-                title: t.label().to_string(),
-                username: None,
-                url: None,
-                item_type,
-                website: t.website(),
-            })
-            .collect(),
-    };
+    let summaries = vault
+        .summaries(item_type.into(), Some(query))
+        .into_iter()
+        .map(|summary| EntrySummary {
+            id: summary.id.to_string(),
+            title: summary.title,
+            username: summary.username.as_deref().and_then(summary_username),
+            url: summary.url,
+            item_type,
+            website: summary.website,
+        })
+        .collect();
     Ok(summaries)
 }
 
-/// The CLI's matching rule for the kinds core takes no query for (the CLI
-/// simply lists all notes and cards): a case-insensitive substring match
-/// over the fields a list row shows. An empty query matches everything.
-fn matches_query(query: &str, fields: &[&str]) -> bool {
-    let needle = query.to_lowercase();
-    query.is_empty() || fields.iter().any(|f| f.to_lowercase().contains(&needle))
-}
-
-/// The username of an [`EntrySummary`]: `None` when absent. Core's loader
-/// fills a missing `UserName` field with its `"(no username)"` display
-/// placeholder, which is not account metadata — AutoFill matches on this
-/// value — so the placeholder maps to `None`. That costs a corner: a user
-/// who literally stores `"(no username)"` as their username is
-/// indistinguishable at this boundary, because the entity has already
-/// lost the field's absence. Preserving it would mean changing core's
-/// entity semantics for every CLI display; the mapping keeps the loss
-/// here, documented, instead.
+/// The username of an [`EntrySummary`]: `None` when absent. Core's
+/// entity loader fills a missing `UserName` field with its
+/// `"(no username)"` display placeholder, which is not account metadata —
+/// AutoFill matches on this value — so the placeholder maps to `None`.
+/// Core's summaries say `None` for a missing field themselves; the
+/// mapping stays so that a search answers as it did when it was built
+/// from the entities, which costs a corner: a user who literally stores
+/// `"(no username)"` as their username has none here.
 fn summary_username(value: &str) -> Option<String> {
     match value {
         "" | "(no username)" => None,
@@ -705,6 +695,7 @@ fn parse_id(id: &str) -> Result<Uuid, CoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use passlane_core::vault::vault_trait::PasswordVault;
 
     /// A new one-credential vault in `dir`, opened through the surface.
     fn open_new_vault(dir: &std::path::Path) -> PasslaneVault {

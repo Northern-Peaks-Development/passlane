@@ -523,3 +523,109 @@ fn a_totp_summary_carries_its_website() {
         }
     }
 }
+
+/// A search answers with the entries of core's entity lists, in their
+/// order and with their texts, for every kind and query.
+#[test]
+fn a_search_lists_what_the_entity_lists_hold() {
+    let fixture = Fixture::plain("lists");
+    let vault = fixture.open();
+    let entities = KeepassVault::open(PASSWORD, &fixture.vault_path, None, None).unwrap();
+    let summary = |id: String, title: &str, item_type| EntrySummary {
+        id,
+        title: title.to_string(),
+        username: None,
+        url: None,
+        item_type,
+        website: None,
+    };
+    for query in [
+        "", "git", "GITHUB", "user", "wifi", "person", "example", "zzz",
+    ] {
+        let contains = |text: &str| text.to_lowercase().contains(&query.to_lowercase());
+        let credentials: Vec<EntrySummary> = entities
+            .grep(Some(query))
+            .iter()
+            .map(|c| EntrySummary {
+                username: Some(c.username().to_string()),
+                url: c.url().map(str::to_string),
+                ..summary(c.uuid().to_string(), c.title(), ItemType::Credential)
+            })
+            .collect();
+        let payments: Vec<EntrySummary> = entities
+            .find_payments()
+            .iter()
+            .filter(|p| contains(p.name()))
+            .map(|p| summary(p.id().to_string(), p.name(), ItemType::Payment))
+            .collect();
+        let notes: Vec<EntrySummary> = entities
+            .find_notes()
+            .iter()
+            .filter(|n| contains(n.title()))
+            .map(|n| summary(n.id().to_string(), n.title(), ItemType::Note))
+            .collect();
+        let totps: Vec<EntrySummary> = entities
+            .find_totp(Some(query))
+            .iter()
+            .map(|t| EntrySummary {
+                website: t.website(),
+                ..summary(t.id().to_string(), t.label(), ItemType::Totp)
+            })
+            .collect();
+        for (item_type, expected) in [
+            (ItemType::Credential, credentials),
+            (ItemType::Payment, payments),
+            (ItemType::Note, notes),
+            (ItemType::Totp, totps),
+        ] {
+            assert_eq!(
+                vault.search(query.to_string(), item_type).unwrap(),
+                expected,
+                "{item_type:?} {query:?}"
+            );
+        }
+    }
+    // Every kind had something to compare.
+    for item_type in [
+        ItemType::Credential,
+        ItemType::Payment,
+        ItemType::Note,
+        ItemType::Totp,
+    ] {
+        assert!(!vault.search(String::new(), item_type).unwrap().is_empty());
+    }
+}
+
+/// The vault behind the surface is opened for reading: opening it leaves
+/// the file and its folder as they were, with a keyfile and a challenge
+/// secret as with a password alone.
+#[test]
+fn an_open_vault_leaves_its_file_and_folder_as_they_were() {
+    for fixture in [
+        Fixture::plain("untouched"),
+        Fixture::with_keyfile("untouched-keyfile"),
+        Fixture::with_challenge("untouched-challenge"),
+    ] {
+        let folder = || {
+            let mut names: Vec<_> =
+                std::fs::read_dir(std::path::Path::new(&fixture.vault_path).parent().unwrap())
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+            names.sort();
+            names
+        };
+        let (bytes, names) = (std::fs::read(&fixture.vault_path).unwrap(), folder());
+        let vault = fixture.open();
+        assert_eq!(
+            vault
+                .search(String::new(), ItemType::Credential)
+                .unwrap()
+                .len(),
+            1
+        );
+        drop(vault);
+        assert_eq!(std::fs::read(&fixture.vault_path).unwrap(), bytes);
+        assert_eq!(folder(), names);
+    }
+}
