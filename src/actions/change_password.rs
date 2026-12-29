@@ -16,13 +16,16 @@ impl ChangePasswordAction {
 impl Action for ChangePasswordAction {
     fn run(&self) -> Result<String, Error> {
         let config = vault_registry::current()?;
+        // The enrolled factor, whichever kind it is: a connected YubiKey,
+        // or the phone-held key's link transport for a phone-gated vault.
+        // Before the password is asked for: a hardware key that is not
+        // connected ends the command with nothing typed (passlane#184).
+        // Resolving the factor asks and waits for nothing.
+        let challenge_factor = crate::actions::enrolled_challenge_factor(&config)?;
         let current_pwd = ask_master_password(Some(&format!(
             "Please enter current master password of vault '{}'",
             config.name
         )));
-        // The enrolled factor, whichever kind it is: a connected YubiKey,
-        // or the phone-held key's link transport for a phone-gated vault.
-        let challenge_factor = crate::actions::enrolled_challenge_factor(&config)?;
 
         let mut vault = KeepassVault::open_with_challenge_factor(
             &current_pwd,
