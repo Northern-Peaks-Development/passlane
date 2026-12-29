@@ -131,8 +131,20 @@ impl ChallengeFactor {
     /// callers can check before asking for the master password.
     #[cfg(feature = "usb")]
     pub fn yubikey(slot: u8, serial: Option<u32>) -> Result<Self, Error> {
+        Self::yubikey_for(slot, serial, friendly_device_error)
+    }
+
+    /// [`Self::yubikey`], with the caller's message for a key that could
+    /// not be found: `explain` gets keepass-ng's error and says what the
+    /// key was looked for (see [`crate::hwkey::key_lookup_error`]).
+    #[cfg(feature = "usb")]
+    pub(crate) fn yubikey_for(
+        slot: u8,
+        serial: Option<u32>,
+        explain: impl FnOnce(DatabaseKeyError) -> Error,
+    ) -> Result<Self, Error> {
         validate_slot(slot)?;
-        let device = ChallengeResponseKey::get_yubikey(serial).map_err(friendly_device_error)?;
+        let device = ChallengeResponseKey::get_yubikey(serial).map_err(explain)?;
         Ok(Self::Yubikey {
             slot,
             serial: Some(device.serial_number),

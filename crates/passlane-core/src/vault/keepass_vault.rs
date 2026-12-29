@@ -67,6 +67,12 @@ fn explain_open_error(e: &DatabaseOpenError) -> String {
     {
         return message.to_string();
     }
+    // A hardware key that was gone when its challenge came.
+    if let DatabaseOpenError::Key(key_error) = e
+        && let Some(message) = crate::hwkey::missing_key_message(key_error)
+    {
+        return message;
+    }
     // The Api variant (and thus the "Wrong CRC" string match) only exists
     // with the `usb` feature; without hardware keys there is no touch to
     // miss, so the raw error message is already the right answer.
@@ -105,6 +111,12 @@ impl From<DatabaseSaveError> for Error {
             && let Some(message) = external_responder_message(key_error)
         {
             return Error::new(message);
+        }
+        // A hardware key that was gone when the save's challenge came.
+        if let DatabaseSaveError::Key(key_error) = &e
+            && let Some(message) = crate::hwkey::missing_key_message(key_error)
+        {
+            return Error::new(&message);
         }
         Error {
             message: e.to_string(),
@@ -1917,6 +1929,20 @@ mod tests {
         assert_eq!(wrong.message, DatabaseKeyError::IncorrectKey.to_string());
         let wrong: Error = DatabaseSaveError::Key(DatabaseKeyError::IncorrectKey).into();
         assert_eq!(wrong.message, DatabaseKeyError::IncorrectKey.to_string());
+    }
+
+    /// A hardware key unplugged between the lookup and the challenge:
+    /// keepass-ng's "Challenge-response key with serial number … not
+    /// found." is reported in passlane's words (passlane#181).
+    #[test]
+    fn a_key_gone_at_its_challenge_is_reported_as_not_connected() {
+        let gone =
+            || DatabaseKeyError::ChallengeResponse(ChallengeResponseKeyError::KeyNotFound(42));
+        let expected = "Hardware key (serial 42) is not connected. Connect the key and try again.";
+        let opening: Error = DatabaseOpenError::Key(gone()).into();
+        assert_eq!(opening.message, expected);
+        let saving: Error = DatabaseSaveError::Key(gone()).into();
+        assert_eq!(saving.message, expected);
     }
 
     #[test]

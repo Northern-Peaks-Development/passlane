@@ -12,6 +12,11 @@ categories = ["cryptography"]
 
 [dependencies]
 anyhow = "1.0.56"
+# keepass-ng's USB backend, named here only for its error type: "no device
+# is connected" arrives as its `DeviceNotFound`, which the hardware-key
+# messages have to recognise. Same version line and backend as keepass-ng
+# depends on, so both name one type.
+challenge_response = { version = "0.5.46", optional = true }
 chrono = { version = "0.4.19", features = ["serde"] }
 keepass-ng = { version = "0.12", features = ["save_kdbx4", "totp", "challenge_response"] }
 log = "0.4.16"
@@ -32,4 +37,4 @@ default = []
 # keepass-ng's challenge_response_usb feature, which pulls in libusb — the
 # one dependency mobile platforms (iOS) cannot take. Off by default so
 # passlane-core stays USB-free; the passlane CLI enables it.
-usb = ["keepass-ng/challenge_response_usb"]
+usb = ["keepass-ng/challenge_response_usb", "dep:challenge_response"]

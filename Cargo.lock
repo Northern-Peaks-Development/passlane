@@ -2968,6 +2968,7 @@ name = "passlane-core"
 version = "4.0.0"
 dependencies = [
  "anyhow",
+ "challenge_response",
  "chrono",
  "keepass-ng",
  "log",
