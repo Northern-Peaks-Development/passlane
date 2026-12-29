@@ -7,7 +7,8 @@
 // is the Passlane app's: the page says so and answers nothing.
 //
 // Fragment: #<envelope base64url> — the request travels entirely in the
-// fragment; the page host never receives it (SPEC §1/§6).
+// fragment; the page host never receives it (SPEC §1/§6). The page
+// removes it from its address as soon as it is read (js/fragment.js).
 //
 // The request is HPKE-sealed to the page's pinned ECDH key (routed by the
 // header's rkid); the reply is sealed back to the CLI's key and signed
@@ -24,6 +25,7 @@ import {
   responseKeyBytes,
   UnsupportedVersionError,
 } from "./envelope.js";
+import { takeFragment } from "./fragment.js";
 import { hpkeOpen, hpkeSeal, kid } from "./hpke.js";
 import { getApprover } from "./keystore.js";
 import { ecdsaDerToRaw, fromUtf8, nowSeconds, toBase64Url } from "./lib.js";
@@ -312,13 +314,17 @@ function fromChallenge(challengeB64Url) {
 }
 
 async function main() {
+  // The request is read out of the address and taken out of it, before
+  // anything else happens on the page (js/fragment.js).
+  const hash = takeFragment();
   // Vault keys an earlier version of this page stored in this browser
   // are deleted on load, with a notice that names their vaults.
   await showRemovedKeysNotice();
-  const fragment = decodeURIComponent(location.hash.replace(/^#/, ""));
+  const fragment = decodeURIComponent(hash.replace(/^#/, ""));
   if (!fragment) {
     $("status").textContent =
-      "Nothing to approve: open this page through the link passlane printed (the request rides the link's #fragment).";
+      "Nothing to approve: open this page through the link passlane printed (the request rides the link's #fragment). " +
+      "The page takes the request out of its address once it is read, so after a reload the link has to be opened again.";
     return;
   }
   let envelope;
