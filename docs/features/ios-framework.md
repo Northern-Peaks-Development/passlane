@@ -183,6 +183,38 @@ panics to unwind, which the workspace's `Cargo.toml` states for the
 release profile; a build of the framework with `panic = "abort"` would
 end the app's process instead.
 
+### Lists, and what an open vault holds
+
+`PasslaneVault.search` is core's list read (`KeepassVault::summaries`):
+it takes the id, the title, the user name, the URL and the website from
+the stored entries and reads no secret field of any entry, so a list of
+the whole vault costs a walk over it and no copy of a password, a card
+number, a note body or a one-time-password seed. The entries, their
+order and their texts are those of the entity lists the CLI shows. Each
+call walks the vault once for one kind: a caller that shows one kind asks
+for that kind.
+
+The vault behind the object is opened for reading
+(`KeepassVault::open_for_reading`): the master password, the keyfile's
+content and the challenge secret are used for the open and not kept, so
+an open vault holds the decrypted entries and nothing of its key. When
+the surface gains a save, the open that keeps the key
+(`open_with_limits`) is the one to use for it.
+
+Two things are the consumer's:
+
+- `ChallengeFactor` is generated as a plain Swift enum with the secret as
+  a `String`. The redacted `Debug` output is the Rust type's; the app
+  gives the Swift type its own `description` and `debugDescription`.
+- `SecretBytes.asBytes()` copies: each call leaves the returned byte
+  vector and UniFFI's transport buffer on the Rust side, freed without a
+  wipe, next to whatever Swift builds from the bytes. Call it once per
+  use.
+
+`crates/passlane-ffi/tests/freed_memory.rs` runs the searches with an
+allocator that looks into every freed block, over a vault whose secret
+fields are marker texts.
+
 ### The submodule pin
 
 The app repo consumes this surface by moving its passlane git-submodule

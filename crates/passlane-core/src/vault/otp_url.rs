@@ -31,6 +31,156 @@ pub(crate) fn parse_otp_url(url: &str) -> Result<TOTP, TOTPError> {
     Ok(totp)
 }
 
+/// What a list shows of a stored `otpauth://` URL: everything but the seed.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct OtpMetadata {
+    pub label: String,
+    pub issuer: Option<String>,
+}
+
+impl OtpMetadata {
+    fn of(totp: &TOTP) -> Self {
+        Self {
+            label: totp.label.clone(),
+            issuer: totp.issuer.clone(),
+        }
+    }
+}
+
+/// The seed that stands in for the URL's own while its other parts are
+/// parsed: 16 base32 characters, ten bytes, so it reads back as written.
+const STAND_IN_SEED: &str = "PASSLANESTANDINA";
+/// The stand-in for a `secret` parameter that a later one overrides.
+const STAND_IN_OVERRIDDEN: &str = "PASSLANESTANDINB";
+
+/// The label and the issuer of an `otpauth://` URL, for a list and for
+/// deciding whether an entry is a one-time-password entry at all. It is
+/// `Ok` exactly when [`parse_otp_url`] is, with the same label and issuer.
+///
+/// [`parse_otp_url`] hands the whole URL to a URL parser, which builds
+/// its own copies of it, the seed included, and frees them as they are.
+/// A list reads every entry and needs no seed, so this parses a copy of
+/// the URL in which a stand-in has taken the seed's place, and checks the
+/// seed itself where it lies: it is valid when each of its characters is
+/// one of base32's.
+///
+/// The parser has the last word on what the URL's parameters are. When it
+/// did not read the stand-in as the seed (a URL whose query this function
+/// reads differently), the URL is parsed whole, as before.
+pub(crate) fn parse_otp_url_metadata(url: &str) -> Result<OtpMetadata, TOTPError> {
+    let whole = |url: &str| parse_otp_url(url).map(|totp| OtpMetadata::of(&totp));
+    let Some(SeedReplaced {
+        url: without_seed,
+        seed_is_base32,
+    }) = replace_seed(url)
+    else {
+        // No `secret` parameter was found: there is nothing to keep out
+        // of the parser, and it says what the URL is.
+        return whole(url);
+    };
+    match parse_otp_url(&without_seed) {
+        Ok(totp) if totp.get_secret() == STAND_IN_SEED => {
+            if seed_is_base32 {
+                Ok(OtpMetadata::of(&totp))
+            } else {
+                Err(TOTPError::Base32)
+            }
+        }
+        // The parser took something else for the seed, or found none.
+        Ok(_) | Err(TOTPError::Base32 | TOTPError::MissingField(_)) => whole(url),
+        // A URL that is none, another scheme, a period or a digit count
+        // that is no number: none of these depends on the seed.
+        Err(e) => Err(e),
+    }
+}
+
+/// A URL with stand-ins for the values of its `secret` parameters.
+struct SeedReplaced {
+    url: String,
+    /// Whether the value the parser takes for the seed, the last `secret`
+    /// parameter's, is base32 text.
+    seed_is_base32: bool,
+}
+
+/// `url` with the value of every `secret` parameter replaced, the last
+/// one's by [`STAND_IN_SEED`]. `None` when the query has no such
+/// parameter. The values are read in place; no copy of one is made.
+fn replace_seed(url: &str) -> Option<SeedReplaced> {
+    // The URL parser drops the spaces and control characters that end a
+    // URL, so they are no part of the last parameter's value.
+    let end = url.trim_end_matches(|c: char| c <= ' ').len();
+    let end = url[..end].find('#').unwrap_or(end);
+    let query_start = url[..end].find('?')? + 1;
+
+    // The value of each `secret` parameter, as a range of `url`.
+    let mut values = Vec::new();
+    let mut pair_start = query_start;
+    for pair in url[query_start..end].split('&') {
+        if let Some((key, value)) = pair.split_once('=') {
+            if component_bytes(key).eq("secret".bytes()) {
+                let value_start = pair_start + key.len() + 1;
+                values.push(value_start..value_start + value.len());
+            }
+        } else if component_bytes(pair).eq("secret".bytes()) {
+            // A parameter without `=` has an empty value.
+            values.push(pair_start + pair.len()..pair_start + pair.len());
+        }
+        pair_start += pair.len() + 1;
+    }
+    let seed = values.last()?.clone();
+    let seed_is_base32 = component_bytes(&url[seed]).all(is_base32_byte);
+
+    let mut replaced = String::with_capacity(url.len() + values.len() * STAND_IN_SEED.len());
+    let mut copied = 0;
+    for (index, value) in values.iter().enumerate() {
+        replaced.push_str(&url[copied..value.start]);
+        replaced.push_str(if index + 1 == values.len() {
+            STAND_IN_SEED
+        } else {
+            STAND_IN_OVERRIDDEN
+        });
+        copied = value.end;
+    }
+    replaced.push_str(&url[copied..]);
+    Some(SeedReplaced {
+        url: replaced,
+        seed_is_base32,
+    })
+}
+
+/// The characters keepass-ng's seed decoding accepts (RFC 4648 base32
+/// with padding): upper-case letters, the digits 2 to 7, and `=` in any
+/// place. It accepts text of any length made of these.
+fn is_base32_byte(byte: u8) -> bool {
+    byte.is_ascii_uppercase() || (b'2'..=b'7').contains(&byte) || byte == b'='
+}
+
+/// The bytes of a query component as the URL parser hands them on: tabs
+/// and line breaks are dropped (it removes them from the whole URL), `+`
+/// is a space, and `%` with two hex digits is the byte they name.
+fn component_bytes(raw: &str) -> impl Iterator<Item = u8> + '_ {
+    let mut bytes = raw
+        .bytes()
+        .filter(|byte| !matches!(byte, b'\t' | b'\n' | b'\r'));
+    std::iter::from_fn(move || match bytes.next()? {
+        b'+' => Some(b' '),
+        b'%' => {
+            let mut ahead = bytes.clone();
+            match (
+                ahead.next().and_then(hex_value),
+                ahead.next().and_then(hex_value),
+            ) {
+                (Some(high), Some(low)) => {
+                    bytes = ahead;
+                    Some(high << 4 | low)
+                }
+                _ => Some(b'%'),
+            }
+        }
+        byte => Some(byte),
+    })
+}
+
 /// Whether the URL's query has a parameter with this name, read the way
 /// keepass-ng's parser reads it (a percent-encoded name is decoded, `+` is
 /// a space), so the answer agrees with which parameters that parser saw.
@@ -235,5 +385,139 @@ mod tests {
         assert!(decoded_equals("%zz", "%zz"));
         assert!(!decoded_equals("digit", "digits"));
         assert!(!decoded_equals("digitss", "digits"));
+    }
+
+    // --- The label and the issuer, read without the seed ---
+
+    /// The two reads agree on `url`: both fail, or both give the same
+    /// label and issuer.
+    fn assert_metadata_agrees(url: &str) {
+        let whole = parse_otp_url(url).map(|totp| OtpMetadata::of(&totp));
+        let metadata = parse_otp_url_metadata(url);
+        assert_eq!(metadata.as_ref().ok(), whole.as_ref().ok(), "{url:?}");
+        assert_eq!(metadata.is_ok(), whole.is_ok(), "{url:?}");
+    }
+
+    #[test]
+    fn metadata_is_the_label_and_the_issuer_of_the_whole_parse() {
+        let metadata = parse_otp_url_metadata(&url("&issuer=Example%20Inc")).unwrap();
+        assert_eq!(metadata.label, "Example:alice@example.com");
+        assert_eq!(metadata.issuer.as_deref(), Some("Example Inc"));
+        let metadata = parse_otp_url_metadata(&url("")).unwrap();
+        assert_eq!(metadata.issuer, None);
+    }
+
+    #[test]
+    fn metadata_agrees_with_the_whole_parse_on_urls_of_every_shape() {
+        let s = RFC_SECRET_SHA1;
+        let urls = [
+            url(""),
+            url("&issuer=Example&digits=8&period=60&algorithm=SHA256"),
+            // The seed in other places of the query, and more than once.
+            format!("otpauth://totp/a?issuer=b&secret={s}"),
+            format!("otpauth://totp/a?issuer=b&secret={s}&digits=6"),
+            format!("otpauth://totp/a?secret=not-base32&secret={s}"),
+            format!("otpauth://totp/a?secret={s}&secret=not-base32"),
+            format!("otpauth://totp/a?secret={s}&secret"),
+            format!("otpauth://totp/a?secret={s}&secret="),
+            "otpauth://totp/a?secret".to_string(),
+            "otpauth://totp/a?secret=".to_string(),
+            // Names and values the parser decodes.
+            format!("otpauth://totp/a?%73ecret={s}"),
+            format!("otpauth://totp/a?se%63ret={s}&issuer=x"),
+            format!("otpauth://totp/a?sec\tret={s}"),
+            format!("otpauth://totp/a?secret={}%3D%3D", &s[..14]),
+            format!("otpauth://totp/a?secret=%47EZDGNBVGY3TQOJQ"),
+            format!("otpauth://totp/a?secret=GEZD+GNBV"),
+            format!("otpauth://totp/a?secret=GEZD%20GNBV"),
+            format!("otpauth://totp/a?secret=GEZD\nGNBV"),
+            format!("otpauth://totp/a?secret=GEZD%"),
+            format!("otpauth://totp/a?secret=GEZD%zz"),
+            format!("otpauth://totp/a?Secret={s}"),
+            format!("otpauth://totp/a?secrets={s}"),
+            // Seeds that are no base32: lower case, other characters,
+            // text that is not ASCII.
+            "otpauth://totp/a?secret=gezdgnbv".to_string(),
+            "otpauth://totp/a?secret=GEZD1NBV".to_string(),
+            "otpauth://totp/a?secret=GEZD8NBV".to_string(),
+            "otpauth://totp/a?secret=GEZDäNBV".to_string(),
+            "otpauth://totp/a?secret=GEZ=DGNB".to_string(),
+            "otpauth://totp/a?secret=A".to_string(),
+            "otpauth://totp/a?secret=========".to_string(),
+            // What ends the query, and what ends the URL.
+            format!("otpauth://totp/a?secret={s}#fragment"),
+            format!("otpauth://totp/a?secret={s}#?secret=no"),
+            format!("otpauth://totp/a#?secret={s}"),
+            format!("otpauth://totp/a?secret={s} "),
+            format!("otpauth://totp/a?secret={s}\n"),
+            format!("  otpauth://totp/a?secret={s}\t \n"),
+            format!("otpauth://totp/a?secret={s} x"),
+            format!("otpauth://totp/a?b?secret={s}"),
+            format!("otpauth://totp/a?b=c?secret={s}"),
+            format!("otpauth://totp/a?=&&secret={s}&"),
+            // Failures that have nothing to do with the seed.
+            format!("https://totp/a?secret={s}"),
+            format!("otpauth://totp/a?secret={s}&period=soon"),
+            format!("otpauth://totp/a?period=soon&secret={s}"),
+            format!("otpauth://totp/a?secret={s}&digits="),
+            format!("otpauth://totp/a?secret={s}&algorithm=MD5"),
+            format!("otpauth://totp/a?secret=not-base32&algorithm=MD5"),
+            format!("otpauth://to tp:x/a?secret={s}"),
+            format!("no url at all, secret={s}"),
+            format!("?secret={s}"),
+            String::new(),
+            // Other shapes of the part before the query.
+            format!("otpauth:a?secret={s}"),
+            format!("otpauth://totp?secret={s}"),
+            format!("OTPAUTH://totp/a?secret={s}"),
+            format!("otpauth://totp/a%3Fsecret=x?secret={s}"),
+        ];
+        for url in &urls {
+            assert_metadata_agrees(url);
+        }
+        // Every byte as a character of the seed, written out and as a
+        // percent escape.
+        for byte in 0..=255u8 {
+            assert_metadata_agrees(&format!("otpauth://totp/a?secret=GEZD%{byte:02X}NBV"));
+            if byte.is_ascii() {
+                let c = byte as char;
+                assert_metadata_agrees(&format!("otpauth://totp/a?secret=GEZD{c}NBV"));
+                assert_metadata_agrees(&format!("otpauth://totp/a?secret=GEZDGNBV{c}"));
+                assert_metadata_agrees(&format!("otpauth://totp/a?secre{c}={s}"));
+            }
+        }
+    }
+
+    #[test]
+    fn the_seed_is_replaced_before_the_url_is_parsed() {
+        let s = RFC_SECRET_SHA1;
+        let replaced =
+            replace_seed(&format!("otpauth://totp/a?secret=old&x=1&secret={s}#f")).expect("a seed");
+        assert_eq!(
+            replaced.url,
+            format!("otpauth://totp/a?secret={STAND_IN_OVERRIDDEN}&x=1&secret={STAND_IN_SEED}#f")
+        );
+        assert!(replaced.seed_is_base32);
+        assert!(!replaced.url.contains(s));
+
+        let replaced = replace_seed("otpauth://totp/a?secret=lower").expect("a seed");
+        assert!(!replaced.seed_is_base32);
+        assert!(replace_seed("otpauth://totp/a?issuer=x").is_none());
+        assert!(replace_seed("otpauth://totp/a").is_none());
+        // The stand-ins read back as written, which is how the parse is
+        // known to have taken one for the seed.
+        for stand_in in [STAND_IN_SEED, STAND_IN_OVERRIDDEN] {
+            let totp = parse_otp_url(&format!("otpauth://totp/a?secret={stand_in}")).unwrap();
+            assert_eq!(totp.get_secret(), stand_in);
+        }
+    }
+
+    /// A seed that happens to be the stand-in is a seed like any other.
+    #[test]
+    fn a_url_whose_seed_is_the_stand_in_is_read_like_any_other() {
+        assert_metadata_agrees(&format!("otpauth://totp/a?secret={STAND_IN_SEED}"));
+        assert_metadata_agrees(&format!(
+            "otpauth://totp/a?secret={STAND_IN_SEED}&%73ecret=lower"
+        ));
     }
 }

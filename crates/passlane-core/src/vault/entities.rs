@@ -406,10 +406,7 @@ impl Totp {
     /// Set the website the codes are for: the entry's URL field. An empty
     /// or all-whitespace value is no website.
     pub fn with_website(mut self, website: Option<&str>) -> Self {
-        self.website = website
-            .map(sanitize)
-            .map(|website| website.trim().to_string())
-            .filter(|website| !website.is_empty());
+        self.website = stored_website_of(website);
         self
     }
 
@@ -450,14 +447,7 @@ impl Totp {
     /// address (`alice@gmail.com`) is not the site the code is for: neither
     /// gives a website.
     pub fn website(&self) -> Option<String> {
-        if let Some(website) = &self.website {
-            return Some(website.clone());
-        }
-        host_name(&self.issuer).or_else(|| {
-            self.label
-                .split_once(':')
-                .and_then(|(issuer, _account)| host_name(issuer))
-        })
+        website_of(self.website.as_deref(), &self.issuer, &self.label)
     }
 
     pub fn label(&self) -> &str {
@@ -487,6 +477,28 @@ impl Totp {
     pub fn last_modified(&self) -> &DateTime<Utc> {
         &self.last_modified
     }
+}
+
+/// [`Totp::website`] from the parts it is made of: the stored website,
+/// the issuer and the label, as a `Totp` holds them.
+pub(crate) fn website_of(stored: Option<&str>, issuer: &str, label: &str) -> Option<String> {
+    if let Some(website) = stored {
+        return Some(website.to_string());
+    }
+    host_name(issuer).or_else(|| {
+        label
+            .split_once(':')
+            .and_then(|(issuer, _account)| host_name(issuer))
+    })
+}
+
+/// The website as a `Totp` stores it ([`Totp::with_website`]): an empty or
+/// all-whitespace value is none.
+pub(crate) fn stored_website_of(website: Option<&str>) -> Option<String> {
+    website
+        .map(sanitize)
+        .map(|website| website.trim().to_string())
+        .filter(|website| !website.is_empty())
 }
 
 /// `value` in lower case when it is a host name and nothing else: two or
@@ -844,7 +856,8 @@ pub struct Note {
     agent_policy: AgentPolicy,
 }
 
-fn sanitize(value: &str) -> String {
+/// The text of a field as every entity carries it.
+pub(crate) fn sanitize(value: &str) -> String {
     value
         .chars()
         .filter(|c| c.is_alphanumeric() || c.is_whitespace() || SPECIAL.contains(*c))
