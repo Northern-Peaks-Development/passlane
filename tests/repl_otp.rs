@@ -4,6 +4,9 @@
 //! session, and the result read back from the vault file and the exported
 //! CSV.
 //!
+//! `import cards|notes <file>` and their exports (passlane#183) are here
+//! too, with the same fixture.
+//!
 //! Everything lives in a scratch `HOME`. Standard input is a pipe, so the
 //! export runs as it does for an agent: entries whose `agent` attribute is
 //! not `allow` are left out, with no question asked. The question an owner
@@ -23,9 +26,9 @@ use passlane_agent::client::AgentClient;
 use passlane_agent::protocol::{GrantSpec, SecretString};
 use passlane_agent::server::{AgentConfig, AgentServer, ServerHandle};
 use passlane_approval::message::Scope;
-use passlane_core::vault::entities::{AgentPolicy, Totp};
+use passlane_core::vault::entities::{Address, AgentPolicy, Expiry, Note, PaymentCard, Totp};
 use passlane_core::vault::keepass_vault::KeepassVault;
-use passlane_core::vault::vault_trait::TotpVault;
+use passlane_core::vault::vault_trait::{NoteVault, PaymentVault, TotpVault};
 
 const PASSWORD: &str = "repl175-master-password";
 
@@ -124,6 +127,54 @@ impl Fixture {
             .find_totp(None);
         totps.sort_by(|a, b| a.label().cmp(b.label()));
         totps
+    }
+
+    /// Add payment cards and secure notes to a vault, each readable by an
+    /// agent (`agent=allow`): standard input is a pipe here, so an export
+    /// writes only those.
+    fn add_cards_and_notes(&self, name: &str, cards: &[PaymentCard], notes: &[Note]) {
+        let file = self.vault_path(name);
+        let mut vault = KeepassVault::open(PASSWORD, &file, None, None).expect("open the vault");
+        vault.save_payments(cards).expect("save the cards");
+        vault.save_notes(notes).expect("save the notes");
+        let ids: Vec<uuid::Uuid> = vault
+            .find_payments()
+            .iter()
+            .map(|card| *card.id())
+            .chain(vault.find_notes().iter().map(|note| note.id()))
+            .collect();
+        drop(vault);
+
+        let key = || DatabaseKey::new().with_password(PASSWORD);
+        let db = Database::open(&mut std::fs::File::open(&file).unwrap(), key()).expect("reopen");
+        for id in ids {
+            let node = db.search_node_by_uuid(id).expect("the entry's node");
+            node.borrow_mut()
+                .downcast_mut::<Entry>()
+                .unwrap()
+                .set_additional_attribute("agent", Some("allow"))
+                .unwrap();
+        }
+        db.save(&mut std::fs::File::create(&file).unwrap(), key())
+            .expect("save the attributes");
+    }
+
+    /// The payment cards of a vault, read from its file, by name.
+    fn cards(&self, name: &str) -> Vec<PaymentCard> {
+        let mut cards = KeepassVault::open(PASSWORD, &self.vault_path(name), None, None)
+            .expect("open the vault")
+            .find_payments();
+        cards.sort_by(|a, b| a.name().cmp(b.name()));
+        cards
+    }
+
+    /// The secure notes of a vault, read from its file, by title.
+    fn notes(&self, name: &str) -> Vec<Note> {
+        let mut notes = KeepassVault::open(PASSWORD, &self.vault_path(name), None, None)
+            .expect("open the vault")
+            .find_notes();
+        notes.sort_by(|a, b| a.title().cmp(b.title()));
+        notes
     }
 
     /// Start the REPL, type `lines` and then `quit`, and return what it
@@ -353,7 +404,7 @@ fn import_otp_reads_a_file_with_label_and_secret_only() {
     let output = fixture.repl(&[format!("IMPORT totp {file}")]);
 
     assert!(
-        stdout_of(&output).contains("Imported 1 entries"),
+        stdout_of(&output).contains("Imported 1 entry"),
         "stdout: {}\nstderr: {}",
         stdout_of(&output),
         stderr_of(&output)
@@ -400,7 +451,7 @@ fn import_otp_of_a_bad_file_imports_nothing_and_the_repl_goes_on() {
         "stderr: {stderr}"
     );
     assert_eq!(stdout_of(&output).matches("Imported").count(), 1);
-    assert!(stdout_of(&output).contains("Imported 1 entries"));
+    assert!(stdout_of(&output).contains("Imported 1 entry"));
     let totps = fixture.totps("main");
     assert_eq!(totps.len(), 1, "only the good file's entry is in the vault");
     assert_eq!(totps[0].label(), "Mail");
@@ -475,7 +526,7 @@ fn a_file_is_named_as_in_a_shell() {
 
     let stdout = stdout_of(&output);
     assert_eq!(
-        stdout.matches("Imported 1 entries").count(),
+        stdout.matches("Imported 1 entry").count(),
         4,
         "stdout: {stdout}\nstderr: {}",
         stderr_of(&output)
@@ -610,7 +661,7 @@ fn import_and_export_without_a_file_say_how_they_are_used() {
     let stderr = stderr_of(&output);
     assert_eq!(
         stderr
-            .matches("Usage: import [otp] [--duplicates] <file>")
+            .matches("Usage: import [cards|notes|otp] [--duplicates] <file>")
             .count(),
         2,
         "stderr: {stderr}"
@@ -649,7 +700,7 @@ fn a_file_imported_twice_adds_its_entries_once() {
         "stdout: {stdout}"
     );
     assert!(
-        stdout.contains("Imported 1 entries, skipped 1 already in the vault"),
+        stdout.contains("Imported 1 entry, skipped 1 already in the vault"),
         "stdout: {stdout}"
     );
     assert!(
@@ -738,6 +789,263 @@ fn an_export_into_a_missing_folder_logs_no_approval_request() {
     );
     let log = std::fs::read_to_string(fixture.file("approvals.log")).unwrap();
     assert!(log.contains("Asked:bob"), "log: {log}");
+}
+
+/// Every field of a card as one value, the billing address field by field.
+fn card_fields(card: &PaymentCard) -> Vec<String> {
+    let address = card.billing_address();
+    let part = |part: fn(&Address) -> &str| address.map_or("", part).to_string();
+    vec![
+        card.name().to_string(),
+        card.name_on_card().to_string(),
+        card.number().to_string(),
+        card.cvv().to_string(),
+        card.expiry_str(),
+        card.color_str(),
+        address.is_some().to_string(),
+        part(|a| a.street()),
+        part(|a| a.zip()),
+        part(|a| a.city()),
+        part(|a| a.state().map_or("", String::as_str)),
+        part(|a| a.country()),
+    ]
+}
+
+fn card_fixtures() -> Vec<PaymentCard> {
+    let expiry = |month, year| Expiry { month, year };
+    vec![
+        // A comma in the street and a state: what the one-line address
+        // of the export cannot carry.
+        PaymentCard::new(
+            None,
+            "Visa, travel",
+            "Alice Example",
+            "4111 1111 1111 1111",
+            "123",
+            expiry(4, 2031),
+            Some("blue"),
+            Some(&Address::new(
+                None,
+                "1 Main St, Apt 2",
+                "Springfield",
+                "US",
+                Some("IL"),
+                "62701",
+            )),
+            None,
+        ),
+        PaymentCard::new(
+            None,
+            "Debit",
+            "Alice \"Al\" Example",
+            "5500005555555559",
+            "0456",
+            expiry(12, 2027),
+            None,
+            Some(&Address::new(
+                None, "Katu 3", "Helsinki", "Finland", None, "00100",
+            )),
+            None,
+        ),
+        // No colour and no address.
+        PaymentCard::new(
+            None,
+            "Amex",
+            "",
+            "378282246310005",
+            "",
+            expiry(1, 2030),
+            None,
+            None,
+            None,
+        ),
+    ]
+}
+
+fn note_fixtures() -> Vec<Note> {
+    vec![
+        Note::new(
+            None,
+            "Wifi",
+            "ssid: home\nkey: \"1234\", guests: no\n",
+            None,
+        ),
+        Note::new(None, "Door, back", "4711", None),
+    ]
+}
+
+#[test]
+fn the_export_of_cards_and_notes_imported_into_a_second_vault_gives_the_same_entries() {
+    let fixture = Fixture::start();
+    fixture.add_vault("source", &[]);
+    fixture.add_cards_and_notes("source", &card_fixtures(), &note_fixtures());
+    fixture.add_vault("target", &[]);
+    let cards_file = fixture.file("cards.csv");
+    let notes_file = fixture.file("notes.csv");
+
+    let output = fixture.repl(&[
+        format!("export cards {cards_file}"),
+        format!("export notes {notes_file}"),
+        "vault use target".to_string(),
+        format!("import cards {cards_file}"),
+        format!("import notes {notes_file}"),
+    ]);
+
+    let stdout = stdout_of(&output);
+    assert!(stdout.contains("Exported 3 entries"), "stdout: {stdout}");
+    assert!(stdout.contains("Exported 2 entries"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("Imported 3 entries\n") && stdout.contains("Imported 2 entries\n"),
+        "stdout: {stdout}\nstderr: {}",
+        stderr_of(&output)
+    );
+
+    let (original, moved) = (fixture.cards("source"), fixture.cards("target"));
+    assert_eq!(moved.len(), 3);
+    for (moved, original) in moved.iter().zip(&original) {
+        assert_eq!(card_fields(moved), card_fields(original));
+        // What was imported is not readable by an agent until its owner
+        // says so: the import does not carry the policy.
+        assert_eq!(moved.agent_policy(), AgentPolicy::Never);
+    }
+    let (original, moved) = (fixture.notes("source"), fixture.notes("target"));
+    assert_eq!(moved.len(), 2);
+    for (moved, original) in moved.iter().zip(&original) {
+        assert_eq!(moved.title(), original.title());
+        assert_eq!(moved.content(), original.content());
+        assert_eq!(moved.agent_policy(), AgentPolicy::Never);
+    }
+    // The other types of the target are untouched.
+    assert!(fixture.totps("target").is_empty());
+}
+
+#[test]
+fn a_cards_or_notes_file_imported_twice_adds_its_entries_once() {
+    let fixture = Fixture::start();
+    fixture.add_vault("main", &[]);
+    let cards = fixture.write_file(
+        "cards.csv",
+        "name,name_on_card,number,cvv,expiry,color,billing_address\n\
+         Visa,Alice Example,4111111111111111,123,4/2031,blue,\"1 Main St, 62701, Springfield, US\"\n\
+         Debit,Alice Example,5500005555555559,456,12/2027,,\n",
+    );
+    let one_more_card = fixture.write_file(
+        "more-cards.csv",
+        "name,number,expiry\nVisa,4111111111111111,4/2031\nAmex,378282246310005,1/2030\n",
+    );
+    let notes = fixture.write_file("notes.csv", "title,note\nWifi,key 1234\nDoor,4711\n");
+    let one_note = fixture.write_file("one-note.csv", "title,note\nGarage,0000\n");
+
+    let output = fixture.repl(&[
+        format!("import cards {cards}"),
+        format!("import cards {cards}"),
+        format!("import cards {one_more_card}"),
+        format!("import notes {notes}"),
+        format!("import notes {notes}"),
+        format!("import notes {one_note}"),
+    ]);
+
+    let stdout = stdout_of(&output);
+    let stderr = stderr_of(&output);
+    assert_eq!(
+        stdout.matches("Imported 2 entries\n").count(),
+        2,
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert_eq!(
+        stdout
+            .matches("Imported 0 entries, skipped 2 already in the vault")
+            .count(),
+        2,
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("Imported 1 entry, skipped 1 already in the vault"),
+        "stdout: {stdout}"
+    );
+    assert!(stdout.contains("Imported 1 entry\n"), "stdout: {stdout}");
+    assert!(
+        stderr.contains(
+            "2 rows are already in the vault (same name and number) and were skipped. \
+             Import them anyway with --duplicates."
+        ),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "2 rows are already in the vault (same title and content) and were skipped. \
+             Import them anyway with --duplicates."
+        ),
+        "stderr: {stderr}"
+    );
+    let cards_in_vault = fixture.cards("main");
+    let names: Vec<&str> = cards_in_vault.iter().map(|card| card.name()).collect();
+    assert_eq!(names, ["Amex", "Debit", "Visa"]);
+    // The one-line address of an earlier export is read.
+    let address = cards_in_vault[2].billing_address().expect("an address");
+    assert_eq!(address.street(), "1 Main St");
+    assert_eq!(address.zip(), "62701");
+    assert_eq!(address.city(), "Springfield");
+    assert_eq!(address.country(), "US");
+    assert_eq!(fixture.notes("main").len(), 3);
+
+    // With the option the rows are imported whatever the vault holds.
+    let output = fixture.repl(&[
+        format!("import cards --duplicates {cards}"),
+        format!("import notes --duplicates {notes}"),
+    ]);
+    assert_eq!(
+        stdout_of(&output).matches("Imported 2 entries\n").count(),
+        2,
+        "stdout: {}",
+        stdout_of(&output)
+    );
+    assert_eq!(fixture.cards("main").len(), 5);
+    assert_eq!(fixture.notes("main").len(), 5);
+}
+
+#[test]
+fn a_cards_or_notes_file_with_a_bad_row_is_refused_before_the_vault_is_opened() {
+    let fixture = Fixture::start();
+    // No session holds this vault's password: opening it would fail with
+    // "locked", so an import that says something else never tried.
+    fixture.add_locked_vault("main");
+    let bad_cards = fixture.write_file(
+        "bad-cards.csv",
+        "name,number,expiry\nGood,4111111111111111,4/2031\nBroken,4000000000000002,soon\n",
+    );
+    let bad_notes = fixture.write_file("bad-notes.csv", "title,note\nGood,text\nEmpty,\n");
+    let logins = fixture.write_file("logins.csv", "username,password,title\na,b,c\n");
+    let missing = fixture.file("no-such-file.csv");
+
+    let output = fixture.repl(&[
+        format!("import cards {bad_cards}"),
+        format!("import notes {bad_notes}"),
+        format!("import cards {logins}"),
+        format!("import notes {missing}"),
+        "import cards".to_string(),
+    ]);
+
+    let stderr = stderr_of(&output);
+    assert!(
+        stderr.contains("row 3 (card 'Broken'): the expiry 'soon' is not MM/YYYY"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("row 3 (note 'Empty'): the note is empty"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("row 2: "), "stderr: {stderr}");
+    assert!(
+        stderr.contains(&format!("Could not read '{missing}': ")),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("Usage: import [cards|notes|otp] [--duplicates] <file>"),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("locked"), "stderr: {stderr}");
+    assert!(!stdout_of(&output).contains("Imported"));
 }
 
 /// Manual verification aid for the `passlane-cli-verify` skill: writes

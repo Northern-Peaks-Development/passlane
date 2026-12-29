@@ -1,11 +1,14 @@
 use chrono::{DateTime, Utc};
 use csv::{ReaderBuilder, Writer};
-use passlane_core::vault::entities::{Credential, Error, Note, PaymentCard, Totp, parse_tags};
+use passlane_core::vault::entities::{
+    Address, Credential, Error, Expiry, Note, PaymentCard, Totp, parse_tags,
+};
 use percent_encoding::{AsciiSet, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
 use std::path::Path;
 use std::path::PathBuf;
+use std::str::FromStr;
 use uuid::Uuid;
 
 /// `Error` lives in passlane-core, so the orphan rule forbids a `From`
@@ -42,7 +45,51 @@ pub struct CSVPaymentCard {
     pub cvv: String,
     pub expiry: String,
     pub color: String,
+    /// The address on one line, as `Street, Zip, City, Country`: kept for
+    /// readers of earlier exports. It has no state, and a comma in the
+    /// street cannot be told from a separator.
     pub billing_address: String,
+    /// The address field by field, which is what an import reads.
+    pub billing_street: String,
+    pub billing_zip: String,
+    pub billing_city: String,
+    pub billing_state: String,
+    pub billing_country: String,
+}
+
+/// A row of a payment-card import: the columns `export -p` writes. Only
+/// `name`, `number` and `expiry` are required.
+#[derive(Debug, Deserialize)]
+struct CsvCardImportRow {
+    name: String,
+    number: String,
+    expiry: String,
+    #[serde(default)]
+    name_on_card: Option<String>,
+    #[serde(default)]
+    cvv: Option<String>,
+    #[serde(default)]
+    color: Option<String>,
+    #[serde(default)]
+    billing_address: Option<String>,
+    #[serde(default)]
+    billing_street: Option<String>,
+    #[serde(default)]
+    billing_zip: Option<String>,
+    #[serde(default)]
+    billing_city: Option<String>,
+    #[serde(default)]
+    billing_state: Option<String>,
+    #[serde(default)]
+    billing_country: Option<String>,
+}
+
+/// A row of a secure-note import: the columns `export -n` writes.
+#[derive(Debug, Deserialize)]
+struct CsvNoteImportRow {
+    title: String,
+    #[serde(alias = "content")]
+    note: String,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -227,6 +274,8 @@ fn create_export_file(file_path: &str) -> Result<std::fs::File, Error> {
 /// are the export's own two steps on it and can each be refused (a file
 /// that a group may write is not one this user may chmod). Its content
 /// is left as it is: it is truncated only when the export writes it.
+/// What exists and is not a regular file (a folder, a FIFO, a device) is
+/// refused without being opened.
 ///
 /// A file that does not exist is not created, so an export that ends
 /// early leaves nothing behind and nothing of that name is ever removed:
@@ -243,7 +292,22 @@ pub(crate) fn check_export_target(file_path: &str) -> Result<(), Error> {
     let refused = |e: std::io::Error| Error::new(&format!("Could not write '{file_path}': {e}"));
     // The path itself, not what a link at it points to: a link whose
     // target is missing is still something at the path.
-    if path.symlink_metadata().is_ok() {
+    if let Ok(metadata) = path.symlink_metadata() {
+        // Only a regular file is opened. Opening a FIFO that nobody reads
+        // waits for a reader, and this runs before the vault is opened:
+        // the command would hang with nothing said. A symbolic link goes
+        // on to the open, which refuses it in the export's own words.
+        let file_type = metadata.file_type();
+        if !file_type.is_file() && !file_type.is_symlink() {
+            let what = if file_type.is_dir() {
+                "it is a folder, not a file"
+            } else {
+                "it is not a regular file"
+            };
+            return Err(Error::new(&format!(
+                "Could not write '{file_path}': {what}"
+            )));
+        }
         return check_existing_export_target(path).map_err(refused);
     }
     check_export_folder(path).map_err(refused)
@@ -251,14 +315,17 @@ pub(crate) fn check_export_target(file_path: &str) -> Result<(), Error> {
 
 /// Create and remove an owner-only file next to `path`, under a name no
 /// other file has: this process's id and the time are part of it, and it
-/// is created only if it does not exist.
+/// is created only if it does not exist. The name has a fixed, short
+/// length and nothing of the export's own name in it: a name built from
+/// the export's would pass the file system's limit (255 bytes) for an
+/// export whose own name is within it.
 fn check_export_folder(path: &Path) -> std::io::Result<()> {
-    let Some(name) = path.file_name() else {
+    if path.file_name().is_none() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "not the name of a file",
         ));
-    };
+    }
     let folder = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
@@ -266,10 +333,7 @@ fn check_export_folder(path: &Path) -> std::io::Result<()> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos());
-    let mut probe_name = std::ffi::OsString::from(".");
-    probe_name.push(name);
-    probe_name.push(format!(".passlane-check-{}-{nanos}", std::process::id()));
-    let probe = folder.join(probe_name);
+    let probe = folder.join(export_probe_name(std::process::id(), nanos));
 
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -280,6 +344,14 @@ fn check_export_folder(path: &Path) -> std::io::Result<()> {
     }
     drop(options.open(&probe)?);
     std::fs::remove_file(&probe)
+}
+
+/// The name of the file [`check_export_folder`] creates: 40 characters
+/// whatever the process id and the time are.
+fn export_probe_name(process_id: u32, nanos: u128) -> String {
+    // The low 64 bits of the time: they are what differs between two
+    // checks, and they keep the name's length fixed.
+    format!(".passlane-check-{process_id:08x}{:016x}", nanos as u64)
 }
 
 /// What [`create_private_file`] does to a file that exists, without the
@@ -436,6 +508,125 @@ pub fn read_totp_from_csv(file_path: &str) -> anyhow::Result<Vec<Totp>> {
     Ok(totps)
 }
 
+/// The billing address of an imported card. The columns that carry it
+/// field by field win; a file that has only the one-line `billing_address`
+/// of an earlier export is read as `Street, Zip, City, Country`, where the
+/// last three commas separate and any others belong to the street.
+fn imported_address(row: &CsvCardImportRow) -> Result<Option<Address>, String> {
+    let field = |value: &Option<String>| value.as_deref().unwrap_or("").to_string();
+    let (street, zip, city, state, country) = (
+        field(&row.billing_street),
+        field(&row.billing_zip),
+        field(&row.billing_city),
+        field(&row.billing_state),
+        field(&row.billing_country),
+    );
+    if [&street, &zip, &city, &state, &country]
+        .iter()
+        .any(|part| !part.is_empty())
+    {
+        let state = (!state.is_empty()).then_some(state.as_str());
+        return Ok(Some(Address::new(
+            None, &street, &city, &country, state, &zip,
+        )));
+    }
+    let line = field(&row.billing_address);
+    if line.trim().is_empty() {
+        return Ok(None);
+    }
+    // From the right: country, city, zip, and the street is what is left.
+    let parts: Vec<&str> = line.rsplitn(4, ',').map(str::trim).collect();
+    match parts[..] {
+        [country, city, zip, street] => {
+            Ok(Some(Address::new(None, street, city, country, None, zip)))
+        }
+        _ => Err(format!(
+            "the billing address '{line}' is not 'Street, Zip, City, Country'"
+        )),
+    }
+}
+
+/// Read payment cards from a CSV file with the columns `export -p` writes:
+/// `name`, `number` and `expiry` (`MM/YYYY`), and optionally
+/// `name_on_card`, `cvv`, `color` and the billing address (`billing_street`,
+/// `billing_zip`, `billing_city`, `billing_state`, `billing_country`, or
+/// the one-line `billing_address` of an earlier export). Every row must be
+/// a card the vault lists: one without a number or without an expiry it
+/// can read would be saved and never shown as a card. Such a row ends the
+/// import with an error that names its row number, and nothing is
+/// returned: a file is imported whole or not at all.
+pub fn read_payment_cards_from_csv(file_path: &str) -> anyhow::Result<Vec<PaymentCard>> {
+    let in_file = open_import_file(file_path)?;
+    let mut reader = ReaderBuilder::new().has_headers(true).from_reader(in_file);
+    let mut cards = Vec::new();
+    for (index, result) in reader.deserialize::<CsvCardImportRow>().enumerate() {
+        // Row 1 is the header.
+        let row_number = index + 2;
+        let row = result.map_err(|e| anyhow::anyhow!("row {row_number}: {e}"))?;
+        if row.name.trim().is_empty()
+            && row.number.trim().is_empty()
+            && row.expiry.trim().is_empty()
+        {
+            continue;
+        }
+        let fail =
+            |reason: &str| anyhow::anyhow!("row {row_number} (card '{}'): {reason}", row.name);
+        let expiry = Expiry::from_str(row.expiry.trim()).map_err(|_| {
+            fail(&format!(
+                "the expiry '{}' is not MM/YYYY",
+                row.expiry.trim()
+            ))
+        })?;
+        let address = imported_address(&row).map_err(|reason| fail(&reason))?;
+        let card = PaymentCard::new(
+            None,
+            &row.name,
+            row.name_on_card.as_deref().unwrap_or(""),
+            &row.number,
+            row.cvv.as_deref().unwrap_or(""),
+            expiry,
+            row.color.as_deref().filter(|color| !color.is_empty()),
+            address.as_ref(),
+            None,
+        );
+        // Checked on the card, which holds the number as it is stored.
+        if card.number().trim().is_empty() {
+            return Err(fail("the number is empty"));
+        }
+        cards.push(card);
+    }
+    Ok(cards)
+}
+
+/// Read secure notes from a CSV file with the columns `export -n` writes:
+/// `title` and `note` (`content` is accepted for it). Every row must be a
+/// note the vault lists, and it lists an entry as a note only when it has
+/// content: a row without any ends the import with an error that names
+/// its row number, and nothing is returned.
+pub fn read_notes_from_csv(file_path: &str) -> anyhow::Result<Vec<Note>> {
+    let in_file = open_import_file(file_path)?;
+    let mut reader = ReaderBuilder::new().has_headers(true).from_reader(in_file);
+    let mut notes = Vec::new();
+    for (index, result) in reader.deserialize::<CsvNoteImportRow>().enumerate() {
+        // Row 1 is the header.
+        let row_number = index + 2;
+        let row = result.map_err(|e| anyhow::anyhow!("row {row_number}: {e}"))?;
+        if row.title.trim().is_empty() && row.note.is_empty() {
+            continue;
+        }
+        let note = Note::new(None, &row.title, &row.note, None);
+        // Checked on the note, which holds the content as it is stored.
+        if note.content().is_empty() {
+            return Err(anyhow::anyhow!(
+                "row {row_number} (note '{}'): the note is empty",
+                row.title
+            ));
+        }
+        notes.push(note);
+    }
+    Ok(notes)
+}
+
 /// Create (or truncate) a file that will hold sensitive data. On Unix the file
 /// is restricted to owner-only access (0o600), and existing files get their
 /// permissions tightened too, since they are about to receive fresh sensitive
@@ -511,6 +702,11 @@ pub(crate) fn write_credentials_to_csv(
     Ok(creds.len() as i64)
 }
 
+/// One field of a card's billing address, empty when it has no address.
+fn address_part(card: &PaymentCard, part: impl Fn(&Address) -> &str) -> String {
+    card.billing_address().map_or("", part).to_string()
+}
+
 pub(crate) fn write_payment_cards_to_csv(
     file_path: &str,
     cards: &Vec<PaymentCard>,
@@ -531,6 +727,11 @@ pub(crate) fn write_payment_cards_to_csv(
                 Some(address) => format!("{}", address),
                 None => String::from(""),
             },
+            billing_street: address_part(card, |a| a.street()),
+            billing_zip: address_part(card, |a| a.zip()),
+            billing_city: address_part(card, |a| a.city()),
+            billing_state: address_part(card, |a| a.state().map_or("", String::as_str)),
+            billing_country: address_part(card, |a| a.country()),
         })
         .map_err(csv_error)?;
     }
@@ -958,6 +1159,279 @@ mod tests {
         assert!(read_totp_from_csv(tmp.path().to_str().unwrap()).is_err());
     }
 
+    fn card_fixture(name: &str, address: Option<&Address>) -> PaymentCard {
+        PaymentCard::new(
+            None,
+            name,
+            "Alice Example",
+            "4111 1111 1111 1111",
+            "123",
+            Expiry {
+                month: 4,
+                year: 2031,
+            },
+            Some("blue"),
+            address,
+            None,
+        )
+    }
+
+    #[test]
+    fn test_card_csv_roundtrip_carries_every_field() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_str().unwrap().to_string();
+        // A comma in the street and a state: what the one-line address
+        // cannot carry.
+        let address = Address::new(
+            None,
+            "1 Main St, Apt 2",
+            "Springfield",
+            "US",
+            Some("IL"),
+            "62701",
+        );
+        let plain = PaymentCard::new(
+            None,
+            "Debit, joint",
+            "",
+            "5500005555555559",
+            "",
+            Expiry {
+                month: 12,
+                year: 2027,
+            },
+            None,
+            None,
+            None,
+        );
+        let count =
+            write_payment_cards_to_csv(&path, &vec![card_fixture("Visa", Some(&address)), plain])
+                .unwrap();
+        assert_eq!(count, 2);
+        let header = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            header.starts_with(
+                "name,name_on_card,number,cvv,expiry,color,billing_address,billing_street,\
+                 billing_zip,billing_city,billing_state,billing_country\n"
+            ),
+            "{header}"
+        );
+
+        let imported = read_payment_cards_from_csv(&path).unwrap();
+        assert_eq!(imported.len(), 2);
+        let visa = &imported[0];
+        assert_eq!(visa.name(), "Visa");
+        assert_eq!(visa.name_on_card(), "Alice Example");
+        assert_eq!(visa.number(), "4111 1111 1111 1111");
+        assert_eq!(visa.cvv(), "123");
+        assert_eq!(visa.expiry_str(), "4/2031");
+        assert_eq!(visa.color_str(), "blue");
+        let read = visa.billing_address().expect("an address");
+        assert_eq!(read.street(), "1 Main St, Apt 2");
+        assert_eq!(read.zip(), "62701");
+        assert_eq!(read.city(), "Springfield");
+        assert_eq!(read.state().map(String::as_str), Some("IL"));
+        assert_eq!(read.country(), "US");
+        let debit = &imported[1];
+        assert_eq!(debit.name(), "Debit, joint");
+        assert_eq!(debit.name_on_card(), "");
+        assert_eq!(debit.cvv(), "");
+        assert_eq!(debit.expiry_str(), "12/2027");
+        assert!(debit.color().is_none());
+        assert!(debit.billing_address().is_none());
+    }
+
+    #[test]
+    fn test_card_csv_import_reads_the_one_line_address_of_an_earlier_export() {
+        // The file as `export -p` wrote it before the address columns.
+        let tmp = csv_file(
+            "name,name_on_card,number,cvv,expiry,color,billing_address\n\
+             Visa,Alice,4111111111111111,123,04/2031,,\"Katu 3, 00100, Helsinki, Finland\"\n\
+             Comma,Alice,4000000000000002,123,4/2031,,\"1 Main St, Apt 2, 62701, Springfield, US\"\n\
+             None,Alice,378282246310005,123,4/2031,red,\n\
+             ,,,,,,\n",
+        );
+        let imported = read_payment_cards_from_csv(tmp.path().to_str().unwrap()).unwrap();
+        assert_eq!(imported.len(), 3, "the empty row is skipped");
+        let address = imported[0].billing_address().unwrap();
+        assert_eq!(
+            (
+                address.street(),
+                address.zip(),
+                address.city(),
+                address.country()
+            ),
+            ("Katu 3", "00100", "Helsinki", "Finland")
+        );
+        assert!(address.state().is_none());
+        assert_eq!(imported[0].expiry_str(), "4/2031");
+        // The last three commas separate; the others are the street's.
+        let address = imported[1].billing_address().unwrap();
+        assert_eq!(address.street(), "1 Main St, Apt 2");
+        assert_eq!(address.zip(), "62701");
+        assert!(imported[2].billing_address().is_none());
+        assert_eq!(imported[2].color_str(), "red");
+    }
+
+    #[test]
+    fn test_card_csv_import_needs_only_name_number_and_expiry() {
+        let tmp = csv_file("expiry,number,name\n1/2030,378282246310005,Amex\n");
+        let imported = read_payment_cards_from_csv(tmp.path().to_str().unwrap()).unwrap();
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].name(), "Amex");
+        assert_eq!(imported[0].number(), "378282246310005");
+        assert_eq!(imported[0].name_on_card(), "");
+        assert!(imported[0].billing_address().is_none());
+    }
+
+    #[test]
+    fn test_card_csv_import_refuses_a_row_the_vault_would_not_list() {
+        for (rows, expected) in [
+            (
+                "Good,4111111111111111,4/2031,\nBad,,4/2031,\n",
+                "row 3 (card 'Bad'): the number is empty",
+            ),
+            (
+                "Bad,4111111111111111,2031-04,\n",
+                "row 2 (card 'Bad'): the expiry '2031-04' is not MM/YYYY",
+            ),
+            (
+                "Bad,4111111111111111,,\n",
+                "row 2 (card 'Bad'): the expiry '' is not MM/YYYY",
+            ),
+            (
+                "Bad,4111111111111111,4/2031,\"Katu 3, Helsinki\"\n",
+                "row 2 (card 'Bad'): the billing address 'Katu 3, Helsinki' is not \
+                 'Street, Zip, City, Country'",
+            ),
+        ] {
+            let tmp = csv_file(&format!("name,number,expiry,billing_address\n{rows}"));
+            let error = match read_payment_cards_from_csv(tmp.path().to_str().unwrap()) {
+                Ok(cards) => panic!("{rows:?} imported {} cards", cards.len()),
+                Err(e) => e.to_string(),
+            };
+            assert!(error.contains(expected), "{rows:?}: {error}");
+        }
+        // A credentials file and a notes file are not card files.
+        for other in [
+            "username,password,title\nalice,pw,github.com\n",
+            "title,note\nWifi,1234\n",
+        ] {
+            let tmp = csv_file(other);
+            let error = read_payment_cards_from_csv(tmp.path().to_str().unwrap())
+                .err()
+                .expect("not a card file")
+                .to_string();
+            assert!(error.starts_with("row 2: "), "{error}");
+        }
+    }
+
+    #[test]
+    fn test_note_csv_roundtrip_carries_title_and_content() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_str().unwrap().to_string();
+        let notes = vec![
+            Note::new(
+                None,
+                "Wifi, home",
+                "ssid: home\nkey: \"1234\", guests: no\n",
+                None,
+            ),
+            Note::new(None, "Door", "  4711", None),
+        ];
+        assert_eq!(write_secure_notes_to_csv(&path, &notes).unwrap(), 2);
+        let imported = read_notes_from_csv(&path).unwrap();
+        assert_eq!(imported.len(), 2);
+        for (imported, original) in imported.iter().zip(&notes) {
+            assert_eq!(imported.title(), original.title());
+            assert_eq!(imported.content(), original.content());
+        }
+    }
+
+    #[test]
+    fn test_note_csv_import_accepts_a_content_column_and_refuses_an_empty_note() {
+        let tmp = csv_file("content,title\n4711,Door\n,\n");
+        let imported = read_notes_from_csv(tmp.path().to_str().unwrap()).unwrap();
+        assert_eq!(imported.len(), 1, "the empty row is skipped");
+        assert_eq!(imported[0].title(), "Door");
+        assert_eq!(imported[0].content(), "4711");
+
+        let tmp = csv_file("title,note\nDoor,4711\nEmpty,\n");
+        let error = read_notes_from_csv(tmp.path().to_str().unwrap())
+            .err()
+            .expect("a note without content")
+            .to_string();
+        assert_eq!(error, "row 3 (note 'Empty'): the note is empty");
+        // A credentials file is not a notes file.
+        let tmp = csv_file("username,password,title\nalice,pw,github.com\n");
+        let error = read_notes_from_csv(tmp.path().to_str().unwrap())
+            .err()
+            .expect("not a notes file")
+            .to_string();
+        assert!(error.starts_with("row 2: "), "{error}");
+    }
+
+    #[test]
+    fn test_the_export_check_probe_name_has_a_fixed_short_length() {
+        let lengths: Vec<usize> = [
+            (1, 0),
+            (u32::MAX, u128::MAX),
+            (4242, 1_767_000_000_123_456_789),
+        ]
+        .iter()
+        .map(|(pid, nanos)| export_probe_name(*pid, *nanos).len())
+        .collect();
+        assert_eq!(lengths, [40, 40, 40]);
+        assert_ne!(export_probe_name(1, 1), export_probe_name(1, 2));
+        assert_ne!(export_probe_name(1, 1), export_probe_name(2, 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_export_target_check_accepts_a_file_name_at_the_length_limit() {
+        // 255 bytes is the limit of a file name on the file systems
+        // passlane runs on; a probe named after the export would pass it.
+        let dir = tempfile::tempdir().unwrap();
+        let name = format!("{}.csv", "n".repeat(251));
+        assert_eq!(name.len(), 255);
+        let path = dir.path().join(&name);
+        // Where the scratch folder's file system has a shorter limit,
+        // there is no such export to check.
+        if std::fs::write(&path, "").is_err() {
+            return;
+        }
+        std::fs::remove_file(&path).unwrap();
+        check_export_target(path.to_str().unwrap()).unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        write_totps_to_csv(path.to_str().unwrap(), &[]).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_export_target_check_refuses_a_fifo_without_opening_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pipe.csv");
+        let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let path = path.to_str().unwrap().to_string();
+
+        // Opening a FIFO for writing waits for a reader, and there is
+        // none: a check that opened it would never come back.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let checked = path.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(check_export_target(&checked));
+        });
+        let error = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the check opened the FIFO and waits for a reader")
+            .unwrap_err();
+        assert_eq!(
+            error.message,
+            format!("Could not write '{path}': it is not a regular file")
+        );
+    }
+
     #[test]
     fn test_an_import_file_that_cannot_be_opened_is_named() {
         let dir = tempfile::tempdir().unwrap();
@@ -970,6 +1444,16 @@ mod tests {
             .to_string();
         assert!(error.starts_with(&expected), "{error}");
         let error = read_from_csv(missing).err().expect("no file").to_string();
+        assert!(error.starts_with(&expected), "{error}");
+        let error = read_payment_cards_from_csv(missing)
+            .err()
+            .expect("no file")
+            .to_string();
+        assert!(error.starts_with(&expected), "{error}");
+        let error = read_notes_from_csv(missing)
+            .err()
+            .expect("no file")
+            .to_string();
         assert!(error.starts_with(&expected), "{error}");
     }
 
@@ -1001,12 +1485,9 @@ mod tests {
         // A folder is not a file to write.
         let folder = dir.path().to_str().unwrap();
         let error = check_export_target(folder).unwrap_err();
-        assert!(
-            error
-                .message
-                .starts_with(&format!("Could not write '{folder}': ")),
-            "{}",
-            error.message
+        assert_eq!(
+            error.message,
+            format!("Could not write '{folder}': it is a folder, not a file")
         );
     }
 

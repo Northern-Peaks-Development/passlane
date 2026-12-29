@@ -180,7 +180,7 @@ secrets explicitly instead of feeding empty strings into automations.
 | `passlane add [-p\|-n\|-o] [-g] [-l]` | Add a credential/card/note/TOTP. **Interactive** (prompts). |
 | `passlane edit <REGEXP> [-p\|-n\|-o]` | Edit an entry. **Interactive.** |
 | `passlane delete <REGEXP> [-c\|-p\|-n\|-o]` | Delete entries. **Interactive.** |
-| `passlane csv [-o] [--duplicates] <FILE>` | Import credentials (`-o`: TOTP entries) from a CSV file. Rows already in the vault are skipped unless `--duplicates`. |
+| `passlane csv [-p\|-n\|-o] [--duplicates] <FILE>` | Import credentials (`-p`: payment cards, `-n`: secure notes, `-o`: TOTP entries) from a CSV file, in the format `export` writes. Rows already in the vault are skipped unless `--duplicates`. |
 | `passlane export [-p\|-n\|-o] <FILE>` | Export the vault to CSV. |
 | `passlane passwd [-o]` | Change a vault's master password. **Interactive.** |
 | `passlane completions [SHELL]` | Generate shell completions (bash/zsh/fish). |

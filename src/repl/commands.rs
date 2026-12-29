@@ -127,13 +127,16 @@ pub fn parse_input(line: &str) -> ReplCommand {
         }
         "gen" => ReplCommand::Gen,
         "import" => {
-            // import [otp] [--duplicates] <file>: a first word that names
-            // the TOTP type imports TOTP entries, and the rest of the line
-            // is the file. The other type names are not imported and stay
-            // part of the file's name.
+            // import [cards|notes|otp] [--duplicates] <file>: a first word
+            // that names one of these types imports entries of it, and the
+            // rest of the line is the file. Credentials are what an import
+            // without a type reads, so their type's name is not taken off
+            // the line: it stays part of the file's name, as it always was.
             let (item_type, rest) = match parse_type_and_file(argument_text(trimmed)) {
-                (Some(ItemType::Totp), file_path) => (ItemType::Totp, file_path),
-                _ => (ItemType::Credential, file_argument(argument_text(trimmed))),
+                (Some(ItemType::Credential) | None, _) => {
+                    (ItemType::Credential, file_argument(argument_text(trimmed)))
+                }
+                (Some(item_type), file_path) => (item_type, file_path),
             };
             let (duplicates, file_path) = parse_duplicates_option(rest);
             ReplCommand::Import {
@@ -447,18 +450,67 @@ mod tests {
                 _ => panic!("Expected Import command"),
             }
         }
-        // The other types are not imported: their names are part of the
-        // file's name.
-        match parse_input("import cards cards.csv") {
+        // The name of the credential type is not a type word here: an
+        // import without one reads credentials, and the word is part of
+        // the file's name.
+        match parse_input("import creds logins.csv") {
             ReplCommand::Import {
                 item_type,
                 file_path,
                 ..
             } => {
                 assert_eq!(item_type, ItemType::Credential);
-                assert_eq!(file_path, Some("cards cards.csv".to_string()));
+                assert_eq!(file_path, Some("creds logins.csv".to_string()));
             }
             _ => panic!("Expected Import command"),
+        }
+    }
+
+    #[test]
+    fn test_import_cards_and_notes_with_path() {
+        for (input, expected_type, expected_file, expected_duplicates) in [
+            (
+                "import cards cards.csv",
+                ItemType::Payment,
+                Some("cards.csv"),
+                false,
+            ),
+            (
+                "import CARD ~/my cards.csv",
+                ItemType::Payment,
+                Some("~/my cards.csv"),
+                false,
+            ),
+            (
+                "import payments c.csv",
+                ItemType::Payment,
+                Some("c.csv"),
+                false,
+            ),
+            (
+                "import notes notes.csv",
+                ItemType::Note,
+                Some("notes.csv"),
+                false,
+            ),
+            (
+                "import note --duplicates n.csv",
+                ItemType::Note,
+                Some("n.csv"),
+                true,
+            ),
+            ("import cards --duplicates", ItemType::Payment, None, true),
+            ("import notes", ItemType::Note, None, false),
+        ] {
+            assert_eq!(
+                parse_input(input),
+                ReplCommand::Import {
+                    item_type: expected_type,
+                    file_path: expected_file.map(String::from),
+                    duplicates: expected_duplicates,
+                },
+                "{input}"
+            );
         }
     }
 

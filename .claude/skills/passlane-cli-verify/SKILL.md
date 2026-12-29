@@ -137,6 +137,11 @@ Rules:
 - **TOTP / payment cards:** interactive `add -o` / `add -p` via expect (same pattern as
   above; TOTP asks label → issuer → website (optional, Enter skips) → secret → defaults-confirm, cards ask name → color →
   number → holder → month → year → cvv → address).
+- **Payment cards and notes from a file:** `$P --vault $NAME csv -p cards.csv` (columns
+  `name`, `number`, `expiry` as `MM/YYYY`; optionally `name_on_card`, `cvv`, `color`,
+  `billing_street`, `billing_zip`, `billing_city`, `billing_state`, `billing_country`) and
+  `$P --vault $NAME csv -n notes.csv` (columns `title`, `note`). Quicker than the `add -p`
+  prompts, and the entries have the default policy (`never`).
 - **TOTP entries from a file:** `$P --vault $NAME csv -o codes.csv` (columns `label`,
   `secret`; optionally `issuer`, `algorithm`, `period`, `digits`, `website`). Imported
   entries have the default policy (`never`), and no passlane command sets the `agent`
@@ -194,13 +199,13 @@ active vault is the test vault), wait for `passlane> ` before each line:
 | Line | Marker |
 | --- | --- |
 | `import otp <good file>` (every column) | `Imported 2 entries` |
-| `import otp <minimal file>` (`label,secret`) | `Imported 1 entries` |
+| `import otp <minimal file>` (`label,secret`) | `Imported 1 entry` |
 | `import otp <bad file>` (a row with algorithm `MD5`) | `row 3 (label '…'): the algorithm 'MD5' is not one of …`, and no master-password prompt before it |
 | `import otp <missing file>` | `Could not read '<absolute path>': No such file or directory` |
 | `import otp <good file>` again | `2 rows are already in the vault (same label and issuer) and were skipped. Import them anyway with --duplicates.`, `Imported 0 entries, skipped 2 already in the vault`, and, for a phone-keyed vault, the `open vault` approval block only (nothing is saved) |
 | `import otp --duplicates <good file>` | `Imported 2 entries` |
-| `import otp` | `Usage: import [otp] [--duplicates] <file>` |
-| `import otp ~/codes.csv`, `import otp "<dir with space>/m.csv"`, `…/my\ dir/m.csv` | `Imported 1 entries` each |
+| `import otp` | `Usage: import [cards\|notes\|otp] [--duplicates] <file>` |
+| `import otp ~/codes.csv`, `import otp "<dir with space>/m.csv"`, `…/my\ dir/m.csv` | `Imported 1 entry` each |
 | `import otp $HOME/x.csv` | `'$HOME' is not expanded: …` |
 | `export otp` | `Usage: export [type] <file>` |
 | `export otp <file>`, answer `n` | `Skipped N entries restricted by their agent policy.`, the plaintext warning, `Exported 1 entries` (the `allow` entry) |
@@ -218,6 +223,32 @@ active vault is the test vault), wait for `passlane> ` before each line:
 - Importing the same file twice adds its entries once (the second run skips them), so the
   counts of a rerun are those of the table. After an `import otp --duplicates` run the
   vault holds the entries twice: recreate it when the counts matter.
+
+## Importing cards and notes (`csv -p`, `csv -n`)
+
+`tests/repl_otp.rs` moves cards and notes between two vaults in the REPL without a
+terminal. At a terminal, on the command line (the REPL lines are `import cards <file>` and
+`import notes <file>`):
+
+| Command | Marker |
+| --- | --- |
+| `csv -p <cards file>` (3 rows) | `Imported 3 entries` |
+| the same again | `3 rows are already in the vault (same name and number) and were skipped. Import them anyway with --duplicates.`, `Imported 0 entries, skipped 3 already in the vault` |
+| `csv -p <one row>` | `Imported 1 entry` |
+| `csv -n <notes file>` twice | `Imported 2 entries`, then `2 rows are already in the vault (same title and content) and were skipped. …` |
+| `csv -n -d <notes file>` | `Imported 2 entries` |
+| `csv -p <a row with expiry 'soon'>` | `row 3 (card '…'): the expiry 'soon' is not MM/YYYY`, exit 1, no master-password prompt |
+| `csv -n <a row without content>` | `row 3 (note '…'): the note is empty`, exit 1, no master-password prompt |
+| `csv -p <a notes file>` | ``row 2: CSV deserialize error: … missing field `name` `` |
+| `csv -p -n <file>` | clap's `the argument '--payments' cannot be used with '--notes'`, exit 2 |
+| `export -p out.csv` (answer `y`), then `--vault <second> csv -p out.csv`, then `--vault <second> export -p again.csv` | `Imported <all> entries`; `again.csv` has the rows of `out.csv` (the order of the rows may differ) |
+| `export -p <a FIFO>` (`mkfifo`) | `Could not write '<file>': it is not a regular file`, at once, exit 1 |
+| `export -n <a folder>` | `Could not write '<folder>': it is a folder, not a file` |
+
+- `export -p` writes the address on one line (`billing_address`) and field by field
+  (`billing_street` … `billing_country`); the import reads the fields, and the line only
+  when the file has no fields. Put a comma in a street and a state in one card to see both
+  survive the move.
 
 ## Phone-keyed vaults: the simulated phone
 
