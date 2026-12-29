@@ -37,7 +37,9 @@ jobs:
     steps:
       # The base branch (the default for pull_request_target): this
       # repository's own copy of the script, never the pull request's.
-      - uses: actions/checkout@v4
+      # Pinned to a commit, not a tag: this job runs for pull requests from
+      # anybody, and a tag can be moved. Update it on purpose.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
           sparse-checkout: .github/scripts
@@ -51,7 +53,9 @@ jobs:
           LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           FILE_COUNT: ${{ github.event.pull_request.changed_files }}
         run: |
-          set -o pipefail
+          # Fail closed: a failed or cut-short API call must end the step, not
+          # hand the script a partial list.
+          set -euo pipefail
           gh api --paginate "repos/$BASE_REPO/pulls/$PR_NUMBER/files?per_page=100" \
             --jq '.[] | .filename, (.previous_filename // empty)' > "$RUNNER_TEMP/changed-paths"
           .github/scripts/contributor-agreement-check.sh < "$RUNNER_TEMP/changed-paths" | tee -a "$GITHUB_STEP_SUMMARY"
