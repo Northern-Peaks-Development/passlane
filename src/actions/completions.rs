@@ -81,6 +81,11 @@ fn generate_cache() -> Result<usize, Error> {
     use passlane_core::vault::vault_trait::{PasswordVault, Vault};
 
     let config = crate::vault_registry::current()?;
+    // The enrolled factor, whichever kind it is (a connected YubiKey or a
+    // phone-held key's link transport). Before the keychain is read and
+    // the password asked for: a hardware key that is not connected ends
+    // this with nothing typed (passlane#184).
+    let challenge_factor = crate::actions::enrolled_challenge_factor(&config)?;
     let master_pwd = match keychain::get_master_password(&config.name) {
         Ok(pwd) => pwd,
         Err(_) => {
@@ -92,9 +97,6 @@ fn generate_cache() -> Result<usize, Error> {
             ask_master_password(None)
         }
     };
-    // The enrolled factor, whichever kind it is (a connected YubiKey or a
-    // phone-held key's link transport).
-    let challenge_factor = crate::actions::enrolled_challenge_factor(&config)?;
 
     println!(
         "Opening vault '{}' to build completion cache...",
