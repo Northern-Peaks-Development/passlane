@@ -538,7 +538,7 @@ pub(crate) fn ask_modified_totp<'a>(the_match: &'a Totp) -> Totp {
     // shows it as the default, and Enter on it asks again.
     let digits = ask_totp_digits("Digits:", Some(the_match.digits()));
     let period = ask_totp_period("Period:", Some(the_match.period()));
-    let algorithm = ask_with_initial("Algorithm", Some(the_match.algorithm()), None);
+    let algorithm = ask_totp_algorithm("Algorithm:", Some(the_match.algorithm()));
     let website = ask_with_initial_optional(
         "Enter website (optional):",
         the_match.stored_website(),
@@ -844,7 +844,7 @@ pub(crate) fn ask_totp_info() -> Totp {
     if proceed.to_lowercase() == "n" || proceed.to_lowercase() == "no" {
         let digits = ask_totp_digits("Enter number of digits:", None);
         let period = ask_totp_period("Enter period:", None);
-        let algorithm = ask_algorithm();
+        let algorithm = ask_totp_algorithm("Enter algorithm:", None);
 
         Totp::new(
             None,
@@ -874,23 +874,17 @@ pub(crate) fn ask_totp_info() -> Totp {
     }
 }
 
-fn ask_algorithm() -> String {
-    let valid_algos = vec!["SHA1", "SHA256", "SHA512"];
-    let mut algo = ask_with_initial(
-        "Enter algorithm; SHA1 (default), SHA256, SHA512:",
-        Some("SHA1"),
-        None,
-    );
-
-    while !valid_algos.contains(&algo.to_uppercase().as_str()) {
-        println!("Invalid algorithm");
-        algo = ask_with_initial(
-            "Enter algorithm; SHA1 (default), SHA256, SHA512:",
-            Some("SHA1"),
-            None,
-        );
-    }
-    algo
+/// The algorithm of a one-time-password entry, with `SHA1` or the
+/// entry's current algorithm as the default; the rule is
+/// `Totp::entered_algorithm`, which also gives the answer the case an
+/// otpauth URL names it in.
+fn ask_totp_algorithm(question: &str, current: Option<&str>) -> String {
+    ask_checked(
+        question,
+        Some(current.unwrap_or("SHA1").to_string()),
+        Totp::ALGORITHM_FORMAT,
+        Totp::entered_algorithm,
+    )
 }
 
 /// The question both location prompts of 'vault add' and 'init' ask: where
@@ -1253,6 +1247,14 @@ mod tests {
             Some(
                 "A period of 0 seconds gives no code: the period is 1 second or more. \
                  The usual period is 30."
+            )
+        );
+        assert_eq!(shown(Totp::entered_algorithm("sha256")), None);
+        assert_eq!(
+            shown(Totp::entered_algorithm("MD5")).as_deref(),
+            Some(
+                "'MD5' is not one of the algorithms SHA1, SHA256 and SHA512. \
+                 The usual one is SHA1."
             )
         );
         assert_eq!(

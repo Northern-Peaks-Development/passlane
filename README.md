@@ -669,6 +669,7 @@ Answer `n` at the defaults question to give the number of digits, the period and
 yourself. The period is 1 second or more and a code has 1 to 10 digits: `add -o` and `edit -o` keep
 another answer at its prompt with the reason under it (`A code cannot have 12 digits: it has 1 to
 10. The usual number is 6.`), and `csv -o` refuses such a row with the same sentence.
+The algorithm is SHA1, SHA256 or SHA512, in either case, and is checked the same way in all three.
 
 Use -o to show the one time passwords. Following lists all OTP entries in the active vault:
 

@@ -24,9 +24,9 @@ use passlane_agent::protocol::{ChallengeResponseMaterial, GrantSpec, SecretStrin
 use passlane_agent::server::{AgentConfig, AgentServer, ServerHandle};
 use passlane_approval::message::Scope;
 use passlane_core::challenge::ChallengeFactor;
-use passlane_core::vault::entities::Credential;
+use passlane_core::vault::entities::{Credential, Totp};
 use passlane_core::vault::keepass_vault::KeepassVault;
-use passlane_core::vault::vault_trait::PasswordVault;
+use passlane_core::vault::vault_trait::{PasswordVault, TotpVault};
 
 const PASSWORD: &str = "cli65-master-password";
 const ENTRY_PASSWORD: &str = "cli65-entry-password";
@@ -1196,4 +1196,141 @@ fn verification_fixture() {
     if !did {
         eprintln!("nothing to do: set PASSLANE_VERIFY_VAULT_DIR or PASSLANE_VERIFY_SOCKET");
     }
+}
+
+impl Fixture {
+    /// Save a one-time-password entry with `algorithm` in vault `name`.
+    fn add_totp(&self, name: &str, label: &str, algorithm: &str) {
+        let file = self.home.path().join(format!("{name}.kdbx"));
+        let mut vault = KeepassVault::open(PASSWORD, file.to_str().unwrap(), None, None)
+            .expect("open the vault");
+        vault
+            .save_totp(&Totp::new(
+                None,
+                &format!(
+                    "otpauth://totp/{label}?secret=JBSWY3DPEHPK3PXP&issuer=bank&period=30&algorithm={algorithm}&digits=6"
+                ),
+                label,
+                "bank",
+                "JBSWY3DPEHPK3PXP",
+                algorithm,
+                30,
+                6,
+                None,
+            ))
+            .expect("seed the entry");
+    }
+
+    /// The algorithm of the one-time-password entry `label` as vault
+    /// `name`'s file holds it: the entry's field and its otpauth URL.
+    fn totp_algorithm(&self, name: &str, label: &str) -> (String, String) {
+        let file = self.home.path().join(format!("{name}.kdbx"));
+        let vault = KeepassVault::open(PASSWORD, file.to_str().unwrap(), None, None)
+            .expect("open the vault");
+        let totp = vault
+            .find_totp(None)
+            .into_iter()
+            .find(|totp| totp.label() == label)
+            .expect("the entry is listed");
+        (totp.algorithm().to_string(), totp.url().to_string())
+    }
+
+    /// `passlane --vault <name> edit -o <grep>` at a terminal, the vault
+    /// opened through the session of this file's agent.
+    fn edit_totp_at_a_terminal(&self, name: &str, grep: &str) -> AtTerminal {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_passlane"));
+        command
+            .args(["--vault", name, "edit", "-o", grep])
+            .env("HOME", self.home.path())
+            .env("PASSLANE_APPROVAL_IDENTITY_STORE", "file")
+            .env(
+                "PASSLANE_APPROVAL_LOG",
+                self.home.path().join("approvals.log"),
+            )
+            .env("TMPDIR", self.foreign_tmp.path())
+            .env("PASSLANE_AGENT_SOCK", &self.socket)
+            .env("NO_COLOR", "1")
+            .env_remove("PASSLANE_VAULT");
+        AtTerminal::start(command)
+    }
+}
+
+/// `edit -o` shows the entry's algorithm as the default of its prompt:
+/// Enter keeps it, whichever of the three it is (passlane#209).
+#[test]
+fn edit_otp_keeps_the_entrys_algorithm_when_its_default_is_accepted() {
+    let fixture = Fixture::start();
+    fixture.add_vault("otp", false);
+    fixture.add_totp("otp", "bank:alice", "SHA256");
+    fixture.add_totp("otp", "shop:bob", "SHA512");
+    fixture.create_unlock_session("otp", false);
+
+    for (grep, label, algorithm) in [
+        ("bank:alice", "bank:alice", "SHA256"),
+        ("shop:bob", "shop:bob", "SHA512"),
+    ] {
+        let mut edit = fixture.edit_totp_at_a_terminal("otp", grep);
+        for prompt in [
+            "Enter label",
+            "Enter issuer",
+            "Secret",
+            "Digits:",
+            "Period:",
+        ] {
+            edit.wait_for(prompt);
+            edit.enter("");
+        }
+        edit.wait_for(&format!("Algorithm: ({algorithm})"));
+        edit.enter("");
+        edit.wait_for("Enter website");
+        edit.enter("");
+        let (success, screen) = edit.finish();
+        assert!(success, "{screen}");
+        assert!(screen.contains("Saved"), "{screen}");
+        assert!(!screen.contains("is not one of the algorithms"), "{screen}");
+
+        let (stored, url) = fixture.totp_algorithm("otp", label);
+        assert_eq!(stored, algorithm);
+        assert!(url.contains(&format!("algorithm={algorithm}")), "{url}");
+    }
+}
+
+/// An algorithm that is none of the three stays at the prompt of
+/// `edit -o` with the sentence that names it, and the next answer is
+/// saved as an otpauth URL names it (passlane#209).
+#[test]
+fn edit_otp_refuses_an_algorithm_that_gives_no_code() {
+    let fixture = Fixture::start();
+    fixture.add_vault("otp", false);
+    fixture.add_totp("otp", "bank:alice", "SHA256");
+    fixture.create_unlock_session("otp", false);
+
+    let mut edit = fixture.edit_totp_at_a_terminal("otp", "bank:alice");
+    for prompt in [
+        "Enter label",
+        "Enter issuer",
+        "Secret",
+        "Digits:",
+        "Period:",
+    ] {
+        edit.wait_for(prompt);
+        edit.enter("");
+    }
+    edit.wait_for("Algorithm: (SHA256)");
+    edit.wait_for("SHA1, SHA256 or SHA512. The usual one is SHA1");
+    edit.enter("md5");
+    edit.wait_for(
+        "'md5' is not one of the algorithms SHA1, SHA256 and SHA512. The usual one is SHA1.",
+    );
+    // The refused answer is still at the prompt: erase it.
+    edit.enter("\x7f\x7f\x7fsha512");
+    edit.wait_for("Enter website");
+    edit.enter("");
+    let (success, screen) = edit.finish();
+    assert!(success, "{screen}");
+    assert!(screen.contains("Saved"), "{screen}");
+
+    let (stored, url) = fixture.totp_algorithm("otp", "bank:alice");
+    assert_eq!(stored, "SHA512");
+    assert!(url.contains("algorithm=SHA512"), "{url}");
 }

@@ -442,7 +442,9 @@ fn import_otp_of_a_bad_file_imports_nothing_and_the_repl_goes_on() {
 
     let stderr = stderr_of(&output);
     assert!(
-        stderr.contains("row 3 (label 'Broken'): the algorithm 'MD5' is not one of"),
+        stderr.contains(
+            "row 3 (label 'Broken'): 'MD5' is not one of the algorithms SHA1, SHA256 and SHA512."
+        ),
         "stderr: {stderr}"
     );
     assert!(stderr.contains("row 2: "), "stderr: {stderr}");
