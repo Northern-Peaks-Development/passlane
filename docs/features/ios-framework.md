@@ -187,7 +187,8 @@ end the app's process instead.
 
 `PasslaneVault.search` is core's list read (`KeepassVault::summaries`):
 it takes the id, the title, the user name, the URL and the website from
-the stored entries and reads no secret field of any entry, so a list of
+the stored entries and copies no secret field of any entry (deciding an
+entry's kind looks at its fields where they lie), so a list of
 the whole vault costs a walk over it and no copy of a password, a card
 number, a note body or a one-time-password seed. The entries, their
 order and their texts are those of the entity lists the CLI shows. Each

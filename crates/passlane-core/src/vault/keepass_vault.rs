@@ -1481,10 +1481,13 @@ impl KeepassVault {
     }
 
     /// The entries of one kind that match `query`, as a list shows them:
-    /// ids, names and kinds, in the order of the vault. No secret field
-    /// is read: not a password, a card's number or verification code, a
-    /// note's body or a one-time-password seed. The fields come from the
-    /// stored entries; no entity is built.
+    /// ids, names and kinds, in the order of the vault. The fields come
+    /// from the stored entries; no entity is built, and no copy is made
+    /// of a secret field: not of a password, a card's number or
+    /// verification code, a note's body or a one-time-password seed.
+    /// What kind an entry is depends on those fields (whether it has a
+    /// password, whether its note lines are a card's), and the rules
+    /// look at them where they are stored.
     ///
     /// The entries, their order and their texts are those of the entity
     /// lists: [`PasswordVault::grep`] and [`TotpVault::find_totp`] with
@@ -6330,7 +6333,7 @@ mod tests {
 
     /// The summaries' ids are the ids the field reads take.
     #[test]
-    fn a_summarys_id_reads_the_entrys_secret_field() {
+    fn the_id_of_a_summary_reads_the_secret_field_of_its_entry() {
         let (vault, _path) = vault_of_many_shapes();
         for (kind, field) in [
             (EntryKind::Credential, SecretField::Password),

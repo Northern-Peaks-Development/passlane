@@ -500,6 +500,20 @@ mod tests {
         assert!(replaced.seed_is_base32);
         assert!(!replaced.url.contains(s));
 
+        // Of two `secret` parameters the parser takes the last: with the
+        // stand-ins in place it reads the seed's stand-in, so the URL is
+        // not parsed a second time with its seeds in it.
+        let twice = format!("otpauth://totp/a?secret={s}&secret=GEZDGNBVGY3TQOJQ");
+        let replaced = replace_seed(&twice).expect("a seed");
+        assert_eq!(
+            parse_otp_url(&replaced.url).unwrap().get_secret(),
+            STAND_IN_SEED
+        );
+        assert_eq!(
+            parse_otp_url(&twice).unwrap().get_secret(),
+            "GEZDGNBVGY3TQOJQ"
+        );
+
         let replaced = replace_seed("otpauth://totp/a?secret=lower").expect("a seed");
         assert!(!replaced.seed_is_base32);
         assert!(replace_seed("otpauth://totp/a?issuer=x").is_none());

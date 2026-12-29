@@ -55,6 +55,13 @@ const MARKERS: [&str; 12] = [
 /// while `WATCHING` is set. A block that moves when it grows is freed
 /// through `dealloc` too (`realloc` is the trait's own: allocate, copy,
 /// free).
+///
+/// Every block is handed out zeroed. An allocator gives a freed block
+/// out again as it is, and its new owner need not write all of it (a
+/// buffer with room to spare): what an earlier owner left there, such as
+/// the vault's text while the file was parsed, would then be counted
+/// against a search that never wrote it. Zeroed on the way out, a block
+/// holds what its own owner put there and nothing else.
 struct WatchingAllocator;
 
 static WATCHING: AtomicBool = AtomicBool::new(false);
@@ -64,7 +71,7 @@ static FREED_BLOCKS: AtomicUsize = AtomicUsize::new(0);
 
 unsafe impl GlobalAlloc for WatchingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        unsafe { System.alloc(layout) }
+        unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {

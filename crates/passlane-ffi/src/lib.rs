@@ -615,7 +615,7 @@ fn worker_gone() -> CoreError {
 
 /// The metadata-only summaries one search returns: core's list read
 /// (`KeepassVault::summaries`), which takes the listed fields from the
-/// stored entries and reads no secret field. The matching is core's: the
+/// stored entries and copies no secret field. The matching is core's: the
 /// CLI's rule for credentials and TOTP entries, and for notes and cards
 /// (which the CLI lists whole) a case-insensitive substring match over
 /// the title or the name. An empty query matches everything.

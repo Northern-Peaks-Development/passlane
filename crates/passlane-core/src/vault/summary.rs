@@ -6,7 +6,8 @@
 //! caller that lists entries and reads one secret field later, on request
 //! (`KeepassVault::get_secret_field`), has no use for those copies.
 //! `KeepassVault::summaries` reads the listed fields straight from the
-//! stored entries and builds an [`EntrySummary`] for each match.
+//! stored entries and builds an [`EntrySummary`] for each match, without
+//! a copy of any secret field.
 
 use uuid::Uuid;
 
