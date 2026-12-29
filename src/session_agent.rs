@@ -813,6 +813,9 @@ fn try_challenge_response_current(
         .map_err(|e| AgentError::Protocol(e.message))?;
     let challenge_hex = passlane_approval::encoding::hex_encode(&seed);
     let mut client = connect_result()?;
+    // The seed just read is the file's: answers the agent holds for an
+    // earlier version of the file open nothing any more.
+    client.drop_other_challenge_responses(&config.name, &challenge_hex)?;
     match client.get_challenge_response(&config.name, &challenge_hex) {
         Ok((response, expiry)) => {
             // Only a timed answer backs a view: a single-use one is
@@ -864,6 +867,17 @@ pub fn reset_phone_answer_backing() {
 
 fn note_phone_answer_backing() {
     PHONE_ANSWER_BACKED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Tell the agent, when one is running, the challenge the vault's file
+/// carries now (lower-case hex), so that it stops holding timed answers
+/// for an earlier version of the file. Only an open may say this: the
+/// challenge a save asks about is not the file's until the save is done.
+/// Nothing depends on the answer, so a failure is not reported.
+pub fn tell_vault_challenge(vault: &str, challenge_hex: &str) {
+    if let Some(mut client) = try_connect() {
+        let _ = client.drop_other_challenge_responses(vault, challenge_hex);
+    }
 }
 
 /// The answer a live session holds for a phone-held key (passlane#53):
@@ -1076,6 +1090,10 @@ pub(crate) struct AgentAnswerStore;
 impl crate::phone_key::transport::AnswerStore for AgentAnswerStore {
     fn take(&self, vault: &str, challenge_hex: &str) -> Option<(Zeroizing<Vec<u8>>, Option<u64>)> {
         try_challenge_response(vault, challenge_hex)
+    }
+
+    fn vault_challenge(&self, vault: &str, challenge_hex: &str) {
+        tell_vault_challenge(vault, challenge_hex)
     }
 
     fn is_running(&self) -> bool {
@@ -2034,6 +2052,54 @@ mod tests {
         drop(env);
         handle.stop();
         served.join().unwrap();
+    }
+
+    /// Telling the agent a vault file's challenge ends the timed answers
+    /// it holds for an earlier version of that file, and is silent when
+    /// no agent runs.
+    #[cfg(unix)]
+    #[test]
+    fn naming_a_vaults_challenge_ends_answers_for_an_earlier_file() {
+        let _guard = ENV_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("agent.sock");
+        let server = AgentServer::bind(
+            AgentConfig::new(&socket).with_sweep_interval(std::time::Duration::from_millis(20)),
+        )
+        .unwrap();
+        let handle = server.handle();
+        let served = std::thread::spawn(move || server.serve().unwrap());
+        let env = EnvVar::set(SOCKET_ENV, &socket);
+
+        let (earlier, current) = ("ab".repeat(32), "cd".repeat(32));
+        let mut client = AgentClient::connect(&socket).unwrap();
+        for challenge in [&earlier, &current] {
+            client
+                .create_session(
+                    "work",
+                    GrantSpec::ChallengeResponse {
+                        challenge: SecretString::new(challenge.as_str()),
+                        response: SecretString::new("07".repeat(20)),
+                    },
+                    Scope::Timed { seconds: 300 },
+                )
+                .unwrap();
+        }
+        tell_vault_challenge("work", &current);
+        assert!(try_challenge_response("work", &earlier).is_none());
+        assert!(try_challenge_response("work", &current).is_some());
+        assert_eq!(client.list_sessions().unwrap().len(), 1);
+
+        drop(env);
+        handle.stop();
+        served.join().unwrap();
+
+        // No agent: nothing to tell, nothing said.
+        let nowhere = EnvVar::set(SOCKET_ENV, dir.path().join("nowhere.sock"));
+        tell_vault_challenge("work", &current);
+        drop(nowhere);
     }
 
     #[cfg(unix)]

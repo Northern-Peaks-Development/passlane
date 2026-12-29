@@ -25,10 +25,12 @@ use crate::error::AgentError;
 /// ([`ChallengeResponseMaterial`]); dialect 3 added the single-challenge
 /// answer sessions a phone-held key's approvals become
 /// ([`GrantSpec::ChallengeResponse`]); dialect 4 added the response keys
-/// of pending approval requests ([`Request::HoldResponseKey`]). A client
-/// refuses an agent that speaks another dialect rather than work with
-/// silently incomplete factors.
-pub const PROTOCOL_VERSION: u32 = 4;
+/// of pending approval requests ([`Request::HoldResponseKey`]); dialect 5
+/// gave `once` sessions a deadline and added
+/// [`Request::DropOtherChallengeResponses`]. A client refuses an agent
+/// that speaks another dialect rather than work with silently incomplete
+/// factors.
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Hard limit on one frame; every message here is far smaller.
 pub const MAX_FRAME_LEN: usize = 64 * 1024;
@@ -191,6 +193,8 @@ pub enum Request {
     /// Create a session. `scope` follows the approval protocol:
     /// `{"kind":"once"}` or `{"kind":"timed","seconds":N}`; durations
     /// beyond the agent's cap are refused with [`ErrorCode::TooLong`].
+    /// A `once` session waits for its one use until the deadline the
+    /// agent sets (see `ONCE_SESSION_SECS`), never past the agent's cap.
     CreateSession {
         /// Vault the session is for (by name).
         vault: String,
@@ -229,6 +233,19 @@ pub enum Request {
     },
     /// List live sessions (no secrets included).
     ListSessions,
+    /// The vault's file now carries `challenge` (the KDF seed read from
+    /// its header, 64 hex characters): end the vault's `timed`
+    /// challenge-response sessions that answer another challenge. Their
+    /// file version is gone, so they open nothing the vault still is.
+    /// `once` answers are left alone — one may be a save's answer on its
+    /// way to the command that waits for it — and end at their deadline.
+    /// Answered with [`Response::Revoked`].
+    DropOtherChallengeResponses {
+        /// Vault name.
+        vault: String,
+        /// The challenge of the vault's file as it is now.
+        challenge: String,
+    },
     /// Revoke one session by id.
     RevokeSession {
         /// Session id (uuid).
@@ -277,7 +294,9 @@ pub enum Request {
         rid: String,
     },
     /// Redeem a request whose response key is held: create the session
-    /// its response grants and erase the key, as one step. The session is
+    /// its response grants and erase the key, as one step. A `once`
+    /// session created here ends no later than the key would have (the
+    /// request's redemption deadline). The session is
     /// created only while the key is still held for that request and
     /// vault — a lock, a revocation or the deadline in between leaves no
     /// key, and then no session — and the key is erased only when the
@@ -324,8 +343,8 @@ pub struct SessionInfo {
     pub scope: Scope,
     /// Creation time, unix seconds.
     pub created_at: u64,
-    /// Expiry time, unix seconds (`None` for `once` sessions, which die
-    /// on first use instead).
+    /// Expiry time, unix seconds. A `once` session dies on first use, and
+    /// unused at this deadline.
     pub expires_at: Option<u64>,
 }
 
@@ -370,7 +389,7 @@ pub enum Response {
     SessionCreated {
         /// New session id.
         id: String,
-        /// Expiry, unix seconds (`None` for `once`).
+        /// Expiry, unix seconds; for `once`, the deadline of its one use.
         expires_at: Option<u64>,
     },
     /// Answer to [`Request::GetUnlockFactors`].
@@ -748,6 +767,29 @@ mod tests {
             roundtrip(Response::ResponseKeyHeld),
             Response::ResponseKeyHeld
         );
+    }
+
+    #[test]
+    fn the_request_that_names_a_vaults_challenge_roundtrips() {
+        let request = Request::DropOtherChallengeResponses {
+            vault: "work".into(),
+            challenge: "ab".repeat(32),
+        };
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            serde_json::json!({
+                "op": "drop_other_challenge_responses",
+                "vault": "work",
+                "challenge": "ab".repeat(32),
+            })
+        );
+        match roundtrip(request) {
+            Request::DropOtherChallengeResponses { vault, challenge } => {
+                assert_eq!(vault, "work");
+                assert_eq!(challenge, "ab".repeat(32));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

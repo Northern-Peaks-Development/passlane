@@ -697,8 +697,8 @@ fn dispatch(shared: &Shared, request: Request) -> Response {
             {
                 keys.remove(&rid);
             }
-            match keys.get(&rid) {
-                Some(held) if held.vault == vault => {}
+            let key_deadline = match keys.get(&rid) {
+                Some(held) if held.vault == vault => held.expires_at,
                 Some(_) => {
                     return error_response(
                         ErrorCode::Invalid,
@@ -711,21 +711,154 @@ fn dispatch(shared: &Shared, request: Request) -> Response {
                         "no response key is held for that request",
                     );
                 }
-            }
-            let response = handle(
-                shared,
-                Request::CreateSession {
-                    vault,
-                    grant,
-                    scope,
-                },
-            );
+            };
+            // A once session waits for the command that asked, and that
+            // command stops waiting at the request's redemption deadline,
+            // which is the key's: the session ends there too.
+            let response = create_session(shared, vault, grant, scope, Some(key_deadline));
             if matches!(response, Response::SessionCreated { .. }) {
                 keys.remove(&rid);
             }
             response
         }
         other => handle(shared, other),
+    }
+}
+
+/// Create a session ([`Request::CreateSession`]). A `once` session waits
+/// for its one use no longer than the agent's cap, and not past
+/// `once_deadline` (unix seconds) when the caller has one.
+fn create_session(
+    shared: &Shared,
+    vault: String,
+    grant: GrantSpec,
+    scope: Scope,
+    once_deadline: Option<u64>,
+) -> Response {
+    if vault.is_empty() || vault.len() > MAX_VAULT_NAME_LEN {
+        return error_response(
+            ErrorCode::Invalid,
+            format!("vault name must be 1..={MAX_VAULT_NAME_LEN} bytes"),
+        );
+    }
+    if let GrantSpec::Reveal { id, entry, field } = &grant {
+        if id.is_empty() || id.len() > MAX_ID_LEN {
+            return error_response(
+                ErrorCode::Invalid,
+                format!("entry id must be 1..={MAX_ID_LEN} bytes"),
+            );
+        }
+        if entry.is_empty() || entry.len() > MAX_ENTRY_NAME_LEN {
+            return error_response(
+                ErrorCode::Invalid,
+                format!("entry name must be 1..={MAX_ENTRY_NAME_LEN} bytes"),
+            );
+        }
+        if field.is_empty() || field.len() > MAX_FIELD_NAME_LEN {
+            return error_response(
+                ErrorCode::Invalid,
+                format!("field name must be 1..={MAX_FIELD_NAME_LEN} bytes"),
+            );
+        }
+    }
+    // A phone-held key's answer: both fields become keys for
+    // lookups (the challenge) and vault key material (the
+    // answer), so anything but the exact hex shape is refused
+    // rather than stored.
+    if let GrantSpec::ChallengeResponse {
+        challenge,
+        response,
+    } = &grant
+        && (!is_hex_of_len(challenge.expose(), CHALLENGE_HEX_LEN)
+            || !is_hex_of_len(response.expose(), RESPONSE_HEX_LEN))
+    {
+        return error_response(
+            ErrorCode::Invalid,
+            format!(
+                "a challenge response needs a {CHALLENGE_HEX_LEN}-hex challenge and a \
+                 {RESPONSE_HEX_LEN}-hex answer, lower-case"
+            ),
+        );
+    }
+    // An unlock session's challenge-response material: a
+    // secret-backed factor whose hex must be present and bounded.
+    if let GrantSpec::Unlock {
+        challenge_response: Some(ChallengeResponseMaterial::Secret { secret_hex }),
+        ..
+    } = &grant
+        && (secret_hex.expose().is_empty() || secret_hex.expose().len() > MAX_SECRET_LEN)
+    {
+        return error_response(
+            ErrorCode::Invalid,
+            format!("challenge-response secret must be 1..={MAX_SECRET_LEN} bytes"),
+        );
+    }
+    let seconds = scope.seconds();
+    if seconds > shared.max_session_secs {
+        return error_response(
+            ErrorCode::TooLong,
+            format!(
+                "session of {seconds}s exceeds this agent's cap of {}s",
+                shared.max_session_secs
+            ),
+        );
+    }
+    let now = now_secs();
+    let grant = match grant {
+        GrantSpec::Unlock {
+            master_password,
+            challenge_response,
+        } => {
+            let mut material = KeyMaterial::new(master_password.expose());
+            if let Some(challenge_response) = challenge_response {
+                material = material.with_challenge_response(challenge_response);
+            }
+            Grant::Unlock(material)
+        }
+        GrantSpec::Reveal { id, entry, field } => Grant::Reveal { id, entry, field },
+        GrantSpec::ChallengeResponse {
+            challenge,
+            response,
+        } => Grant::ChallengeResponse(ChallengeMaterial::new(
+            challenge.expose(),
+            response.expose(),
+        )),
+    };
+    let vault_name = vault.clone();
+    // Only the grant's kind is logged — never what it holds.
+    let grant_kind = match grant.info() {
+        GrantInfo::Unlock {
+            challenge_response: false,
+        } => "unlock",
+        GrantInfo::Unlock {
+            challenge_response: true,
+        } => "unlock with challenge-response",
+        GrantInfo::Reveal { .. } => "reveal",
+        GrantInfo::ChallengeResponse => "challenge_response",
+    };
+    let mut session = Session::new(vault, grant, scope, now);
+    if matches!(scope, Scope::Once) {
+        // The cap bounds every session, so a once session never waits
+        // longer than a timed one could last.
+        session = session.ending_by(now.saturating_add(shared.max_session_secs));
+        if let Some(deadline) = once_deadline {
+            session = session.ending_by(deadline);
+        }
+    }
+    let response = Response::SessionCreated {
+        id: session.id.clone(),
+        expires_at: session.expires_at,
+    };
+    log::info!(
+        "session {} created (vault '{vault_name}', grant {grant_kind})",
+        session.id
+    );
+    match shared.inner.lock() {
+        Ok(mut sessions) => {
+            sessions.insert(session.id.clone(), session);
+            response
+        }
+        Err(_) => error_response(ErrorCode::Protocol, "state mutex poisoned"),
     }
 }
 
@@ -749,125 +882,7 @@ fn handle(shared: &Shared, request: Request) -> Response {
             vault,
             grant,
             scope,
-        } => {
-            if vault.is_empty() || vault.len() > MAX_VAULT_NAME_LEN {
-                return error_response(
-                    ErrorCode::Invalid,
-                    format!("vault name must be 1..={MAX_VAULT_NAME_LEN} bytes"),
-                );
-            }
-            if let GrantSpec::Reveal { id, entry, field } = &grant {
-                if id.is_empty() || id.len() > MAX_ID_LEN {
-                    return error_response(
-                        ErrorCode::Invalid,
-                        format!("entry id must be 1..={MAX_ID_LEN} bytes"),
-                    );
-                }
-                if entry.is_empty() || entry.len() > MAX_ENTRY_NAME_LEN {
-                    return error_response(
-                        ErrorCode::Invalid,
-                        format!("entry name must be 1..={MAX_ENTRY_NAME_LEN} bytes"),
-                    );
-                }
-                if field.is_empty() || field.len() > MAX_FIELD_NAME_LEN {
-                    return error_response(
-                        ErrorCode::Invalid,
-                        format!("field name must be 1..={MAX_FIELD_NAME_LEN} bytes"),
-                    );
-                }
-            }
-            // A phone-held key's answer: both fields become keys for
-            // lookups (the challenge) and vault key material (the
-            // answer), so anything but the exact hex shape is refused
-            // rather than stored.
-            if let GrantSpec::ChallengeResponse {
-                challenge,
-                response,
-            } = &grant
-                && (!is_hex_of_len(challenge.expose(), CHALLENGE_HEX_LEN)
-                    || !is_hex_of_len(response.expose(), RESPONSE_HEX_LEN))
-            {
-                return error_response(
-                    ErrorCode::Invalid,
-                    format!(
-                        "a challenge response needs a {CHALLENGE_HEX_LEN}-hex challenge and a \
-                         {RESPONSE_HEX_LEN}-hex answer, lower-case"
-                    ),
-                );
-            }
-            // An unlock session's challenge-response material: a
-            // secret-backed factor whose hex must be present and bounded.
-            if let GrantSpec::Unlock {
-                challenge_response: Some(ChallengeResponseMaterial::Secret { secret_hex }),
-                ..
-            } = &grant
-                && (secret_hex.expose().is_empty() || secret_hex.expose().len() > MAX_SECRET_LEN)
-            {
-                return error_response(
-                    ErrorCode::Invalid,
-                    format!("challenge-response secret must be 1..={MAX_SECRET_LEN} bytes"),
-                );
-            }
-            let seconds = scope.seconds();
-            if seconds > shared.max_session_secs {
-                return error_response(
-                    ErrorCode::TooLong,
-                    format!(
-                        "session of {seconds}s exceeds this agent's cap of {}s",
-                        shared.max_session_secs
-                    ),
-                );
-            }
-            let now = now_secs();
-            let grant = match grant {
-                GrantSpec::Unlock {
-                    master_password,
-                    challenge_response,
-                } => {
-                    let mut material = KeyMaterial::new(master_password.expose());
-                    if let Some(challenge_response) = challenge_response {
-                        material = material.with_challenge_response(challenge_response);
-                    }
-                    Grant::Unlock(material)
-                }
-                GrantSpec::Reveal { id, entry, field } => Grant::Reveal { id, entry, field },
-                GrantSpec::ChallengeResponse {
-                    challenge,
-                    response,
-                } => Grant::ChallengeResponse(ChallengeMaterial::new(
-                    challenge.expose(),
-                    response.expose(),
-                )),
-            };
-            let vault_name = vault.clone();
-            // Only the grant's kind is logged — never what it holds.
-            let grant_kind = match grant.info() {
-                GrantInfo::Unlock {
-                    challenge_response: false,
-                } => "unlock",
-                GrantInfo::Unlock {
-                    challenge_response: true,
-                } => "unlock with challenge-response",
-                GrantInfo::Reveal { .. } => "reveal",
-                GrantInfo::ChallengeResponse => "challenge_response",
-            };
-            let session = Session::new(vault, grant, scope, now);
-            let response = Response::SessionCreated {
-                id: session.id.clone(),
-                expires_at: session.expires_at,
-            };
-            log::info!(
-                "session {} created (vault '{vault_name}', grant {grant_kind})",
-                session.id
-            );
-            match shared.inner.lock() {
-                Ok(mut sessions) => {
-                    sessions.insert(session.id.clone(), session);
-                    response
-                }
-                Err(_) => error_response(ErrorCode::Protocol, "state mutex poisoned"),
-            }
-        }
+        } => create_session(shared, vault, grant, scope, None),
         Request::GetUnlockFactors { vault } => match shared.inner.lock() {
             Ok(mut sessions) => {
                 let now = now_secs();
@@ -959,6 +974,7 @@ fn handle(shared: &Shared, request: Request) -> Response {
                         .find(|s| {
                             s.vault == vault
                                 && s.grant.challenge_response_for(&challenge).is_some()
+                                && !s.expired(now)
                                 && matches!(s.scope, Scope::Once)
                         })
                         .map(|s| s.id.clone());
@@ -1004,6 +1020,7 @@ fn handle(shared: &Shared, request: Request) -> Response {
                     .find(|s| {
                         s.vault == vault
                             && s.grant.covers_reveal(&id, &field)
+                            && !s.expired(now)
                             && matches!(s.scope, Scope::Once)
                     })
                     .map(|s| s.id.clone());
@@ -1051,6 +1068,52 @@ fn handle(shared: &Shared, request: Request) -> Response {
                     Response::Revoked { count: 1 }
                 }
                 None => error_response(ErrorCode::NotFound, format!("no session '{id}'")),
+            }
+        }
+        Request::DropOtherChallengeResponses { vault, challenge } => {
+            if !is_hex_of_len(&challenge, CHALLENGE_HEX_LEN) {
+                return error_response(
+                    ErrorCode::Invalid,
+                    format!("the challenge must be {CHALLENGE_HEX_LEN} hex characters"),
+                );
+            }
+            let removed = shared.inner.lock().ok().map(|mut sessions| {
+                // Timed answers only: a once answer for another challenge
+                // may be a save's, on its way to the command that waits
+                // for it, and ends at its deadline either way.
+                let ids: Vec<String> = sessions
+                    .values()
+                    .filter(|s| {
+                        s.vault == vault
+                            && matches!(s.scope, Scope::Timed { .. })
+                            && s.grant.answers_another_challenge(&challenge)
+                    })
+                    .map(|s| s.id.clone())
+                    .collect();
+                ids.iter()
+                    .filter_map(|id| sessions.remove(id))
+                    .collect::<Vec<Session>>()
+            });
+            match removed {
+                Some(removed) => {
+                    let count = removed.len();
+                    for session in removed {
+                        log::info!(
+                            "session {} ended (vault '{}': its file has a new challenge)",
+                            session.id,
+                            session.vault
+                        );
+                        broadcast(
+                            shared,
+                            Event::SessionRevoked {
+                                id: session.id,
+                                vault: session.vault,
+                            },
+                        );
+                    }
+                    Response::Revoked { count }
+                }
+                None => error_response(ErrorCode::Protocol, "state mutex poisoned"),
             }
         }
         Request::RevokeVault { vault } => {
@@ -1812,6 +1875,242 @@ mod tests {
             shared.inner.lock().unwrap().is_empty(),
             "nothing was stored"
         );
+    }
+
+    fn create(shared: &Shared, vault: &str, grant: GrantSpec, scope: Scope) -> Option<u64> {
+        match dispatch(
+            shared,
+            Request::CreateSession {
+                vault: vault.into(),
+                grant,
+                scope,
+            },
+        ) {
+            Response::SessionCreated { expires_at, .. } => expires_at,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn answer_grant(challenge: &str) -> GrantSpec {
+        GrantSpec::ChallengeResponse {
+            challenge: crate::protocol::SecretString::new(challenge),
+            response: crate::protocol::SecretString::new("22".repeat(20)),
+        }
+    }
+
+    fn reveal_grant() -> GrantSpec {
+        GrantSpec::Reveal {
+            id: "11111111-1111-1111-1111-111111111111".into(),
+            entry: "github.com".into(),
+            field: "password".into(),
+        }
+    }
+
+    /// Move every session's expiry into the past, as the clock would.
+    fn let_every_session_run_out(shared: &Shared) {
+        for session in shared.inner.lock().unwrap().values_mut() {
+            session.expires_at = Some(now_secs().saturating_sub(1));
+        }
+    }
+
+    /// A once session waits for its use for a bounded time: the fixed
+    /// window, the agent's cap when that is shorter, and for a redeemed
+    /// response the deadline of its request.
+    #[test]
+    fn a_once_session_has_a_deadline() {
+        let roomy = shared(HARD_MAX_SESSION_SECS);
+        let before = now_secs();
+        let exp = create(&roomy, "work", reveal_grant(), Scope::Once).expect("a deadline");
+        assert!(
+            (before + crate::session::ONCE_SESSION_SECS
+                ..=now_secs() + crate::session::ONCE_SESSION_SECS)
+                .contains(&exp),
+            "{exp}"
+        );
+        let listed = shared_list(&roomy);
+        assert_eq!(listed[0].scope, Scope::Once);
+        assert_eq!(listed[0].expires_at, Some(exp));
+
+        // The cap bounds a once session like any other.
+        let tight = shared(60);
+        let before = now_secs();
+        let exp = create(&tight, "work", unlock_grant("pw"), Scope::Once).unwrap();
+        assert!((before + 60..=now_secs() + 60).contains(&exp), "{exp}");
+
+        // A redeemed once answer ends with its request.
+        let rid = "aa".repeat(16);
+        let request_deadline = now_secs() + 120;
+        hold(&roomy, &rid, "work", &"cd".repeat(32), request_deadline);
+        match redeem(&roomy, &rid, "work", Scope::Once) {
+            Response::SessionCreated { expires_at, .. } => {
+                assert_eq!(expires_at, Some(request_deadline))
+            }
+            other => panic!("{other:?}"),
+        }
+        // A timed one keeps the window its approver granted.
+        let rid = "bb".repeat(16);
+        hold(&roomy, &rid, "work", &"cd".repeat(32), request_deadline);
+        let before = now_secs();
+        match redeem(&roomy, &rid, "work", Scope::Timed { seconds: 900 }) {
+            Response::SessionCreated { expires_at, .. } => {
+                assert!(expires_at.unwrap() >= before + 900)
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn shared_list(shared: &Shared) -> Vec<SessionInfo> {
+        match dispatch(shared, Request::ListSessions) {
+            Response::Sessions { list } => list,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Past its deadline a once session serves nothing, whatever it
+    /// grants, and is removed like an expired timed session.
+    #[test]
+    fn a_once_session_past_its_deadline_serves_nothing() {
+        let shared = shared(600);
+        let challenge = "11".repeat(32);
+        create(&shared, "work", unlock_grant("pw"), Scope::Once);
+        create(&shared, "work", answer_grant(&challenge), Scope::Once);
+        create(&shared, "work", reveal_grant(), Scope::Once);
+        assert_eq!(sessions(&shared), 3);
+        let_every_session_run_out(&shared);
+
+        // Each lookup refuses on its own, before any sweep.
+        assert!(matches!(
+            handle(
+                &shared,
+                Request::GetUnlockFactors {
+                    vault: "work".into()
+                }
+            ),
+            Response::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ));
+        assert!(matches!(
+            handle(
+                &shared,
+                Request::GetChallengeResponse {
+                    vault: "work".into(),
+                    challenge: challenge.clone(),
+                }
+            ),
+            Response::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ));
+        assert_eq!(
+            handle(
+                &shared,
+                Request::CheckReveal {
+                    vault: "work".into(),
+                    id: "11111111-1111-1111-1111-111111111111".into(),
+                    field: "password".into(),
+                }
+            ),
+            Response::RevealCheck {
+                allowed: false,
+                until: None
+            }
+        );
+        // The sweep removes all three and reports them as expired.
+        let mut expired = collect_expired(&shared);
+        expired.sort();
+        assert_eq!(expired.len(), 3);
+        assert!(expired.iter().all(|(_, vault)| vault == "work"));
+        assert_eq!(sessions(&shared), 0);
+    }
+
+    /// Before its deadline a once session is served, once.
+    #[test]
+    fn a_once_session_within_its_deadline_is_served_once() {
+        let shared = shared(600);
+        let challenge = "11".repeat(32);
+        create(&shared, "work", answer_grant(&challenge), Scope::Once);
+        let ask = || {
+            dispatch(
+                &shared,
+                Request::GetChallengeResponse {
+                    vault: "work".into(),
+                    challenge: challenge.clone(),
+                },
+            )
+        };
+        assert!(matches!(
+            ask(),
+            Response::ChallengeResponse {
+                expires_at: None,
+                ..
+            }
+        ));
+        assert!(matches!(ask(), Response::Error { .. }));
+    }
+
+    /// Told the challenge a vault's file carries now, the agent ends the
+    /// vault's timed answers for any other challenge, and nothing else.
+    #[test]
+    fn timed_answers_for_a_replaced_file_are_dropped() {
+        let shared = shared(600);
+        let (old, current, next) = ("11".repeat(32), "33".repeat(32), "44".repeat(32));
+        let timed = Scope::Timed { seconds: 300 };
+        create(&shared, "work", answer_grant(&old), timed);
+        create(&shared, "work", answer_grant(&current), timed);
+        // A save's answer, waiting for the command that asked.
+        create(&shared, "work", answer_grant(&next), Scope::Once);
+        create(&shared, "work", unlock_grant("pw"), timed);
+        create(&shared, "work", reveal_grant(), timed);
+        create(&shared, "home", answer_grant(&old), timed);
+
+        let (tx, rx) = mpsc::channel();
+        shared
+            .subscribers
+            .lock()
+            .unwrap()
+            .push(Subscriber { id: 1, tx });
+        let told = |challenge: &str| {
+            dispatch(
+                &shared,
+                Request::DropOtherChallengeResponses {
+                    vault: "work".into(),
+                    challenge: challenge.into(),
+                },
+            )
+        };
+        assert_eq!(told(&current), Response::Revoked { count: 1 });
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Event::SessionRevoked { vault, .. }) if vault == "work"
+        ));
+        assert!(rx.try_recv().is_err(), "one session ended, one event");
+        assert_eq!(told(&current), Response::Revoked { count: 0 });
+
+        let answers =
+            |vault: &str, challenge: &str| {
+                shared.inner.lock().unwrap().values().any(|s| {
+                    s.vault == vault && s.grant.challenge_response_for(challenge).is_some()
+                })
+            };
+        assert!(!answers("work", &old), "the replaced file's answer is gone");
+        assert!(answers("work", &current));
+        assert!(
+            answers("work", &next),
+            "a once answer is left to its deadline"
+        );
+        assert!(answers("home", &old), "another vault is not touched");
+        assert_eq!(sessions(&shared), 5, "unlock and reveal sessions stay");
+
+        assert!(matches!(
+            told("not a challenge"),
+            Response::Error {
+                code: ErrorCode::Invalid,
+                ..
+            }
+        ));
     }
 
     #[test]
