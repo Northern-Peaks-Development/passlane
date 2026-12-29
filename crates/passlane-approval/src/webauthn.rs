@@ -10,11 +10,18 @@
 //! 1. `clientDataJSON.type == "webauthn.get"`
 //! 2. `clientDataJSON.challenge` equals the expected challenge
 //! 3. `clientDataJSON.origin` equals the pinned page origin
-//! 4. `authenticator_data.rp_id_hash == SHA-256(rp_id)`
-//! 5. the user-present (UP) flag is set
-//! 6. the ECDSA-P256/SHA-256 signature over
+//! 4. `clientDataJSON.crossOrigin` is absent or `false`: the assertion was
+//!    asked for by the page itself, in a window of its own, and not by a
+//!    frame of the page that another site embeds
+//! 5. `authenticator_data.rp_id_hash == SHA-256(rp_id)`
+//! 6. the user-present (UP) flag is set
+//! 7. the ECDSA-P256/SHA-256 signature over
 //!    `authenticator_data || SHA-256(client_data_json)` verifies under the
 //!    pinned passkey public key
+//!
+//! The check is for presence, not for verification: the user-verified
+//! (UV) flag is not required, so a security key without a PIN can approve
+//! (SPEC §6).
 //!
 //! Enrollment (converting the passkey's COSE key into the pinned
 //! [`crate::keys::PublicKey`]) is a CLI-side concern tracked in passlane#51;
@@ -59,6 +66,10 @@ struct ClientData {
     kind: String,
     challenge: String,
     origin: String,
+    /// `true` when the assertion was made in a frame whose top-level page
+    /// is another origin. Browsers leave it out or send `false` otherwise.
+    #[serde(default, rename = "crossOrigin")]
+    cross_origin: bool,
 }
 
 /// Verify an assertion per the module docs. `expected_challenge` is the
@@ -92,6 +103,12 @@ pub fn verify_assertion(
             "origin '{}' does not match pinned '{}'",
             client_data.origin, origin
         )));
+    }
+    if client_data.cross_origin {
+        return Err(Error::Webauthn(
+            "the assertion was made in a frame of another site, not on the approval page itself"
+                .into(),
+        ));
     }
 
     let auth_data = base64url_decode(&assertion.authenticator_data)
@@ -224,16 +241,28 @@ mod tests {
         origin: &str,
         rp_id: &str,
     ) -> WebauthnAssertion {
+        let client_data_json =
+            format!(r#"{{"type":"webauthn.get","challenge":"{challenge}","origin":"{origin}"}}"#);
+        sign_assertion(signing, rp_id, 0x01, &client_data_json) // UP flag
+    }
+
+    /// An assertion over the given client data, as the authenticator
+    /// signs it: whatever the browser put there is covered by the
+    /// signature.
+    fn sign_assertion(
+        signing: &SigningKey,
+        rp_id: &str,
+        flags: u8,
+        client_data_json: &str,
+    ) -> WebauthnAssertion {
         use p256::ecdsa::signature::hazmat::PrehashSigner;
         use sha2::{Digest, Sha256};
         let rp_hash = Sha256::digest(rp_id.as_bytes());
         let mut auth_data = Vec::with_capacity(37);
         auth_data.extend_from_slice(&rp_hash);
-        auth_data.push(0x01); // UP flag
+        auth_data.push(flags);
         auth_data.extend_from_slice(&0u32.to_be_bytes()); // sign count
 
-        let client_data_json =
-            format!(r#"{{"type":"webauthn.get","challenge":"{challenge}","origin":"{origin}"}}"#);
         let mut digest = Sha256::new();
         digest.update(&auth_data);
         digest.update(Sha256::digest(client_data_json.as_bytes()));
@@ -356,6 +385,132 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// The client data of a browser, with the `crossOrigin` member (and
+    /// what else is given) after the three members every assertion has.
+    fn client_data(challenge: &str, rest: &str) -> String {
+        format!(r#"{{"type":"webauthn.get","challenge":"{challenge}","origin":"{ORIGIN}"{rest}}}"#)
+    }
+
+    #[test]
+    fn assertion_made_in_a_frame_of_another_site_is_refused() {
+        let passkey = random_signing_key();
+        let challenge = "challenge-value";
+        // What a browser writes when the page that asked is a frame: the
+        // origin is the page's own, and the top-level page is named.
+        let framed = client_data(
+            challenge,
+            r#","crossOrigin":true,"topOrigin":"https://elsewhere.example""#,
+        );
+        let assertion = sign_assertion(&passkey, RP_ID, 0x05, &framed);
+        let err = verify_assertion(
+            passkey.verifying_key(),
+            RP_ID,
+            ORIGIN,
+            &assertion,
+            challenge,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("frame of another site"),
+            "the refusal says why: {err}"
+        );
+        // Without a top origin too: the flag alone decides.
+        let framed = client_data(challenge, r#","crossOrigin":true"#);
+        let assertion = sign_assertion(&passkey, RP_ID, 0x05, &framed);
+        assert!(
+            verify_assertion(
+                passkey.verifying_key(),
+                RP_ID,
+                ORIGIN,
+                &assertion,
+                challenge
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn assertion_made_on_the_page_itself_verifies_with_or_without_the_member() {
+        let passkey = random_signing_key();
+        let challenge = "challenge-value";
+        // Browsers differ: some write `"crossOrigin":false`, some leave
+        // the member out, and all may add members of their own.
+        for rest in [
+            "",
+            r#","crossOrigin":false"#,
+            r#","crossOrigin":false,"other_keys_can_be_added_here":"do not compare""#,
+        ] {
+            let assertion = sign_assertion(&passkey, RP_ID, 0x05, &client_data(challenge, rest));
+            verify_assertion(
+                passkey.verifying_key(),
+                RP_ID,
+                ORIGIN,
+                &assertion,
+                challenge,
+            )
+            .unwrap_or_else(|e| panic!("client data with '{rest}': {e}"));
+        }
+    }
+
+    #[test]
+    fn cross_origin_member_that_is_no_boolean_is_refused() {
+        let passkey = random_signing_key();
+        let challenge = "challenge-value";
+        for rest in [
+            r#","crossOrigin":"true""#,
+            r#","crossOrigin":1"#,
+            r#","crossOrigin":null"#,
+        ] {
+            let assertion = sign_assertion(&passkey, RP_ID, 0x05, &client_data(challenge, rest));
+            assert!(
+                verify_assertion(
+                    passkey.verifying_key(),
+                    RP_ID,
+                    ORIGIN,
+                    &assertion,
+                    challenge
+                )
+                .is_err(),
+                "client data with '{rest}'"
+            );
+        }
+    }
+
+    #[test]
+    fn presence_is_enough_and_verification_is_not_required() {
+        let passkey = random_signing_key();
+        let challenge = "challenge-value";
+        let data = client_data(challenge, "");
+        // UP alone (a security key without a PIN), and UP with UV (a
+        // platform passkey): both approve.
+        for flags in [0x01u8, 0x05] {
+            let assertion = sign_assertion(&passkey, RP_ID, flags, &data);
+            verify_assertion(
+                passkey.verifying_key(),
+                RP_ID,
+                ORIGIN,
+                &assertion,
+                challenge,
+            )
+            .unwrap_or_else(|e| panic!("flags {flags:#04x}: {e}"));
+        }
+        // UV without UP is no presence, and neither is no flag at all.
+        for flags in [0x04u8, 0x00] {
+            let assertion = sign_assertion(&passkey, RP_ID, flags, &data);
+            assert!(
+                verify_assertion(
+                    passkey.verifying_key(),
+                    RP_ID,
+                    ORIGIN,
+                    &assertion,
+                    challenge
+                )
+                .is_err(),
+                "flags {flags:#04x}"
+            );
+        }
     }
 
     #[test]
