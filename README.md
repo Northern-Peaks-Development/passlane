@@ -727,10 +727,19 @@ columns `label` and `secret`, and optionally `issuer`, `algorithm` (SHA1, SHA256
 SHA1), `period` (default 30), `digits` (default 6) and `website`. A row that cannot give codes ends
 the import with its row number, and nothing is imported.
 
+Payment cards and secure notes are imported with `passlane csv -p <path_to_csv_file>` and
+`passlane csv -n <path_to_csv_file>`, from the files `passlane export -p` and `passlane export -n`
+write. A cards file has the columns `name`, `number` and `expiry` (`MM/YYYY`), and optionally
+`name_on_card`, `cvv`, `color` and the billing address (`billing_street`, `billing_zip`,
+`billing_city`, `billing_state`, `billing_country`); a notes file has `title` and `note`. As for
+one time passwords, a row that cannot be imported ends the import with its row number, and nothing
+is imported.
+
 A row whose entry is already in the vault is skipped, so the same file can be imported again: a
-credential with the same title and username, a one time password entry with the same label and
+credential with the same title and username, a payment card with the same name and number, a
+secure note with the same title and content, a one time password entry with the same label and
 issuer. The import says how many rows it added and how many it skipped
-(`Imported 1 entries, skipped 2 already in the vault`). A skipped row changes nothing: an entry
+(`Imported 1 entry, skipped 2 already in the vault`). A skipped row changes nothing: an entry
 that the file gives another password keeps the one it has. To import every row whatever the vault
 holds, add `--duplicates`: `passlane csv --duplicates <path_to_csv_file>`.
 
@@ -771,6 +780,11 @@ To export secure notes to a file called notes.csv
 passlane export -n notes.csv
 ```
 
+Both files are what `passlane csv -p` and `passlane csv -n` import, so cards and notes can be moved
+to another vault: `passlane --vault work csv -p cards.csv`. See
+[docs/features/csv-import-export.md](docs/features/csv-import-export.md) for the columns of every
+type.
+
 To export one time password entries, with their secrets, to a file called codes.csv
 
 ```bash
@@ -780,8 +794,9 @@ passlane export -o codes.csv
 The file has the columns label, issuer, secret, algorithm, period, digits and website, which is the
 format `passlane csv -o` imports.
 
-An export checks first that it can write the file: when its folder does not exist, the export ends
-with `Could not write '<file>': …` before the vault is opened and before anything is asked.
+An export checks first that it can write the file: when its folder does not exist, or the path is
+a folder or something else that is not a regular file, the export ends with
+`Could not write '<file>': …` before the vault is opened and before anything is asked.
 On macOS and Linux an export does not write through a symbolic link: a link at the export's path is
 refused, and an existing regular file is overwritten.
 

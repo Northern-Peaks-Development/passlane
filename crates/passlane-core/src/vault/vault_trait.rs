@@ -20,6 +20,15 @@ pub trait PaymentVault {
 
     fn save_payment(&mut self, payment: PaymentCard) -> Result<(), Error>;
 
+    /// Save several cards (an import). The default saves them one by one;
+    /// a vault whose save is expensive, or needs an approval, saves once.
+    fn save_payments(&mut self, payments: &[PaymentCard]) -> Result<(), Error> {
+        for payment in payments {
+            self.save_payment(payment.clone())?;
+        }
+        Ok(())
+    }
+
     fn delete_payment(&mut self, uuid: &Uuid) -> Result<(), Error>;
 
     fn update_payment(&mut self, payment: PaymentCard) -> Result<(), Error>;
@@ -29,6 +38,15 @@ pub trait NoteVault {
     fn find_notes(&self) -> Vec<Note>;
 
     fn save_note(&mut self, note: &Note) -> Result<(), Error>;
+
+    /// Save several notes (an import). The default saves them one by one;
+    /// a vault whose save is expensive, or needs an approval, saves once.
+    fn save_notes(&mut self, notes: &[Note]) -> Result<(), Error> {
+        for note in notes {
+            self.save_note(note)?;
+        }
+        Ok(())
+    }
 
     fn delete_note(&mut self, uuid: &Uuid) -> Result<(), Error>;
 

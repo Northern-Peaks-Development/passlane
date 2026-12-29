@@ -1753,11 +1753,18 @@ impl PaymentVault for KeepassVault {
     }
 
     fn save_payment(&mut self, payment: PaymentCard) -> Result<(), Error> {
+        self.save_payments(std::slice::from_ref(&payment))
+    }
+
+    fn save_payments(&mut self, payments: &[PaymentCard]) -> Result<(), Error> {
         let group = self.find_or_create_group("Payments");
         self.save_new_entries(|vault, created| {
-            vault.create_entry(&group, created, |entry| {
-                Ok(Self::apply_payment_fields(entry, &payment)?)
-            })
+            for payment in payments {
+                vault.create_entry(&group, created, |entry| {
+                    Ok(Self::apply_payment_fields(entry, payment)?)
+                })?;
+            }
+            Ok(())
         })
     }
 
@@ -1803,13 +1810,20 @@ impl NoteVault for KeepassVault {
     }
 
     fn save_note(&mut self, note: &Note) -> Result<(), Error> {
+        self.save_notes(std::slice::from_ref(note))
+    }
+
+    fn save_notes(&mut self, notes: &[Note]) -> Result<(), Error> {
         let group = self.find_or_create_group("Notes");
         self.save_new_entries(|vault, created| {
-            vault.create_entry(&group, created, |entry| {
-                entry.set_title(Some(note.title()));
-                entry.set_notes(Some(note.content()));
-                Ok(())
-            })
+            for note in notes {
+                vault.create_entry(&group, created, |entry| {
+                    entry.set_title(Some(note.title()));
+                    entry.set_notes(Some(note.content()));
+                    Ok(())
+                })?;
+            }
+            Ok(())
         })
     }
 
@@ -2310,6 +2324,63 @@ mod tests {
         assert_eq!(by_issuer_host.len(), 1);
         assert_eq!(by_issuer_host[0].website().as_deref(), Some("gitlab.com"));
         assert!(vault.find_totp(Some("example.org")).is_empty());
+    }
+
+    #[test]
+    fn save_payments_and_save_notes_save_every_entry() {
+        let path = scratch_vault_path();
+        let mut vault = KeepassVault::new(&path, "website-test-password", None, None).unwrap();
+        let card = |name: &str, number: &str| {
+            PaymentCard::new(
+                None,
+                name,
+                "Alice Example",
+                number,
+                "123",
+                Expiry {
+                    month: 4,
+                    year: 2031,
+                },
+                Some("blue"),
+                Some(&Address::new(
+                    None,
+                    "1 Main St, Apt 2",
+                    "Springfield",
+                    "US",
+                    Some("IL"),
+                    "62701",
+                )),
+                None,
+            )
+        };
+        vault
+            .save_payments(&[
+                card("Visa", "4111111111111111"),
+                card("Debit", "5500005555555559"),
+            ])
+            .unwrap();
+        vault
+            .save_notes(&[
+                Note::new(None, "Wifi", "ssid: home\nkey: 1234", None),
+                Note::new(None, "Door", "4711", None),
+            ])
+            .unwrap();
+        // Nothing to save is not an error.
+        vault.save_payments(&[]).unwrap();
+        vault.save_notes(&[]).unwrap();
+        drop(vault);
+        let vault = KeepassVault::open("website-test-password", &path, None, None).unwrap();
+        let cards = vault.find_payments();
+        assert_eq!(cards.len(), 2);
+        let visa = cards.iter().find(|c| c.name() == "Visa").unwrap();
+        assert_eq!(visa.number(), "4111111111111111");
+        let address = visa.billing_address().unwrap();
+        assert_eq!(address.street(), "1 Main St, Apt 2");
+        assert_eq!(address.state().map(String::as_str), Some("IL"));
+        let notes = vault.find_notes();
+        assert_eq!(notes.len(), 2);
+        let wifi = notes.iter().find(|n| n.title() == "Wifi").unwrap();
+        assert_eq!(wifi.content(), "ssid: home\nkey: 1234");
     }
 
     #[test]
@@ -3067,16 +3138,25 @@ mod tests {
             Credential::new(None, "pw2", "GitHub", "bob", None, None),
         ];
         let totps = [totp_entry("a:b", "a"), totp_entry("c:d", "c")];
+        let cards = [a_card(), a_card()];
+        let notes = [
+            Note::new(None, "Wifi", "home", None),
+            Note::new(None, "Door", "4711", None),
+        ];
 
         std::fs::remove_file(&keyfile_path).unwrap();
         vault.save_credentials(&credentials).unwrap_err();
         vault.save_totps(&totps).unwrap_err();
+        vault.save_payments(&cards).unwrap_err();
+        vault.save_notes(&notes).unwrap_err();
         assert_eq!(counts(&vault), (0, 0, 0, 0));
 
         std::fs::write(&keyfile_path, &keyfile).unwrap();
         vault.save_credentials(&credentials).unwrap();
         vault.save_totps(&totps).unwrap();
-        assert_eq!(counts(&vault), (2, 0, 0, 2));
+        vault.save_payments(&cards).unwrap();
+        vault.save_notes(&notes).unwrap();
+        assert_eq!(counts(&vault), (2, 2, 2, 2));
     }
 
     #[test]
