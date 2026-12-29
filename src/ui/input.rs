@@ -10,8 +10,8 @@ use chrono::{DateTime, NaiveDate, Utc};
 use inquire::validator::Validation;
 use inquire::{Confirm, CustomType, Password, Select, Text};
 use passlane_core::vault::entities::{
-    Address, Credential, Expiry, Note, PaymentCard, RESERVED_CUSTOM_ATTRIBUTE_KEYS, Totp,
-    parse_tags,
+    Address, Credential, Expiry, ExpiryEntryError, Note, PaymentCard,
+    RESERVED_CUSTOM_ATTRIBUTE_KEYS, Totp, parse_tags,
 };
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
@@ -170,6 +170,60 @@ pub fn ask_number(question: &str) -> u64 {
         .with_error_message("Please enter a valid number")
         .prompt()
         .or_cancel()
+}
+
+/// Ask for a payment card's expiry, the month and then the year, with
+/// the card's current values as the defaults when it is being edited.
+/// Each part is checked by `passlane-core` (`Expiry::entered_month`,
+/// `Expiry::entered_year`: the rule of the CSV import as well), and an
+/// answer it refuses is asked again with the reason under the prompt.
+fn ask_card_expiry(current: Option<&Expiry>) -> Expiry {
+    let month = ask_expiry_part(
+        "Enter card expiration month",
+        current.map(|expiry| expiry.month),
+        Expiry::MONTH_FORMAT,
+        Expiry::entered_month,
+    );
+    let year = ask_expiry_part(
+        "Enter card expiration year",
+        current.map(|expiry| expiry.year),
+        Expiry::YEAR_FORMAT,
+        Expiry::entered_year,
+    );
+    Expiry { month, year }
+}
+
+/// One part of a card's expiry: asked until `parse` takes the answer.
+/// The validator keeps a refused answer at the prompt; the loop is what
+/// yields the value, so an unchecked answer is never used.
+fn ask_expiry_part(
+    question: &str,
+    current: Option<u32>,
+    format: &str,
+    parse: fn(&str) -> Result<u32, ExpiryEntryError>,
+) -> u32 {
+    let default = current.map(|value| value.to_string());
+    loop {
+        let mut prompt = Text::new(question)
+            .with_help_message(format)
+            .with_validator(move |answer: &str| Ok(expiry_part_validation(parse(answer))));
+        if let Some(default) = &default {
+            prompt = prompt.with_default(default);
+        }
+        match parse(&prompt.prompt().or_cancel()) {
+            Ok(value) => return value,
+            Err(reason) => eprintln!("{reason}"),
+        }
+    }
+}
+
+/// A checked part of an expiry as inquire's validation: the reason is
+/// the line shown under the prompt.
+fn expiry_part_validation(parsed: Result<u32, ExpiryEntryError>) -> Validation {
+    match parsed {
+        Ok(_) => Validation::Valid,
+        Err(reason) => Validation::Invalid(reason.to_string().into()),
+    }
 }
 
 pub fn ask_credentials(password: &str) -> Credential {
@@ -406,16 +460,9 @@ pub(crate) fn ask_modified_payment_info<'a>(payment_card: &'a PaymentCard) -> Pa
         None,
     );
     let card_number = ask_with_initial("Enter card number", Some(payment_card.number()), None);
-    let expiration_month = ask_with_initial(
-        "Enter card expiration month",
-        Some(&payment_card.expiry().month.to_string()),
-        None,
-    );
-    let expiration_year = ask_with_initial(
-        "Enter card expiration year",
-        Some(&payment_card.expiry().year.to_string()),
-        None,
-    );
+    // A card that was saved with a month or a year the rule refuses shows
+    // it as the default, and Enter on it asks again.
+    let expiry = ask_card_expiry(Some(payment_card.expiry()));
     let security_code = ask_with_initial("Enter card cvv", Some(payment_card.cvv()), None);
     println!("Billing address:");
     let address = match payment_card.billing_address() {
@@ -429,10 +476,7 @@ pub(crate) fn ask_modified_payment_info<'a>(payment_card: &'a PaymentCard) -> Pa
         &cardholder_name,
         &card_number,
         &security_code,
-        Expiry {
-            year: expiration_year.parse().unwrap(),
-            month: expiration_month.parse().unwrap(),
-        },
+        expiry,
         color.as_deref(),
         Some(&address),
         None,
@@ -636,8 +680,7 @@ pub fn ask_payment_info() -> PaymentCard {
     let color = ask_with_initial_optional("Enter card color", None, None, true);
     let number = ask_with_initial("Enter card number", None, None);
     let name_on_card = ask_with_initial("Enter card holder name", None, None);
-    let card_expiration_month = ask_number("Enter card expiration month");
-    let card_expiration_year = ask_number("Enter card expiration year");
+    let expiry = ask_card_expiry(None);
     let cvv = ask_with_initial(
         "Enter card cvv",
         None,
@@ -653,10 +696,7 @@ pub fn ask_payment_info() -> PaymentCard {
         &name_on_card,
         &number,
         &cvv,
-        Expiry {
-            month: card_expiration_month as u32,
-            year: card_expiration_year as u32,
-        },
+        expiry,
         color.as_deref(),
         Some(&address),
         None,
@@ -1094,6 +1134,35 @@ mod tests {
                 assert_eq!(message, "There is no file at '/x'.")
             }
             other => panic!("expected an invalid answer, got {other:?}"),
+        }
+    }
+
+    /// The prompts of `add -p` and `edit -p` keep an answer the core rule
+    /// refuses, with the rule's own sentence under the prompt.
+    #[test]
+    fn a_refused_expiry_part_is_the_line_shown_under_the_prompt() {
+        use inquire::validator::ErrorMessage;
+
+        let shown = |parsed| match expiry_part_validation(parsed) {
+            Validation::Valid => None,
+            Validation::Invalid(ErrorMessage::Custom(message)) => Some(message),
+            other => panic!("unexpected validation {other:?}"),
+        };
+        assert_eq!(shown(Expiry::entered_month("4")), None);
+        assert_eq!(shown(Expiry::entered_year("2030")), None);
+        for month in ["0", "13", "", "x"] {
+            assert_eq!(
+                shown(Expiry::entered_month(month)).as_deref(),
+                Some("The month is a number from 1 to 12."),
+                "{month:?}"
+            );
+        }
+        for year in ["30", "20301", "", "x"] {
+            assert_eq!(
+                shown(Expiry::entered_year(year)).as_deref(),
+                Some("The year has four digits, such as 2030."),
+                "{year:?}"
+            );
         }
     }
 
