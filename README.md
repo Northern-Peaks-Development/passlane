@@ -847,7 +847,9 @@ passlane list -o --code --json       # JSON envelope: type "totp_codes"
 passlane list -v
 ```
 
-`list -o --code` outputs the *generated* code for each matching authorizer instead of the stored secret. The JSON form uses the envelope `{ "type": "totp_codes", "count": <n>, "entries": [{ "label", "issuer", "code", "valid_for_seconds" }] }`. The stored secret is never included in code output, and codes are valid only for `valid_for_seconds`, so fetch them right before use.
+`list -o --code` outputs the *generated* code for each matching authorizer instead of the stored secret. The JSON form uses the envelope `{ "type": "totp_codes", "count": <n>, "entries": [{ "label", "issuer", "code", "valid_for_seconds", "agent" }] }`. The stored secret is never included in code output, and codes are valid only for `valid_for_seconds`, so fetch them right before use.
+
+`code` is `null` in two cases, and the list goes on to the entries after such a row. The entry's `agent` policy withholds the code: `agent` says which policy. Or no code can be computed for the entry (its `otpauth://` URL has a period of 0, or a digit count outside 1 to 10): the row then has an `error` member with the reason, which other rows do not have. In plain text the two read `Code: [withheld: agent=never]` and `Code: [no code: …]`.
 
 #### Scripting Examples
 

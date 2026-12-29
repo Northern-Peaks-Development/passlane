@@ -122,6 +122,11 @@ pub enum ApprovalError {
     Webauthn { message: String },
     /// An I/O error (the nonce store's file).
     Io { message: String },
+    /// The nonce store's file is there and does not parse, so no message
+    /// can be checked for replay. The message that was being opened is not
+    /// at fault. Moving the file aside starts a new store; a message still
+    /// inside its validity window could then be accepted once more.
+    ReplayStore { message: String },
     /// The message speaks protocol version `got`; this build speaks
     /// `supported`. Nothing of it was verified, opened or answered: the
     /// older side has to be updated (the computer's passlane when `got`
@@ -172,6 +177,9 @@ impl From<error::Error> for ApprovalError {
             error::Error::Io(e) => Self::Io {
                 message: e.to_string(),
             },
+            error::Error::ReplayStore { .. } => Self::ReplayStore {
+                message: e.to_string(),
+            },
         }
     }
 }
@@ -206,7 +214,8 @@ impl std::fmt::Display for ApprovalError {
             | Self::Key { message }
             | Self::Pairing { message }
             | Self::Webauthn { message }
-            | Self::Io { message } => write!(f, "{message}"),
+            | Self::Io { message }
+            | Self::ReplayStore { message } => write!(f, "{message}"),
             Self::UnsupportedOperation { kind } => write!(
                 f,
                 "This request asks for something this version of the app does not know \
@@ -1303,6 +1312,34 @@ mod tests {
         assert!(said.contains("'rotate_key'"), "{said}");
         assert!(said.contains("update this app"), "{said}");
         assert!(said.contains("Nothing was answered"), "{said}");
+    }
+
+    /// A nonce store file that does not parse is the store's own error,
+    /// not a malformed message, and a new store starts once the file has
+    /// been moved aside.
+    #[test]
+    fn a_nonce_store_file_that_does_not_parse_is_a_replay_store_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("approval_nonces");
+        std::fs::write(&path, b"{\"kid:nonce\": ").unwrap();
+        let path_text = path.to_str().unwrap().to_string();
+
+        let Err(error) = ApprovalNonceStore::load(path_text.clone()) else {
+            panic!("a file that does not parse loaded");
+        };
+        let ApprovalError::ReplayStore { message } = &error else {
+            panic!("{error:?}");
+        };
+        assert!(
+            message.starts_with(&format!(
+                "the replay store file '{path_text}' cannot be read as a replay store ("
+            )),
+            "{message}"
+        );
+        assert_eq!(&error.to_string(), message);
+
+        std::fs::rename(&path, dir.path().join("approval_nonces.damaged")).unwrap();
+        assert!(ApprovalNonceStore::load(path_text).is_ok());
     }
 
     #[test]

@@ -156,6 +156,33 @@ cannot reopen a replay window), so the object is meant to be held only
 while processing one envelope — the lock lives for the object's
 lifetime.
 
+A store file that is there and does not parse fails `load` with
+`ApprovalError.ReplayStore`, not `Malformed`: the message that was being
+opened is not at fault, and the app says so in the store's own words. The
+file is left as it is. Moving it aside and loading again starts a new
+store, which has forgotten what it had seen: a message that is still
+inside its validity window could be accepted once more, and the app says
+that where it offers the step.
+
+### Opening a vault: the memory ceiling and panics
+
+`PasslaneVault.open` takes `maxKdfMemoryBytes`, the most memory the
+vault's key derivation may ask for; left out, core's limits apply (1 GiB
+of Argon2 memory, 1000 passes, 64 lanes, 4,000,000,000 AES-KDF rounds).
+A process with a small budget passes its own: the AutoFill extension
+passes what it measured as fitting. The file's settings are read from its
+header before anything is derived, and a vault above a limit fails at
+once with `CoreError.KdfLimit { parameter, asked, limit, message }`
+(`asked` and `limit` are bytes for `argon2Memory`), which the app words
+itself or shows as `message`. It says nothing about the password: no key
+was tried.
+
+The open and every request run under a guard that turns a Rust panic into
+a `CoreError.Vault`, so the vault object keeps answering. The guard needs
+panics to unwind, which the workspace's `Cargo.toml` states for the
+release profile; a build of the framework with `panic = "abort"` would
+end the app's process instead.
+
 ### The submodule pin
 
 The app repo consumes this surface by moving its passlane git-submodule

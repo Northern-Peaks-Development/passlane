@@ -582,7 +582,7 @@ impl Totp {
         let totp = parse_otp_url(&self.url)
             .map_err(|e| Error::new(&format!("Failed to parse totp url: {:?}", e)))?;
         debug!("Getting code for totp: {}", totp.label);
-        Ok(codes_at(&totp, now_secs))
+        codes_at(&totp, now_secs)
     }
 }
 
@@ -591,15 +591,43 @@ impl Totp {
 /// read (`KeepassVault::get_totp_code`, passlane#44), so both compute the
 /// pair the same way. `valid_for` is the distance to the next window
 /// boundary, so evaluating there yields the next window's code.
-pub(crate) fn codes_at(totp: &TOTP, now_secs: u64) -> TotpCode {
+///
+/// An `otpauth://` URL can carry a period and a digit count that give no
+/// code: the time is divided by the period, and a code is the last digits
+/// of a 31-bit number, so it has at most ten. Those are errors that name
+/// the value. They are checked here, where a code is computed, and not
+/// where the URL is parsed: the parse also decides whether an entry is a
+/// one-time-password entry at all, and such an entry stays one, so that
+/// it is listed and can be corrected.
+pub(crate) fn codes_at(totp: &TOTP, now_secs: u64) -> Result<TotpCode, Error> {
+    if totp.period == 0 {
+        return Err(Error::new(
+            "This entry's otpauth URL has a period of 0 seconds, and no code can be computed \
+             for that. The usual period is 30 seconds.",
+        ));
+    }
+    if !(MIN_CODE_DIGITS..=MAX_CODE_DIGITS).contains(&totp.digits) {
+        return Err(Error::new(&format!(
+            "This entry's otpauth URL asks for codes of {} digits, and a code has \
+             {MIN_CODE_DIGITS} to {MAX_CODE_DIGITS}. The usual number is 6.",
+            totp.digits
+        )));
+    }
     let current = totp.value_at(now_secs);
-    let next = totp.value_at(now_secs + current.valid_for.as_secs());
-    TotpCode {
+    // A period this long has no next window within the range of the clock.
+    let next_at = now_secs.saturating_add(current.valid_for.as_secs());
+    let next = totp.value_at(next_at);
+    Ok(TotpCode {
         value: current.code,
         next_value: next.code,
         valid_for_seconds: current.valid_for.as_secs(),
-    }
+    })
 }
+
+/// The digit counts a code can have. The algorithm takes the last digits
+/// of a 31-bit number (RFC 4226, section 5.3), which has ten.
+const MIN_CODE_DIGITS: u32 = 1;
+const MAX_CODE_DIGITS: u32 = 10;
 
 impl PaymentCard {
     pub fn color_str(&self) -> String {

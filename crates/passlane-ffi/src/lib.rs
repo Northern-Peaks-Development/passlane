@@ -61,6 +61,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use passlane_core::challenge::ChallengeFactor as CoreChallengeFactor;
 use passlane_core::vault::entities;
 use passlane_core::vault::entities::SecretField as CoreSecretField;
+use passlane_core::vault::kdf_params::{
+    KdfLimitExceeded, KdfLimits, KdfParameter as CoreKdfParameter, OpenError,
+};
 use passlane_core::vault::keepass_vault::KeepassVault;
 use passlane_core::vault::vault_trait::{NoteVault, PasswordVault, PaymentVault, TotpVault};
 use uuid::Uuid;
@@ -200,15 +203,74 @@ pub struct TotpCode {
     pub seconds_remaining: u64,
 }
 
-/// The FFI image of core's `entities::Error`, which is a message and
-/// nothing else — core classifies nothing further, so neither does this
-/// surface. `Result<T, CoreError>` becomes `throws` in Swift.
+/// One key derivation setting of a vault file, as
+/// [`CoreError::KdfLimit`] names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum KdfParameter {
+    /// Argon2's memory; `asked` and `limit` are bytes.
+    Argon2Memory,
+    /// Argon2's passes ("iterations").
+    Argon2Passes,
+    /// Argon2's lanes ("parallelism").
+    Argon2Lanes,
+    /// The AES-KDF round count.
+    AesRounds,
+}
+
+impl From<CoreKdfParameter> for KdfParameter {
+    fn from(parameter: CoreKdfParameter) -> Self {
+        match parameter {
+            CoreKdfParameter::Argon2Memory => KdfParameter::Argon2Memory,
+            CoreKdfParameter::Argon2Passes => KdfParameter::Argon2Passes,
+            CoreKdfParameter::Argon2Lanes => KdfParameter::Argon2Lanes,
+            CoreKdfParameter::AesRounds => KdfParameter::AesRounds,
+        }
+    }
+}
+
+/// The FFI image of core's errors. Core's `entities::Error` is a message
+/// and nothing else, so most failures are [`CoreError::Vault`]; the one
+/// failure the app words itself has its own variant.
+/// `Result<T, CoreError>` becomes `throws` in Swift.
 #[derive(Debug, uniffi::Error)]
 pub enum CoreError {
     /// A vault operation failed; `message` is the user-presentable reason
     /// (core's messages are written for users already) and never contains
     /// secret material.
     Vault { message: String },
+    /// The vault was not opened because its file asks for a larger key
+    /// derivation than this open runs: `parameter` is the setting, `asked`
+    /// what the file's header states and `limit` the most this open
+    /// allows, in the same unit (bytes for the memory). Nothing was
+    /// derived and no key was tried, so this says nothing about the
+    /// password. `message` is core's sentence with the same numbers, for a
+    /// caller that has no wording of its own.
+    KdfLimit {
+        parameter: KdfParameter,
+        asked: u64,
+        limit: u64,
+        message: String,
+    },
+}
+
+impl From<KdfLimitExceeded> for CoreError {
+    fn from(exceeded: KdfLimitExceeded) -> Self {
+        CoreError::KdfLimit {
+            parameter: exceeded.parameter.into(),
+            asked: exceeded.asked,
+            limit: exceeded.limit,
+            message: exceeded.to_string(),
+        }
+    }
+}
+
+impl From<OpenError> for CoreError {
+    fn from(e: OpenError) -> Self {
+        match e {
+            OpenError::KdfLimit(exceeded) => exceeded.into(),
+            OpenError::Other(e) => e.into(),
+        }
+    }
 }
 
 impl From<entities::Error> for CoreError {
@@ -220,7 +282,9 @@ impl From<entities::Error> for CoreError {
 impl fmt::Display for CoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            CoreError::Vault { message } => write!(f, "{message}"),
+            CoreError::Vault { message } | CoreError::KdfLimit { message, .. } => {
+                write!(f, "{message}")
+            }
         }
     }
 }
@@ -290,6 +354,12 @@ enum Request {
         id: String,
         reply: Reply<TotpCode>,
     },
+    /// A request that panics while it is served, for the test of what the
+    /// worker does then.
+    #[cfg(test)]
+    Panic {
+        reply: Reply<()>,
+    },
 }
 
 type Reply<T> = mpsc::Sender<Result<T, CoreError>>;
@@ -300,13 +370,24 @@ impl PasslaneVault {
     /// keyfile and an optional challenge-response factor. The password and
     /// the challenge secret are zeroized on this side once the open has
     /// used them, whether it succeeded or failed.
-    #[uniffi::constructor]
+    ///
+    /// `max_kdf_memory_bytes` is the most memory the vault's key
+    /// derivation may ask for, for a process with a small budget (the
+    /// AutoFill extension); `None` is core's default (`KdfLimits`). The
+    /// file's settings are read before anything is derived, and a vault
+    /// above the limits fails at once with [`CoreError::KdfLimit`].
+    #[uniffi::constructor(default(max_kdf_memory_bytes = None))]
     pub fn open(
         path: String,
         password: String,
         keyfile_path: Option<String>,
         challenge: Option<ChallengeFactor>,
+        max_kdf_memory_bytes: Option<u64>,
     ) -> Result<Self, CoreError> {
+        let limits = match max_kdf_memory_bytes {
+            Some(bytes) => KdfLimits::default().with_argon2_memory(bytes),
+            None => KdfLimits::default(),
+        };
         // Zeroizing from the moment it arrives: the param is the copy the
         // foreign side handed over; core makes (and zeroizes on drop) its
         // own copies.
@@ -315,53 +396,23 @@ impl PasslaneVault {
         // thread exists, so a conversion error or a failed spawn leaves
         // nothing behind either.
         let challenge = challenge.map(ChallengeFactor::into_core).transpose()?;
-        let (requests_tx, requests_rx) = mpsc::channel();
-        let (opened_tx, opened_rx) = mpsc::channel();
-        // The vault is opened on the worker thread, not here: keepass-ng's
-        // `Rc`-based database must never cross a thread boundary, so it is
-        // created, served and dropped on one and the same thread.
-        std::thread::Builder::new()
-            .name("passlane-vault".to_string())
-            .spawn(move || {
-                let vault = KeepassVault::open_with_challenge_factor(
-                    &password,
-                    &path,
-                    keyfile_path,
-                    challenge.as_ref(),
-                );
-                // Core has copied both into the vault it returned, so the
-                // boundary copies have nothing left to protect — scrub
-                // them now (Zeroizing/ZeroizeOnDrop on drop) instead of
-                // holding them for the whole session the request loop
-                // runs.
-                drop(password);
-                drop(challenge);
-                match vault {
-                    Ok(vault) => {
-                        // Dropping `opened_tx` on the error paths below is
-                        // what tells the constructor the thread is gone.
-                        if opened_tx.send(Ok(())).is_err() {
-                            return;
-                        }
-                        serve_requests(vault, requests_rx);
-                    }
-                    Err(e) => {
-                        let _ = opened_tx.send(Err(e.into()));
-                    }
-                }
-            })
-            .map_err(|e| CoreError::Vault {
-                message: format!("Could not start the vault thread: {e}"),
-            })?;
-        match opened_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
-                requests: Mutex::new(requests_tx),
-            }),
-            Ok(Err(e)) => Err(e),
-            // Unreachable while the thread is alive: it sends exactly one
-            // result before touching the request channel.
-            Err(_) => Err(worker_gone()),
-        }
+        Self::open_on_worker(move || {
+            let vault = KeepassVault::open_with_limits(
+                &password,
+                &path,
+                keyfile_path,
+                challenge.as_ref(),
+                limits,
+            );
+            // Core has copied both into the vault it returned, so the
+            // boundary copies have nothing left to protect — scrub
+            // them now (Zeroizing/ZeroizeOnDrop on drop) instead of
+            // holding them for the whole session the request loop
+            // runs. A panic inside the open drops them as it unwinds.
+            drop(password);
+            drop(challenge);
+            vault.map_err(CoreError::from)
+        })
     }
 
     /// Search the vault, with the CLI's matching semantics: a
@@ -404,6 +455,50 @@ impl PasslaneVault {
 }
 
 impl PasslaneVault {
+    /// Start the worker thread, open the vault on it with `open`, and
+    /// serve its requests there.
+    ///
+    /// The vault is opened on the worker thread, not on the caller's:
+    /// keepass-ng's `Rc`-based database must never cross a thread
+    /// boundary, so it is created, served and dropped on one and the same
+    /// thread. The open runs under [`guard_panic`] like every request, so
+    /// a panic while a file is read is an error for the caller.
+    fn open_on_worker(
+        open: impl FnOnce() -> Result<KeepassVault, CoreError> + Send + 'static,
+    ) -> Result<Self, CoreError> {
+        let (requests_tx, requests_rx) = mpsc::channel();
+        let (opened_tx, opened_rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("passlane-vault".to_string())
+            .spawn(move || {
+                match guard_panic("open", AssertUnwindSafe(open)) {
+                    Ok(vault) => {
+                        // Dropping `opened_tx` here is what tells the
+                        // constructor the thread is gone.
+                        if opened_tx.send(Ok(())).is_err() {
+                            return;
+                        }
+                        serve_requests(vault, requests_rx);
+                    }
+                    Err(e) => {
+                        let _ = opened_tx.send(Err(e));
+                    }
+                }
+            })
+            .map_err(|e| CoreError::Vault {
+                message: format!("Could not start the vault thread: {e}"),
+            })?;
+        match opened_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                requests: Mutex::new(requests_tx),
+            }),
+            Ok(Err(e)) => Err(e),
+            // Unreachable while the thread is alive: it sends exactly one
+            // result before touching the request channel.
+            Err(_) => Err(worker_gone()),
+        }
+    }
+
     /// Queue one request to the worker and wait for its reply.
     fn call<T>(&self, build: impl FnOnce(Reply<T>) -> Request) -> Result<T, CoreError> {
         let (tx, rx) = mpsc::channel();
@@ -445,14 +540,25 @@ fn serve_requests(vault: KeepassVault, requests: mpsc::Receiver<Request>) {
                     AssertUnwindSafe(|| current_totp_code(&vault, &id)),
                 ));
             }
+            #[cfg(test)]
+            Request::Panic { reply } => {
+                let _ = reply.send(guard_panic(
+                    "panic",
+                    AssertUnwindSafe(|| panic!("a request that panics")),
+                ));
+            }
         }
     }
 }
 
-/// Run one request, turning a panic into an error instead of tearing the
-/// worker thread down with the channel still connected. The panic payload
-/// is dropped unread: it is not this surface's business to repeat what a
-/// panicked library chose to say.
+/// Run the open or one request, turning a panic into an error instead of
+/// tearing the worker thread down with the channel still connected. The
+/// panic payload is dropped unread: it is not this surface's business to
+/// repeat what a panicked library chose to say.
+///
+/// This needs panics to unwind. The workspace's release profile says so
+/// (`panic = "unwind"` in the root `Cargo.toml`); with `panic = "abort"`
+/// a panic would end the app's process instead.
 fn guard_panic<T, F>(what: &str, request: F) -> Result<T, CoreError>
 where
     F: FnOnce() -> Result<T, CoreError> + UnwindSafe,
@@ -599,6 +705,57 @@ fn parse_id(id: &str) -> Result<Uuid, CoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A new one-credential vault in `dir`, opened through the surface.
+    fn open_new_vault(dir: &std::path::Path) -> PasslaneVault {
+        let path = dir.join("vault.kdbx").to_str().unwrap().to_string();
+        let mut vault = KeepassVault::new_with_challenge_factor(&path, "pw", None, None).unwrap();
+        vault
+            .save_one_credential(entities::Credential::new(
+                None,
+                "secret",
+                "example.com",
+                "user",
+                None,
+                None,
+            ))
+            .unwrap();
+        drop(vault);
+        PasslaneVault::open(path, "pw".to_string(), None, None, None).unwrap()
+    }
+
+    #[test]
+    fn a_request_that_panics_is_an_error_and_the_vault_still_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = open_new_vault(dir.path());
+
+        let panicked = vault.call(|reply| Request::Panic { reply });
+        assert_eq!(
+            panicked.unwrap_err().to_string(),
+            "The vault operation 'panic' failed unexpectedly."
+        );
+
+        // The worker thread is still there, with the vault.
+        let found = vault.search(String::new(), ItemType::Credential).unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(vault.call(|reply| Request::Panic { reply }).is_err());
+        assert_eq!(
+            vault
+                .search(String::new(), ItemType::Credential)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn an_open_that_panics_is_an_error() {
+        let opened = PasslaneVault::open_on_worker(|| panic!("an open that panics"));
+        assert_eq!(
+            opened.err().expect("no vault").to_string(),
+            "The vault operation 'open' failed unexpectedly."
+        );
+    }
 
     #[test]
     fn summary_username_treats_the_display_placeholder_as_absent() {

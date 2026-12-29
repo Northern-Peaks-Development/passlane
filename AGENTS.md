@@ -93,6 +93,7 @@ crates/passlane-core/    # Platform-independent core (lib crate), consumed by th
 ├── src/vault/           # Vault abstraction layer
 │   ├── vault_trait.rs   # Traits: Vault, PasswordVault, PaymentVault, NoteVault, TotpVault
 │   ├── keepass_vault.rs # Keepass implementation (only implementation currently)
+│   ├── kdf_params.rs    # A file's key derivation settings, read from its header and held to KdfLimits before anything is derived
 │   └── entities.rs      # Data models: Credential, PaymentCard, Note, Totp, Error
 ├── src/generator.rs     # Password generation/validation
 ├── src/challenge.rs     # ChallengeFactor: virtual keys (everywhere) and YubiKey (usb feature)
@@ -166,6 +167,12 @@ A save replaces the whole vault file, so `KeepassVault` (passlane#190) replaces 
 - The keyfile is read once, at the open or the creation, and kept as bytes: no save reads its path again, so only `change_master_password` and `update_challenge_factor` change the composite key. A test that needs a failing save uses an `External` factor that can be switched off, not a keyfile that is moved away.
 - A failed save leaves the vault in memory as its file is (`save_*` take the new entries out again, `update_*` put the entry back, `delete_*` and `delete_entries` put the whole database back as it was copied before the first removal: passlane#195), so the call can be repeated.
 - In the CLI, `actions/saving.rs` (`save_with`) is the save of a command that asked for something first: it retries a failed save (`Try to save again?`) and, on a changed vault, calls `Vault::reload` and makes the change to what the file holds now. `add`, `edit` and `delete` use it (`delete` deletes from the reopened vault only while every listed entry is still what was listed); every other command ends with core's message.
+
+### Key Derivation Limits
+
+A vault file states its own key derivation settings in its header, and an open runs them before the key can be checked. `passlane_core::vault::kdf_params` reads them first (KDBX 4, KDBX 3 and KDB), and every open and `reload` holds them to `KdfLimits`: the defaults for the CLI and the app (`open`, `open_with_challenge_factor`), or the caller's own with `KeepassVault::open_with_limits`, which the FFI's `maxKdfMemoryBytes` uses for a process with a small memory budget. A vault above a limit is an `OpenError::KdfLimit` with the setting, what the file asks for and the limit; no factor is challenged for it. Any new path that parses a vault file goes through this check.
+
+The FFI turns a panic on the vault's worker thread into an error (`guard_panic`: the open and every request), which needs panics to unwind; the workspace's profiles say `panic = "unwind"`, and that line stays.
 
 ### Configuration Files
 

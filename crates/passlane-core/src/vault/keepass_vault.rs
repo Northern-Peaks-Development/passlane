@@ -2,6 +2,7 @@ use crate::challenge::{ChallengeFactor, validate_for_enrollment};
 use crate::vault::entities::{
     Address, Credential, Error, Expiry, Note, PaymentCard, SecretField, Totp, TotpCode, codes_at,
 };
+use crate::vault::kdf_params::{KdfLimits, OpenError, check_kdf_limits};
 use crate::vault::otp_url::parse_otp_url;
 use crate::vault::vault_trait::{NoteVault, PasswordVault, PaymentVault, TotpVault, Vault};
 use chrono::{DateTime, NaiveDateTime, Utc};
@@ -42,6 +43,9 @@ pub struct KeepassVault {
     /// vault's own last save. A save replaces the file only while it
     /// still holds exactly that (see [`Self::write_atomically`]).
     on_disk: FileDigest,
+    /// The largest key derivation settings this vault's file may ask for:
+    /// the ones it was opened with, used again by [`Self::reload`].
+    kdf_limits: KdfLimits,
 }
 
 /// The SHA-256 digest of a vault file's bytes.
@@ -636,19 +640,50 @@ impl KeepassVault {
     /// keyfile and an optional challenge-response factor. The factor answers
     /// the vault's challenges itself, and does so again on every save. A
     /// YubiKey factor that names no key is pinned to the one it opened with.
+    ///
+    /// The vault's key derivation settings are held to
+    /// [`KdfLimits::default`]; [`Self::open_with_limits`] takes others.
     pub fn open_with_challenge_factor(
         password: &str,
         filepath: &str,
         keyfile_path: Option<String>,
         challenge_factor: Option<&ChallengeFactor>,
     ) -> Result<KeepassVault, Error> {
+        Self::open_with_limits(
+            password,
+            filepath,
+            keyfile_path,
+            challenge_factor,
+            KdfLimits::default(),
+        )
+        .map_err(Error::from)
+    }
+
+    /// [`Self::open_with_challenge_factor`] with the caller's limits for
+    /// the vault's key derivation settings, for a process that has less
+    /// memory than the default allows (an app extension). The settings are
+    /// read from the file's header before anything is derived: a vault
+    /// that asks for more than `limits` is not opened, no factor is
+    /// challenged, and the error carries the setting, what the vault asks
+    /// for and the limit ([`OpenError::KdfLimit`]).
+    pub fn open_with_limits(
+        password: &str,
+        filepath: &str,
+        keyfile_path: Option<String>,
+        challenge_factor: Option<&ChallengeFactor>,
+        limits: KdfLimits,
+    ) -> Result<KeepassVault, OpenError> {
         debug!("Opening database '{}'", filepath);
-        // Pinned before opening, so the vault keeps the very key that
-        // answered the open's challenge — not whichever key is connected
-        // by the time parsing finishes.
-        let challenge_factor = Self::pinned(challenge_factor)?;
         Self::check_vault_file(filepath)?;
         let vault_bytes = Self::read_vault_file(filepath)?;
+        // Before the factor is looked at: pinning a YubiKey factor looks
+        // for the connected key, and a vault that will not be opened asks
+        // for none.
+        check_kdf_limits(&vault_bytes, &limits)?;
+        // Pinned before the database is parsed, so the vault keeps the
+        // very key that answered the open's challenge — not whichever key
+        // is connected by the time parsing finishes.
+        let challenge_factor = Self::pinned(challenge_factor)?;
         // After the vault file, as before: a vault that is not there is
         // reported before a keyfile that is not there.
         let keyfile = Self::read_keyfile(keyfile_path.as_deref())?;
@@ -665,6 +700,7 @@ impl KeepassVault {
             keyfile,
             challenge_factor,
             on_disk: file_digest(&vault_bytes),
+            kdf_limits: limits,
         })
     }
 
@@ -683,6 +719,7 @@ impl KeepassVault {
         debug!("Opening database '{}' again", self.filepath);
         Self::check_vault_file(&self.filepath)?;
         let vault_bytes = Self::read_vault_file(&self.filepath)?;
+        check_kdf_limits(&vault_bytes, &self.kdf_limits)?;
         self.db = Self::parse_database(
             &vault_bytes,
             &self.password,
@@ -754,6 +791,7 @@ impl KeepassVault {
             challenge_factor: challenge_factor.clone(),
             // Set by the write below; nothing was read.
             on_disk: FileDigest::default(),
+            kdf_limits: KdfLimits::default(),
         };
         let key = vault.key_with_password(password)?;
         // The challenge happens during the save below; print only once the
@@ -881,7 +919,7 @@ impl KeepassVault {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|e| Error::new(&e.to_string()))?;
-        Ok(codes_at(&totp, now.as_secs()))
+        codes_at(&totp, now.as_secs())
     }
 
     /// One card field straight off the stored entry, in either storage
@@ -5346,6 +5384,7 @@ mod tests {
             keyfile: None,
             challenge_factor: None,
             on_disk: FileDigest::default(),
+            kdf_limits: KdfLimits::default(),
         };
         let key = KeepassVault::build_key("password", None, None).unwrap();
         std::fs::write(&path, b"arrived meanwhile").unwrap();
@@ -5409,5 +5448,352 @@ mod tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+    // --- Key derivation limits ---
+
+    use crate::vault::kdf_params::fixtures as header;
+    use crate::vault::kdf_params::{KdfLimitExceeded, KdfParameter};
+
+    const MIB: u64 = 1024 * 1024;
+
+    /// `bytes` as a vault file in a scratch folder.
+    fn scratch_vault_file(bytes: &[u8]) -> String {
+        let path = scratch_vault_path();
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    /// The limit an open of `bytes` with `limits` ends at. The time is
+    /// checked too: nothing is derived for a vault that is over a limit.
+    fn limit_refusal(bytes: &[u8], limits: KdfLimits) -> KdfLimitExceeded {
+        let path = scratch_vault_file(bytes);
+        let started = std::time::Instant::now();
+        let result = KeepassVault::open_with_limits("pw", &path, None, None, limits);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        match result {
+            Err(OpenError::KdfLimit(exceeded)) => exceeded,
+            Err(OpenError::Other(e)) => panic!("opened as far as: {}", e.message),
+            Ok(_) => panic!("the vault opened"),
+        }
+    }
+
+    /// The test files are whole as far as the derivation: with settings
+    /// inside the limits keepass-ng derives a key and finds it wrong.
+    #[test]
+    fn a_header_within_the_limits_is_derived_and_its_key_checked() {
+        let path = scratch_vault_file(&header::kdbx4_file(header::argon2_dictionary(MIB, 1, 1)));
+        let err = KeepassVault::open("pw", &path, None, None).err().unwrap();
+        assert!(is_key_refusal(&err), "{}", err.message);
+
+        let path = scratch_vault_file(&header::kdbx4_file(header::aes_dictionary(10)));
+        let err = KeepassVault::open("pw", &path, None, None).err().unwrap();
+        assert!(is_key_refusal(&err), "{}", err.message);
+
+        // KDBX 3 has no check of the key before the payload: the derived
+        // key decrypts the stand-in payload, and that is what fails.
+        let path = scratch_vault_file(&header::kdbx3_file(&10u64.to_le_bytes()));
+        let err = KeepassVault::open("pw", &path, None, None).err().unwrap();
+        assert_eq!(err.message, "Padding error");
+    }
+
+    #[test]
+    fn a_vault_that_asks_for_more_memory_than_the_caller_has_is_refused_with_both_numbers() {
+        let bytes = header::kdbx4_file(header::argon2_dictionary(256 * MIB, 2, 2));
+        let limits = KdfLimits::default().with_argon2_memory(64 * MIB);
+        assert_eq!(
+            limit_refusal(&bytes, limits),
+            KdfLimitExceeded {
+                parameter: KdfParameter::Argon2Memory,
+                asked: 256 * MIB,
+                limit: 64 * MIB,
+            }
+        );
+        // The same file is within the default limits, and is read up to
+        // its key.
+        let path = scratch_vault_file(&bytes);
+        let err = KeepassVault::open("pw", &path, None, None).err().unwrap();
+        assert!(is_key_refusal(&err), "{}", err.message);
+    }
+
+    #[test]
+    fn settings_above_the_default_limits_end_the_open_with_a_message_that_names_them() {
+        let message = |bytes: Vec<u8>| {
+            let path = scratch_vault_file(&bytes);
+            let started = std::time::Instant::now();
+            let err = KeepassVault::open("pw", &path, None, None).err().unwrap();
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+            err.message
+        };
+        assert_eq!(
+            message(header::kdbx4_file(header::argon2_dictionary(
+                2048 * MIB,
+                2,
+                2
+            ))),
+            "This vault's key derivation asks for 2048 MiB of memory, and at most 1024 MiB can \
+             be used here. Lower it in the vault's key derivation settings with a KeePass app, \
+             then open the vault again."
+        );
+        assert!(
+            message(header::kdbx4_file(header::argon2_dictionary(MIB, 2, 1024)))
+                .contains("asks for 1024 Argon2 lanes (parallelism), and at most 64")
+        );
+        assert!(
+            message(header::kdbx4_file(header::argon2_dictionary(
+                MIB,
+                u64::from(u32::MAX),
+                1
+            )))
+            .contains("asks for 4294967295 Argon2 passes, and at most 1000")
+        );
+        assert!(
+            message(header::kdbx4_file(header::aes_dictionary(u64::MAX)))
+                .contains("asks for 18446744073709551615 AES-KDF rounds")
+        );
+        assert!(
+            message(header::kdbx3_file(&u64::MAX.to_le_bytes()))
+                .contains("asks for 18446744073709551615 AES-KDF rounds")
+        );
+    }
+
+    #[test]
+    fn a_header_number_that_is_too_short_ends_the_open_with_a_message_that_names_it() {
+        let message = |bytes: Vec<u8>| {
+            let path = scratch_vault_file(&bytes);
+            KeepassVault::open("pw", &path, None, None)
+                .err()
+                .unwrap()
+                .message
+        };
+        let with_kdf = |entries: &[Vec<u8>]| header::kdbx4_file(header::dictionary(entries));
+        assert_eq!(
+            message(with_kdf(&[
+                header::entry(header::BYTES, "$UUID", &header::ARGON2D),
+                header::entry(header::U64, "M", &[0, 0, 16]),
+            ])),
+            "The vault file's header is damaged: its key derivation parameter 'M' is 3 bytes \
+             long, and the number it holds takes 8."
+        );
+        assert!(
+            message(with_kdf(&[
+                header::entry(header::BYTES, "$UUID", &header::ARGON2D),
+                header::entry(header::U32, "P", &[2]),
+            ]))
+            .contains("key derivation parameter 'P' is 1 bytes long")
+        );
+        let mut fields = header::kdbx4_fields(header::argon2_dictionary(MIB, 1, 1));
+        fields[1] = (header::COMPRESSION, vec![1]);
+        assert!(message(header::kdbx4(&fields)).contains("compression field is 1 bytes long"));
+        assert!(
+            message(header::kdbx3_file(&[0x70, 0x17]))
+                .contains("transform rounds field is 2 bytes long")
+        );
+    }
+
+    /// Where the reader stops without settings, keepass-ng stops too. A
+    /// header with a settings field that names an unknown derivation,
+    /// followed by a second one with settings over the limits, is refused
+    /// by keepass-ng at the first field: the second is never derived (its
+    /// passes would not end within this test).
+    #[test]
+    fn a_header_that_keepass_ng_refuses_at_a_field_is_not_derived_from_a_later_one() {
+        let unknown = header::dictionary(&[header::entry(header::BYTES, "$UUID", &[9u8; 16])]);
+        let mut fields = header::kdbx4_fields(unknown);
+        fields.push((
+            header::KDF_PARAMS,
+            header::argon2_dictionary(MIB, u64::from(u32::MAX), 1),
+        ));
+        let path = scratch_vault_file(&header::kdbx4(&fields));
+        let started = std::time::Instant::now();
+        let err = KeepassVault::open("pw", &path, None, None).err().unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(!is_key_refusal(&err), "{}", err.message);
+        assert!(!err.message.contains("asks for"), "{}", err.message);
+    }
+
+    /// The limits are checked before the vault's factors are used: a
+    /// hardware key is not touched and a phone is not asked for a vault
+    /// that will not be opened.
+    #[test]
+    fn no_factor_is_challenged_for_a_vault_over_the_limits() {
+        let challenged = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&challenged);
+        let key = ChallengeResponseKey::External(Arc::new(move |_| {
+            seen.store(true, Ordering::SeqCst);
+            Ok(vec![0u8; 20])
+        }));
+        let over = header::kdbx4_file(header::argon2_dictionary(MIB, 2, 1024));
+        let path = scratch_vault_file(&over);
+        let err = KeepassVault::open("pw", &path, None, Some(&key))
+            .err()
+            .unwrap();
+        assert!(err.message.contains("1024 Argon2 lanes"), "{}", err.message);
+        assert!(!challenged.load(Ordering::SeqCst));
+
+        // Within the limits the same factor is asked.
+        let within = header::kdbx4_file(header::argon2_dictionary(MIB, 1, 1));
+        let path = scratch_vault_file(&within);
+        let err = KeepassVault::open("pw", &path, None, Some(&key))
+            .err()
+            .unwrap();
+        assert!(is_key_refusal(&err), "{}", err.message);
+        assert!(challenged.load(Ordering::SeqCst));
+    }
+
+    /// A YubiKey factor that names no key is pinned to the connected one
+    /// when a vault is opened, which looks for the key. For a vault over
+    /// the limits the factor is not looked at: the answer is the limit.
+    /// The slot here is one the pinning refuses without a lookup, so the
+    /// test needs no key and touches none.
+    #[cfg(feature = "usb")]
+    #[test]
+    fn no_hardware_key_is_looked_for_when_the_vault_is_over_the_limits() {
+        let nameless = ChallengeFactor::Yubikey {
+            slot: 7,
+            serial: None,
+        };
+        let over = header::kdbx4_file(header::argon2_dictionary(MIB, 2, 1024));
+        let path = scratch_vault_file(&over);
+        let result = KeepassVault::open_with_limits(
+            "pw",
+            &path,
+            None,
+            Some(&nameless),
+            KdfLimits::default(),
+        );
+        assert!(matches!(
+            result,
+            Err(OpenError::KdfLimit(KdfLimitExceeded {
+                parameter: KdfParameter::Argon2Lanes,
+                ..
+            }))
+        ));
+    }
+
+    /// A real vault written with `kdf`, holding one credential.
+    fn vault_file_with_kdf(path: &str, kdf: keepass_ng::KdfConfig) {
+        let config = DatabaseConfig {
+            kdf_config: kdf,
+            ..DatabaseConfig::default()
+        };
+        let db = Database::new(config);
+        let mut file = File::create(path).unwrap();
+        db.save(&mut file, DatabaseKey::new().with_password("pw"))
+            .unwrap();
+    }
+
+    fn argon2id(memory: u64) -> keepass_ng::KdfConfig {
+        keepass_ng::KdfConfig::Argon2id {
+            memory,
+            iterations: 1,
+            parallelism: 1,
+            version: keepass_ng::Argon2Version::Version13,
+        }
+    }
+
+    #[test]
+    fn a_real_vault_opens_at_its_own_memory_and_not_below_it() {
+        let path = scratch_vault_path();
+        vault_file_with_kdf(&path, argon2id(4 * MIB));
+
+        let at = KdfLimits::default().with_argon2_memory(4 * MIB);
+        assert!(KeepassVault::open_with_limits("pw", &path, None, None, at).is_ok());
+        assert!(KeepassVault::open("pw", &path, None, None).is_ok());
+
+        let below = KdfLimits::default().with_argon2_memory(4 * MIB - 1);
+        let Err(OpenError::KdfLimit(exceeded)) =
+            KeepassVault::open_with_limits("pw", &path, None, None, below)
+        else {
+            panic!("a vault above the limit opened");
+        };
+        assert_eq!(exceeded.parameter, KdfParameter::Argon2Memory);
+        assert_eq!((exceeded.asked, exceeded.limit), (4 * MIB, 4 * MIB - 1));
+    }
+
+    /// Reading the file again holds it to the limits of the open, and a
+    /// refused reload leaves the vault in memory as it was.
+    #[test]
+    fn reload_holds_the_file_to_the_limits_the_vault_was_opened_with() {
+        let path = scratch_vault_path();
+        vault_file_with_kdf(&path, argon2id(2 * MIB));
+        let limits = KdfLimits::default().with_argon2_memory(4 * MIB);
+        let mut vault = KeepassVault::open_with_limits("pw", &path, None, None, limits)
+            .ok()
+            .unwrap();
+        vault
+            .save_one_credential(Credential::new(None, "secret", "kept", "user", None, None))
+            .unwrap();
+        vault.reload().unwrap();
+        assert_eq!(vault.grep(None).len(), 1);
+
+        // Another writer raises the file's memory above this caller's.
+        std::fs::remove_file(&path).unwrap();
+        vault_file_with_kdf(&path, argon2id(8 * MIB));
+        let err = vault.reload().unwrap_err();
+        assert!(
+            err.message
+                .contains("asks for 8 MiB of memory, and at most 4 MiB"),
+            "{}",
+            err.message
+        );
+        assert_eq!(vault.grep(None).len(), 1);
+    }
+
+    // --- One-time-password parameters that give no code ---
+
+    /// An entry whose URL has a period or a digit count that no code can
+    /// be computed for is still listed, each read of its code is an error
+    /// that names the value, and the vault goes on answering.
+    #[test]
+    fn an_otp_entry_with_a_period_or_digits_that_give_no_code_is_an_error_that_names_the_value() {
+        for (parameter, expected) in [
+            ("period=0", "has a period of 0 seconds"),
+            (
+                "digits=64",
+                "asks for codes of 64 digits, and a code has 1 to 10",
+            ),
+            ("digits=0", "asks for codes of 0 digits"),
+            ("digits=11", "asks for codes of 11 digits"),
+            ("digits=4294967295", "asks for codes of 4294967295 digits"),
+        ] {
+            let raw = format!("otpauth://totp/Example:alice?secret=JBSWY3DPEHPK3PXP&{parameter}");
+            let (mut vault, _path, id) = vault_with_a_foreign_otp_entry(&raw);
+            vault.save_totp(&totp_entry("Other:bob", "Other")).unwrap();
+
+            let by_id = vault.get_totp_code(&id).err().expect(parameter);
+            assert!(by_id.message.contains(expected), "{}", by_id.message);
+
+            // Listed, so that it can be seen and corrected.
+            let listed = vault.find_totp(None);
+            assert_eq!(listed.len(), 2, "{parameter}");
+            let entry = listed.iter().find(|t| t.id() == &id).unwrap();
+            let from_entity = entry.get_code().err().expect(parameter);
+            assert_eq!(from_entity.message, by_id.message);
+
+            // Every other read still works, again and again.
+            let other = listed.iter().find(|t| t.id() != &id).unwrap();
+            assert_eq!(other.get_code().unwrap().value.len(), 6);
+            assert_eq!(vault.get_totp_code(other.id()).unwrap().value.len(), 6);
+            assert!(vault.get_totp_code(&id).is_err());
+            assert!(vault.get_secret_field(&id, SecretField::TotpSeed).is_ok());
+        }
+    }
+
+    /// The limits of what a code can be are themselves fine.
+    #[test]
+    fn otp_codes_of_one_to_ten_digits_and_a_very_long_period_are_computed() {
+        for (parameter, length) in [("digits=1", 1), ("digits=10", 10)] {
+            let raw = format!("otpauth://totp/Example:alice?secret=JBSWY3DPEHPK3PXP&{parameter}");
+            let (vault, _path, id) = vault_with_a_foreign_otp_entry(&raw);
+            let code = vault.get_totp_code(&id).unwrap();
+            assert_eq!(code.value.len(), length);
+            assert_eq!(code.next_value.len(), length);
+        }
+        let raw =
+            "otpauth://totp/Example:alice?secret=JBSWY3DPEHPK3PXP&period=18446744073709551615";
+        let (vault, _path, id) = vault_with_a_foreign_otp_entry(raw);
+        let code = vault.get_totp_code(&id).unwrap();
+        assert_eq!(code.value.len(), 6);
+        assert!(code.valid_for_seconds > 0);
     }
 }

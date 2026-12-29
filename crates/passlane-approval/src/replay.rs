@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 /// The stable lock file path for a data file (`nonces.json` →
 /// `nonces.json.lock`).
@@ -79,6 +79,9 @@ impl FileNonceStore {
     /// **separate, stable lock file** (`<path>.lock`), never on the data
     /// file itself — `save` replaces the data file by rename, which would
     /// strand a lock taken on the data file's original inode.
+    ///
+    /// A file that is there and does not parse is
+    /// [`Error::ReplayStore`]; one that cannot be read is [`Error::Io`].
     pub fn load(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -98,7 +101,12 @@ impl FileNonceStore {
         let entries = if path.exists() {
             match std::fs::read(path) {
                 Ok(bytes) if bytes.is_empty() => BTreeMap::new(),
-                Ok(bytes) => serde_json::from_slice(&bytes)?,
+                // Its own error, not the JSON one: a JSON error reads as
+                // a malformed message, and the message is not at fault.
+                Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| Error::ReplayStore {
+                    path: path.display().to_string(),
+                    reason: e.to_string(),
+                })?,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
                 Err(e) => return Err(e.into()),
             }
@@ -228,6 +236,47 @@ mod tests {
         );
         // And the recorded nonce survived the rename.
         assert!(store.seen("kid", "n1"));
+    }
+
+    #[test]
+    fn a_file_that_does_not_parse_is_the_stores_own_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nonces.json");
+        for content in [&b"{\"kid:n1\": 5"[..], b"not json", b"[1, 2]", b"\xff\xfe"] {
+            std::fs::write(&path, content).unwrap();
+            let Err(error) = FileNonceStore::load(&path) else {
+                panic!("{content:?} is not a nonce store");
+            };
+            let Error::ReplayStore {
+                path: named,
+                reason,
+            } = &error
+            else {
+                panic!("{content:?} gave {error:?}");
+            };
+            assert_eq!(named, &path.display().to_string());
+            assert!(!reason.is_empty());
+            assert!(
+                error.to_string().starts_with(&format!(
+                    "the replay store file '{}' cannot be read as a replay store (",
+                    path.display()
+                )),
+                "{error}"
+            );
+        }
+        // The lock was released with each failed load, and the file was
+        // left as it was: moving it aside is the caller's decision.
+        assert_eq!(std::fs::read(&path).unwrap(), b"\xff\xfe");
+        std::fs::rename(&path, dir.path().join("nonces.json.damaged")).unwrap();
+        let mut store = FileNonceStore::load(&path).unwrap();
+        assert!(!store.seen("kid", "n1"));
+        store.record("kid", "n1", 500);
+        store.save().unwrap();
+
+        // An empty file is a store with nothing in it, as before.
+        std::fs::write(&path, b"").unwrap();
+        drop(store);
+        assert!(FileNonceStore::load(&path).is_ok());
     }
 
     #[test]
