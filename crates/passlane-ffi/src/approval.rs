@@ -844,6 +844,9 @@ pub fn approval_kid(purpose: String, public_key: Vec<u8>) -> Result<String, Appr
 /// being pinned — the **first** human check, shown by the phone (from
 /// the QR's keys) and by the terminal. `secret` is the 32-byte pairing
 /// secret scanned from the QR.
+///
+/// Slow on purpose: an Argon2id derivation over 64 MiB (SPEC §5), a
+/// fraction of a second on a phone. Call it off the main thread.
 #[uniffi::export]
 pub fn approval_pairing_confirmation_code(
     secret: Vec<u8>,
@@ -859,6 +862,9 @@ pub fn approval_pairing_confirmation_code(
 /// pairing response: shown on the terminal (derived from the response's
 /// keys) and on the phone (derived from the request), and compared by
 /// the human before either side persists its pin.
+///
+/// As slow as [`approval_pairing_confirmation_code`], for the same
+/// reason. Call it off the main thread.
 #[uniffi::export]
 pub fn approval_pairing_mutual_confirmation_code(
     secret: Vec<u8>,
@@ -1176,10 +1182,11 @@ pub fn approval_seal_decision(
     Ok(envelope.to_base64url())
 }
 
-/// The Phase 0 enrollment challenge: base64url of
-/// `SHA-256(enrollment_nonce ‖ ecdh_public_key ‖ cli_enc_pub ‖
-/// cli_sig_pub)` — the value the binding passkey assertion signs, and
-/// the relay-swap defense (every key is covered). All parameters are
+/// The Phase 0 enrollment challenge: base64url of the SHA-256 of the
+/// label `passlane-enrollment-challenge/v2`, `enrollment_nonce`,
+/// `ecdh_public_key`, `cli_enc_pub` and `cli_sig_pub`, each preceded by
+/// its length (SPEC §6) — the value the binding passkey assertion signs,
+/// and the relay-swap defense (every key is covered). All parameters are
 /// raw bytes; `ecdh_public_key` is the enrolling approver's HPKE key.
 #[uniffi::export]
 pub fn approval_enrollment_challenge(
@@ -1197,19 +1204,22 @@ pub fn approval_enrollment_challenge(
 }
 
 /// The Phase 0 enrollment confirmation code: twelve digits in two
-/// six-digit groups, derived from **both** parties' public keys. The
-/// terminal derives it from its own identity plus the pasted enrollment
-/// blob's keys; the approver derives it from the link's CLI keys plus
-/// its own. The human compares the two displays before anything is
-/// pinned — a substituted responder produces a different code.
+/// six-digit groups, derived from the enrollment nonce of this run and
+/// **both** parties' public keys. The terminal derives it from its own
+/// nonce and identity plus the pasted enrollment blob's keys; the
+/// approver derives it from the link's nonce and CLI keys plus its own.
+/// The human compares the two displays before anything is pinned — a
+/// substituted responder produces a different code.
 #[uniffi::export]
 pub fn approval_enrollment_confirmation_code(
+    enrollment_nonce: Vec<u8>,
     cli_enc_pub: Vec<u8>,
     cli_sig_pub: Vec<u8>,
     responder_enc_pub: Vec<u8>,
     responder_sig_pub: Vec<u8>,
 ) -> String {
     webauthn::enrollment_confirmation_code(
+        &enrollment_nonce,
         &cli_enc_pub,
         &cli_sig_pub,
         &responder_enc_pub,

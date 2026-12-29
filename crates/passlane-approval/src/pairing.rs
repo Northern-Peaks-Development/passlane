@@ -9,7 +9,9 @@
 //!   ikm = secret, info = "passlane-approval/v1" || msg_type)`;
 //! - a twelve-digit **confirmation code** (two stages: a CLI-side code and
 //!   a mutual code binding both identities — see SPEC §5): the human
-//!   compares them across the devices;
+//!   compares them across the devices. Each code is an Argon2id
+//!   derivation (64 MiB, a fraction of a second): compute it off the
+//!   thread that draws the screen;
 //!
 //! The flow (see SPEC.md §Pairing):
 //!
@@ -80,6 +82,9 @@ impl PairingSecret {
     /// the pairing. Before persisting the resulting pin, callers must also
     /// verify [`PairingSecret::mutual_confirmation_code`] — see its docs
     /// and SPEC §5 for why the response side needs its own check.
+    ///
+    /// Slow on purpose (Argon2id over 64 MiB, SPEC §5): a fraction of a
+    /// second on a phone. Do not call it on a thread that draws a screen.
     pub fn confirmation_code(&self, cli_enc_pub_hex: &str, cli_sig_pub_hex: &str) -> String {
         crypto::pairing_confirmation_code(self.as_bytes(), cli_enc_pub_hex, cli_sig_pub_hex)
     }
@@ -90,9 +95,11 @@ impl PairingSecret {
     /// Shown on the terminal (computed from the decrypted response keys)
     /// and on the responder (computed from the request) after the pairing
     /// response arrives; the human compares before either side persists
-    /// its pin. A QR-reading attacker who holds the secret can forge a
-    /// cryptographically valid response pinning their own keys — this
-    /// human comparison is what detects the substitution.
+    /// its pin. The response's proof shows only that its sender holds
+    /// the secret; this comparison is what shows that the response came
+    /// from the device in the person's hand.
+    ///
+    /// As slow as [`PairingSecret::confirmation_code`], for the same reason.
     pub fn mutual_confirmation_code(
         &self,
         cli_enc_pub_hex: &str,
@@ -119,6 +126,20 @@ pub fn seal_pairing_request(
     now: u64,
     policy: &Policy,
 ) -> Result<Envelope> {
+    let rid = crate::envelope::random_nonce_hex(rng)?;
+    seal_pairing_request_as(rng, secret, local, device, now, policy, rid)
+}
+
+/// [`seal_pairing_request`] with the request id given.
+fn seal_pairing_request_as(
+    rng: &mut (impl CryptoRng + RngCore),
+    secret: &PairingSecret,
+    local: &IdentityKeys,
+    device: DeviceInfo,
+    now: u64,
+    policy: &Policy,
+    rid: String,
+) -> Result<Envelope> {
     let body = Body::PairingRequest {
         device,
         enc_pub: hex_encode(&local.encryption_public()),
@@ -132,7 +153,7 @@ pub fn seal_pairing_request(
         exp: now + policy.ttl_secs,
         skid: local.encryption_kid(),
         rkid: String::new(), // no recipient key yet; PSK mode
-        rid: crate::envelope::random_nonce_hex(rng)?,
+        rid,
     };
     let header_bytes = serde_json::to_vec(&header)?;
     let plaintext = Zeroizing::new(serde_json::to_vec(&body)?);
@@ -180,7 +201,8 @@ pub fn open_pairing_request(
 
 /// Seal the pairing response: normal HPKE to the CLI's key, signed by us,
 /// **and bound to the pairing secret** via an HMAC proof over the keys being
-/// pinned. The response echoes the request's `rid`.
+/// pinned: both keys of the computer, as the opened request declared them
+/// (`cli`), and both of this device. The response echoes the request's `rid`.
 ///
 /// The proof is what makes a forged response impossible: HPKE-to-the-CLI
 /// and a self-declared signing key alone would let anyone who knows the
@@ -201,13 +223,15 @@ pub fn seal_pairing_response(
     let enc_pub = hex_encode(&local.encryption_public());
     let sig_pub = hex_encode(&local.verifying_key().to_sec1_bytes());
     let cli_enc = hex_encode(&cli.enc_pub_bytes()?);
+    let cli_sig = cli.sig_pub_key()?.to_hex();
     let proof = Zeroizing::new(hex_encode(&crypto::pairing_binding_proof(
         secret.as_bytes(),
         &request.header.rid,
         &cli_enc,
+        &cli_sig,
         &enc_pub,
         &sig_pub,
-    )?));
+    )));
     let body = Body::PairingResponse {
         device,
         enc_pub,
@@ -338,8 +362,9 @@ fn open_pairing_envelope(
     };
 
     // The binding proof ties the declared keys AND the request being
-    // answered (rid) AND the CLI's own key to the pairing secret.
-    // Without it, a forged response could pin attacker keys.
+    // answered (rid) AND both of the CLI's own keys to the pairing
+    // secret: the responder answered a request that named this
+    // encryption key and this signing key, and no other.
     let proof_hex = pairing_proof
         .as_ref()
         .ok_or_else(|| Error::Pairing("response carries no pairing proof".into()))?;
@@ -348,6 +373,7 @@ fn open_pairing_envelope(
         secret.as_bytes(),
         &envelope.header.rid,
         &hex_encode(&local.encryption_public()),
+        &hex_encode(&local.verifying_key().to_sec1_bytes()),
         enc_pub,
         sig_pub,
         &proof,
@@ -761,6 +787,100 @@ mod tests {
             open_pairing_response(&cli, &secret, &forged, 2, &policy, &mut store),
             Err(Error::Pairing(_))
         ));
+    }
+
+    /// The responder's proof names both keys of the computer it answered.
+    /// A request that carries this computer's encryption key and request
+    /// id under another signing key is another computer's request: the
+    /// answer to it does not verify here.
+    #[test]
+    fn a_response_to_a_request_signed_with_another_key_does_not_verify() {
+        let mut rng = OsRng;
+        let cli = IdentityKeys::generate(&mut rng).unwrap();
+        let other = IdentityKeys::generate(&mut rng).unwrap();
+        let phone = IdentityKeys::generate(&mut rng).unwrap();
+        let secret = PairingSecret::generate(&mut rng);
+        let policy = Policy::default();
+        let now = 1000;
+        let device = || DeviceInfo {
+            kind: "cli".into(),
+            name: "mbp".into(),
+            version: "4".into(),
+        };
+        let request =
+            seal_pairing_request(&mut rng, &secret, &cli, device(), now, &policy).unwrap();
+
+        // The same secret, request id and encryption key, signed with the
+        // other signing key. Sealing uses only the public encryption key.
+        let (cli_enc_secret, _) = cli.secret_bytes();
+        let (_, other_sig_secret) = other.secret_bytes();
+        let mixed = IdentityKeys::from_bytes(&cli_enc_secret, &other_sig_secret).unwrap();
+        let resealed = seal_pairing_request_as(
+            &mut rng,
+            &secret,
+            &mixed,
+            device(),
+            now,
+            &policy,
+            request.header().rid.clone(),
+        )
+        .unwrap();
+
+        // The phone opens it: it is a well-formed request, and the pin it
+        // gives carries the other signing key.
+        let mut phone_store = InMemoryNonceStore::default();
+        let (_body, pin) =
+            open_pairing_request(&secret, &resealed, now, &policy, &mut phone_store).unwrap();
+        assert_eq!(pin.enc_pub, hex_encode(&cli.encryption_public()));
+        assert_eq!(
+            pin.sig_pub,
+            hex_encode(&other.verifying_key().to_sec1_bytes())
+        );
+        let phone_device = || DeviceInfo {
+            kind: "phone".into(),
+            name: "p".into(),
+            version: "1".into(),
+        };
+        let response = seal_pairing_response(
+            &mut rng,
+            &secret,
+            &phone,
+            &pin,
+            &resealed,
+            phone_device(),
+            now,
+            &policy,
+        )
+        .unwrap();
+
+        // The computer that made the first request does not accept it,
+        // through either opener.
+        let mut store = InMemoryNonceStore::default();
+        for result in [
+            open_pairing_reply(&cli, &secret, &request, &response, now, &policy, &mut store),
+            open_pairing_response(&cli, &secret, &response, now, &policy, &mut store),
+        ] {
+            match result {
+                Err(Error::Pairing(message)) => assert_eq!(message, "pairing proof mismatch"),
+                other => panic!("expected a proof mismatch, got {:?}", other.map(|_| ())),
+            }
+        }
+
+        // The answer to the request the computer did make verifies.
+        let (_body, genuine_pin) =
+            open_pairing_request(&secret, &request, now, &policy, &mut phone_store).unwrap();
+        let response = seal_pairing_response(
+            &mut rng,
+            &secret,
+            &phone,
+            &genuine_pin,
+            &request,
+            phone_device(),
+            now,
+            &policy,
+        )
+        .unwrap();
+        open_pairing_reply(&cli, &secret, &request, &response, now, &policy, &mut store).unwrap();
     }
 
     #[test]

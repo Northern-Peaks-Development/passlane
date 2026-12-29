@@ -1364,14 +1364,37 @@ test("enrollment confirmation code mirrors the Rust derivation", async () => {
   // The exact value the Rust implementation (passlane-approval) produces
   // for these keys — regenerable via its unit tests; both sides must
   // show identical digits for the human comparison to work.
-  const code = await enrollmentConfirmationCode(k(0x01), k(0x02), k(0x03), k(0x04));
-  if (code !== "082044-650996") {
-    throw new Error(`mirror mismatch: got ${code}, want 082044-650996`);
+  const n = new Uint8Array(16).fill(0x0a);
+  const code = await enrollmentConfirmationCode(n, k(0x01), k(0x02), k(0x03), k(0x04));
+  if (code !== "930871-601747") {
+    throw new Error(`mirror mismatch: got ${code}, want 930871-601747`);
   }
-  // Bound to every key; the format is two six-digit groups.
-  const swapped = await enrollmentConfirmationCode(k(0x09), k(0x02), k(0x03), k(0x04));
+  // Bound to the run and to every key; the format is two six-digit groups.
+  const otherRun = await enrollmentConfirmationCode(
+    new Uint8Array(16).fill(0x0b), k(0x01), k(0x02), k(0x03), k(0x04),
+  );
+  if (otherRun === code) throw new Error("another nonce must change the code");
+  const swapped = await enrollmentConfirmationCode(n, k(0x09), k(0x02), k(0x03), k(0x04));
   if (swapped === code) throw new Error("substituted CLI key must change the code");
   if (!/^\d{6}-\d{6}$/.test(code)) throw new Error(`bad format: ${code}`);
+});
+
+test("enrollment challenge mirrors the Rust derivation", async () => {
+  const { enrollmentChallenge, framed } = await import("./enroll.js");
+  const k = (b) => new Uint8Array(65).fill(b);
+  const n = new Uint8Array(16).fill(0x0a);
+  // The exact value the Rust implementation (passlane-approval) produces
+  // for these inputs: its unit tests expect the same string.
+  const challenge = toBase64Url(await enrollmentChallenge(n, k(0x04), k(0x11), k(0x22)));
+  if (challenge !== "agkh7v9DfjBXPN-q3uBZPpC-IATCN-DDRv4S7VGks_w") {
+    throw new Error(`mirror mismatch: got ${challenge}, want agkh7v9DfjBXPN-q3uBZPpC-IATCN-DDRv4S7VGks_w`);
+  }
+  // Each field carries its length: the same bytes divided differently
+  // between two fields are another input.
+  const a = framed("l", new Uint8Array([1, 2]), new Uint8Array([3]));
+  const b = framed("l", new Uint8Array([1]), new Uint8Array([2, 3]));
+  assertNotEqual(toHex(a), toHex(b), "moved field boundary");
+  eq(toHex(framed("l", new Uint8Array([1, 2]))), "000000016c000000020102", "framing");
 });
 
 test("enrollment ceremony: the binding challenge covers both CLI keys, in order", async () => {
@@ -1457,32 +1480,40 @@ test("enrollment ceremony: the binding challenge covers both CLI keys, in order"
     },
   );
 
-  // The exact SPEC §6 construction: nonce ‖ ECDH pub ‖ cli_enc ‖ cli_sig.
-  const expected = toBase64Url(await sha256(concat(nonce, pagePub, cliEnc, cliSig)));
+  // The exact SPEC §6 construction: the label, then nonce, ECDH pub,
+  // cli_enc and cli_sig, each preceded by its length.
+  const { enrollmentChallenge, framed } = await import("./enroll.js");
+  const label = "passlane-enrollment-challenge/v2";
+  const expected = toBase64Url(await sha256(framed(label, nonce, pagePub, cliEnc, cliSig)));
   if (seenChallenge !== expected) {
     throw new Error(`challenge mismatch: got ${seenChallenge}, want ${expected}`);
   }
+  eq(
+    seenChallenge,
+    toBase64Url(await enrollmentChallenge(nonce, pagePub, cliEnc, cliSig)),
+    "the ceremony signs the enrollment challenge",
+  );
   // Omitting or reordering either CLI key must change it — the relay-swap
   // defense only works if both keys are covered, in this order.
   assertNotEqual(
     seenChallenge,
-    toBase64Url(await sha256(concat(nonce, pagePub, cliSig, cliEnc))),
+    toBase64Url(await sha256(framed(label, nonce, pagePub, cliSig, cliEnc))),
     "reordered keys",
   );
   assertNotEqual(
     seenChallenge,
-    toBase64Url(await sha256(concat(nonce, pagePub))),
+    toBase64Url(await sha256(framed(label, nonce, pagePub))),
     "omitted CLI keys",
   );
   // And the blob is shaped for the CLI verifier, with the mutual
   // confirmation code the terminal will display alongside.
-  eq(blob.v, 1, "blob version");
+  eq(blob.v, 2, "blob version");
   eq(blob.enc_pub, toHex(pagePub), "page ECDH pub");
   if (!blob.cose_key || !blob.assertion.signature) throw new Error("blob incomplete");
   const { enrollmentConfirmationCode } = await import("./enroll.js");
   eq(
     confirmationCode,
-    await enrollmentConfirmationCode(cliEnc, cliSig, pagePub, passkeyPub),
+    await enrollmentConfirmationCode(nonce, cliEnc, cliSig, pagePub, passkeyPub),
     "ceremony returns the confirmation code",
   );
 });

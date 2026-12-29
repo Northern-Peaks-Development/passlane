@@ -220,6 +220,59 @@ fn main() {
         "envelope_base64url": pairing_request.to_base64url(),
     }));
 
+    // 4. The pairing response answering case 3, with the proof it carries
+    //    and both confirmation codes of the pairing.
+    let pairing_response = seal_pairing_response(
+        &mut rng,
+        &secret,
+        &phone,
+        &from_request_pin,
+        &pairing_request,
+        DeviceInfo {
+            kind: "phone".into(),
+            name: "anssi-iphone".into(),
+            version: "vectors".into(),
+        },
+        now,
+        &policy,
+    )
+    .unwrap();
+    let mut store = InMemoryNonceStore::default();
+    let (pairing_response_body, from_response_pin) =
+        passlane_approval::pairing::open_pairing_reply(
+            &cli,
+            &secret,
+            &pairing_request,
+            &pairing_response,
+            now + 1,
+            &policy,
+            &mut store,
+        )
+        .expect("vector pairing response must open");
+    let Body::PairingResponse { pairing_proof, .. } = &*pairing_response_body else {
+        panic!("a pairing response body");
+    };
+    cases.push(json!({
+        "name": "pairing_response",
+        "sender": { "enc_secret": phone_enc, "sig_secret": phone_sig },
+        "recipient": { "enc_secret": cli_enc, "sig_secret": cli_sig },
+        "pairing_secret": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "request_envelope_base64url": pairing_request.to_base64url(),
+        "pairing_proof": pairing_proof,
+        "confirmation_code": secret.confirmation_code(&cli_pin.enc_pub, &cli_pin.sig_pub),
+        "mutual_confirmation_code": secret.mutual_confirmation_code(
+            &cli_pin.enc_pub,
+            &cli_pin.sig_pub,
+            &phone_pin.enc_pub,
+            &phone_pin.sig_pub,
+        ),
+        "now": now,
+        "policy": { "ttl_secs": policy.ttl_secs, "max_ttl_secs": policy.max_ttl_secs,
+                    "max_clock_skew_secs": policy.max_clock_skew_secs, "max_session_secs": policy.max_session_secs },
+        "derived_pin": from_response_pin,
+        "envelope_base64url": pairing_response.to_base64url(),
+    }));
+
     let vectors = json!({
         "format": "passlane-approval test vectors",
         "version": VERSION,
@@ -233,7 +286,10 @@ fn main() {
                  sender_pin.sig_pub (hex SEC1). The ephemeral HPKE secret is inside the envelope; \
                  no RNG is needed to open. An approval response has no identity-key recipient: \
                  it opens with response_key.secret (the one-time key its request carried, \
-                 kid purpose 'rsp') and must NOT open with requester.enc_secret.",
+                 kid purpose 'rsp') and must NOT open with requester.enc_secret. The \
+                 pairing_response case answers the pairing_request_psk case \
+                 (request_envelope_base64url) and gives the proof inside its body and both \
+                 confirmation codes of that pairing (SPEC section 5).",
         "cases": cases,
     });
 
