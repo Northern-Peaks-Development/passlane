@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use clap::ArgMatches;
 use keepass_ng::ChallengeResponseKey;
-use passlane_core::challenge::ChallengeFactor;
 use passlane_core::hwkey::HwKeyConfig;
 use passlane_core::vault::keepass_vault::KeepassVault;
 
@@ -243,7 +242,7 @@ impl HwKeyAction {
             )));
         }
         // Fail fast if no key is connected, before asking for the password.
-        let (challenge_factor, hwkey_config) = hwkey::resolve_new_key(slot, serial)?;
+        let (challenge_factor, hwkey_config) = hwkey::resolve_new_key(&config.name, slot, serial)?;
 
         // The vault takes no challenge-response factor yet; the new one is
         // challenged by the save below.
@@ -369,10 +368,12 @@ impl HwKeyAction {
                 if !confirm_removal(&config.name, &enrolled) {
                     return Ok(REMOVAL_ABORTED.to_string());
                 }
-                ChallengeKey::Given(Some(recovery_key.insert(ChallengeFactor::yubikey(
-                    hwkey_config.slot,
-                    hwkey_config.serial,
-                )?)))
+                // A key that is not connected ends the removal here, with
+                // the vault, the key and the other way off: the recovery
+                // secret (passlane#181).
+                ChallengeKey::Given(Some(recovery_key.insert(
+                    passlane_core::hwkey::enrolled_key_factor(&config.name, hwkey_config)?,
+                )))
             }
             // A phone-held key is taken off by a removal the holder
             // approves as one: confirmed here first, at a terminal, then
@@ -464,6 +465,11 @@ impl HwKeyAction {
                         .unwrap_or_default();
                     lines.push(format!("  serial {}{}", key.serial_number, name));
                 }
+            }
+            // With no key connected the USB listing fails instead of
+            // coming back empty: the same answer, not an error.
+            Err(e) if passlane_core::hwkey::is_no_key_connected(&e) => {
+                lines.push(String::from("No hardware keys detected."))
             }
             Err(e) => lines.push(format!("Could not list hardware keys: {}", e)),
         }
@@ -867,6 +873,7 @@ mod tests {
     use crate::phone_key::tests::MockPhone;
     use crate::phone_key::{Answer, open_key};
     use passlane_approval::message::Operation;
+    use passlane_core::challenge::ChallengeFactor;
     use passlane_core::vault::vault_trait::PasswordVault;
 
     const SECRET: [u8; 20] = [0x3c; 20];
