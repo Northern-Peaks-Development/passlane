@@ -336,7 +336,7 @@ pub(crate) trait SetupEnv {
     /// The paired phone that holds an existing vault's key.
     fn phone_of_existing_vault(&self) -> Result<SetupPhone, Error>;
     /// The connected hardware key and the slot to use.
-    fn hardware_key(&self) -> Result<(ChallengeFactor, HwKeyConfig), Error>;
+    fn hardware_key(&self, vault: &str) -> Result<(ChallengeFactor, HwKeyConfig), Error>;
 
     /// The directory of the vault registry (`~/.passlane`).
     fn registry_dir(&self) -> std::path::PathBuf;
@@ -431,8 +431,8 @@ impl SetupEnv for TerminalSetup {
         })
     }
 
-    fn hardware_key(&self) -> Result<(ChallengeFactor, HwKeyConfig), Error> {
-        crate::hwkey::resolve_new_key(None, None)
+    fn hardware_key(&self, vault: &str) -> Result<(ChallengeFactor, HwKeyConfig), Error> {
+        crate::hwkey::resolve_new_key(vault, None, None)
     }
 
     fn registry_dir(&self) -> std::path::PathBuf {
@@ -591,7 +591,7 @@ pub(crate) fn run_setup(
                     )?;
                 }
                 SecondFactor::HardwareKey => {
-                    let (factor, config) = match env.hardware_key() {
+                    let (factor, config) = match env.hardware_key(&name) {
                         Ok(key) => key,
                         Err(e) => {
                             env.note(&e.message);
@@ -682,7 +682,7 @@ pub(crate) fn run_setup(
                 match answer {
                     SecondFactor::None => return Ok(Protection::None),
                     SecondFactor::HardwareKey => {
-                        let (factor, config) = match env.hardware_key() {
+                        let (factor, config) = match env.hardware_key(&name) {
                             Ok(key) => key,
                             Err(e) => {
                                 env.note(&e.message);
@@ -1912,7 +1912,7 @@ mod tests {
             self.logged("phone of the vault");
             self.phones.borrow_mut().pop_front().expect("a phone")
         }
-        fn hardware_key(&self) -> Result<(ChallengeFactor, HwKeyConfig), Error> {
+        fn hardware_key(&self, _vault: &str) -> Result<(ChallengeFactor, HwKeyConfig), Error> {
             self.logged("hardware key");
             self.hardware_keys.borrow_mut().pop_front().expect("a key")
         }
@@ -2436,8 +2436,8 @@ mod tests {
             fn phone_of_existing_vault(&self) -> Result<SetupPhone, Error> {
                 self.0.phone_of_existing_vault()
             }
-            fn hardware_key(&self) -> Result<(ChallengeFactor, HwKeyConfig), Error> {
-                self.0.hardware_key()
+            fn hardware_key(&self, vault: &str) -> Result<(ChallengeFactor, HwKeyConfig), Error> {
+                self.0.hardware_key(vault)
             }
             fn registry_dir(&self) -> std::path::PathBuf {
                 self.0.registry_dir()
@@ -2572,10 +2572,10 @@ mod tests {
         fn phone_of_existing_vault(&self) -> Result<SetupPhone, Error> {
             self.env.phone_of_existing_vault()
         }
-        fn hardware_key(&self) -> Result<(ChallengeFactor, HwKeyConfig), Error> {
+        fn hardware_key(&self, vault: &str) -> Result<(ChallengeFactor, HwKeyConfig), Error> {
             // The sync client lands its file while the key is looked up.
             std::fs::copy(&self.replacement, &self.env.location).unwrap();
-            self.env.hardware_key()
+            self.env.hardware_key(vault)
         }
         fn registry_dir(&self) -> std::path::PathBuf {
             self.env.registry_dir()
