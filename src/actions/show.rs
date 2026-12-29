@@ -476,7 +476,12 @@ impl ShowTotpTemplate {
         // Spawn a thread to handle the countdown timer
         thread::spawn(move || {
             loop {
-                let duration = rx_counter.recv().expect("Failed to receive duration");
+                // The sender is gone when the code loop has ended (an
+                // entry that gives no code ends it at once): nothing is
+                // left to count down.
+                let Ok(duration) = rx_counter.recv() else {
+                    break;
+                };
                 println!("Next code in {} seconds", duration);
                 println!("{}", ".".repeat(duration as usize));
                 io::stdout().flush().unwrap();

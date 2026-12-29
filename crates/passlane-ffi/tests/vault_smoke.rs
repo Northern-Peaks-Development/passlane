@@ -12,7 +12,8 @@ use passlane_core::vault::entities::{Credential, Expiry, Note, PaymentCard, Totp
 use passlane_core::vault::keepass_vault::KeepassVault;
 use passlane_core::vault::vault_trait::{NoteVault, PasswordVault, PaymentVault, TotpVault};
 use passlane_ffi::{
-    ChallengeFactor, CoreError, EntrySummary, ItemType, PasslaneVault, SecretField, TotpCode,
+    ChallengeFactor, CoreError, EntrySummary, ItemType, KdfParameter, PasslaneVault, SecretField,
+    TotpCode,
 };
 
 const PASSWORD: &str = "ffi-test-master-password";
@@ -137,6 +138,7 @@ impl Fixture {
             self.challenge.is_some().then(|| ChallengeFactor::Virtual {
                 secret_hex: SLOT_SECRET.to_string(),
             }),
+            None,
         )
         .expect("the fixture vault opens")
     }
@@ -146,7 +148,7 @@ impl Fixture {
 fn err_message(result: Result<(), CoreError>) -> String {
     match result {
         Ok(()) => panic!("expected an error"),
-        Err(CoreError::Vault { message }) => message,
+        Err(CoreError::Vault { message } | CoreError::KdfLimit { message, .. }) => message,
     }
 }
 
@@ -235,8 +237,13 @@ fn a_keyfile_vault_needs_its_keyfile() {
     );
 
     // The same password without the keyfile must not open it.
-    let without_keyfile =
-        PasslaneVault::open(fixture.vault_path.clone(), PASSWORD.to_string(), None, None);
+    let without_keyfile = PasslaneVault::open(
+        fixture.vault_path.clone(),
+        PASSWORD.to_string(),
+        None,
+        None,
+        None,
+    );
     assert!(!err_message(without_keyfile.map(|_| ())).is_empty());
 }
 
@@ -260,11 +267,63 @@ fn a_virtual_challenge_vault_opens_with_the_secret() {
         Some(ChallengeFactor::Virtual {
             secret_hex: "ffffffffffffffffffffffffffffffffffffffff".to_string(),
         }),
+        None,
     );
     assert!(!err_message(wrong_secret.map(|_| ())).is_empty());
     // ...nor the right password without the factor.
-    let bare = PasslaneVault::open(fixture.vault_path.clone(), PASSWORD.to_string(), None, None);
+    let bare = PasslaneVault::open(
+        fixture.vault_path.clone(),
+        PASSWORD.to_string(),
+        None,
+        None,
+        None,
+    );
     assert!(!err_message(bare.map(|_| ())).is_empty());
+}
+
+/// The caller's memory ceiling is checked against the file's header
+/// before anything is derived, and the error carries both numbers.
+#[test]
+fn a_vault_above_the_callers_memory_ceiling_is_a_kdf_limit_error() {
+    // A new vault's key derivation uses 1 MiB.
+    const MIB: u64 = 1024 * 1024;
+    let fixture = Fixture::plain("memory-ceiling");
+    let open = |password: &str, ceiling| {
+        PasslaneVault::open(
+            fixture.vault_path.clone(),
+            password.to_string(),
+            None,
+            None,
+            ceiling,
+        )
+    };
+
+    assert!(open(PASSWORD, Some(MIB)).is_ok());
+    assert!(open(PASSWORD, None).is_ok());
+
+    // Below the vault's setting, with the right password and a wrong one
+    // alike: the key is never tried.
+    for password in [PASSWORD, "not-the-password"] {
+        match open(password, Some(MIB / 2)) {
+            Err(CoreError::KdfLimit {
+                parameter,
+                asked,
+                limit,
+                message,
+            }) => {
+                assert_eq!(parameter, KdfParameter::Argon2Memory);
+                assert_eq!((asked, limit), (MIB, MIB / 2));
+                assert_eq!(
+                    message,
+                    "This vault's key derivation asks for 1 MiB of memory, and at most 512 KiB \
+                     can be used here. Lower it in the vault's key derivation settings with a \
+                     KeePass app, then open the vault again."
+                );
+            }
+            Err(other) => panic!("{other}"),
+            Ok(_) => panic!("a vault above the ceiling opened"),
+        }
+    }
 }
 
 #[test]
@@ -273,6 +332,7 @@ fn a_wrong_password_is_an_error() {
     let result = PasslaneVault::open(
         fixture.vault_path.clone(),
         "not-the-password".to_string(),
+        None,
         None,
         None,
     );
@@ -421,7 +481,7 @@ fn a_totp_summary_carries_its_website() {
         .unwrap();
     drop(vault);
 
-    let vault = PasslaneVault::open(vault_path, PASSWORD.to_string(), None, None).unwrap();
+    let vault = PasslaneVault::open(vault_path, PASSWORD.to_string(), None, None, None).unwrap();
     let website_of = |query: &str| {
         let found = vault.search(query.to_string(), ItemType::Totp).unwrap();
         assert_eq!(found.len(), 1, "one TOTP entry matches {query:?}");

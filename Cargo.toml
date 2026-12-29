@@ -2,6 +2,16 @@
 resolver = "2"
 members = ["crates/*"]
 
+# Panics unwind, in every crate of the workspace. That is cargo's default;
+# it is written down because passlane-ffi depends on it: the vault's worker
+# thread turns a panic into an error for the app (`guard_panic`), which
+# `panic = "abort"` would make the end of the app's process.
+[profile.release]
+panic = "unwind"
+
+[profile.dev]
+panic = "unwind"
+
 [package]
 name = "passlane"
 version = "4.0.0"
