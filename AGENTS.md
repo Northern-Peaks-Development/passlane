@@ -94,6 +94,7 @@ crates/passlane-core/    # Platform-independent core (lib crate), consumed by th
 │   ├── vault_trait.rs   # Traits: Vault, PasswordVault, PaymentVault, NoteVault, TotpVault
 │   ├── keepass_vault.rs # Keepass implementation (only implementation currently)
 │   ├── kdf_params.rs    # A file's key derivation settings, read from its header and held to KdfLimits before anything is derived
+│   ├── summary.rs       # EntryKind, EntrySummary: what a list shows of an entry, with none of its secret fields
 │   └── entities.rs      # Data models: Credential, PaymentCard, Note, Totp, Error
 ├── src/generator.rs     # Password generation/validation
 ├── src/challenge.rs     # ChallengeFactor: virtual keys (everywhere) and YubiKey (usb feature)
@@ -173,6 +174,15 @@ A save replaces the whole vault file, so `KeepassVault` (passlane#190) replaces 
 A vault file states its own key derivation settings in its header, and an open runs them before the key can be checked. `passlane_core::vault::kdf_params` reads them first (KDBX 4, KDBX 3 and KDB), and every open and `reload` holds them to `KdfLimits`: the defaults for the CLI and the app (`open`, `open_with_challenge_factor`), or the caller's own with `KeepassVault::open_with_limits`, which the FFI's `maxKdfMemoryBytes` uses for a process with a small memory budget. A vault above a limit is an `OpenError::KdfLimit` with the setting, what the file asks for and the limit; no factor is challenged for it. Any new path that parses a vault file goes through this check.
 
 The FFI turns a panic on the vault's worker thread into an error (`guard_panic`: the open and every request), which needs panics to unwind; the workspace's profiles say `panic = "unwind"`, and that line stays.
+
+### Lists and Read-Only Opens
+
+Two reads exist for a caller that lists entries and fetches one secret field later (`get_secret_field`, `get_totp_code`), which is what the FFI does:
+
+- `KeepassVault::summaries(kind, query)` gives `EntrySummary` values (`vault::summary`) read from the stored entries. It builds no entity and copies no secret field (the kind rules look at the stored fields in place: whether a password is empty, a card's note lines); its entries, order and texts are those of `grep`, `find_totp`, `find_payments` and `find_notes`, and a test holds it to that. A change to what an entity list shows or matches is made in the summary too.
+- `KeepassVault::open_for_reading` opens a vault that keeps no master password, keyfile content or challenge-response factor. Its saves and `reload` fail with a message; every new write path calls `refuse_if_opened_for_reading` (`write_atomically` does).
+
+Whether an entry is a one-time-password entry is decided by `entry_otp_metadata`, once per entry per question, through `otp_url::parse_otp_url_metadata`: it parses the `otpauth://` URL with a stand-in for the seed and checks the seed in place, and is `Ok` exactly when `parse_otp_url` is. Use `parse_otp_url` itself only where the seed is needed (a code, the seed field, an entity). `crates/passlane-ffi/tests/freed_memory.rs` runs the FFI's searches under an allocator that looks into every freed block for the fixture's secret fields; a list that starts building entities fails it.
 
 ### Configuration Files
 
