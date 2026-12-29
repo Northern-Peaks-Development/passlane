@@ -237,7 +237,11 @@ impl Candidate {
                 })
             }
             (ChallengeKey::Enrolled, None, _) => None,
+            // Held by the session, or the connected key the chain found
+            // before it consulted the source of this candidate.
             (ChallengeKey::Enrolled, Some(_), Some(held)) => Some(held),
+            // The chain hands out no such candidate; were there one, the
+            // key would still come from the device and not be left out.
             (ChallengeKey::Enrolled, Some(hwkey), None) => Some((sources.hardware_key)(hwkey)?),
         };
         Ok(VaultFactors {
@@ -261,11 +265,19 @@ impl Candidate {
 /// A hardware-key factor comes from the session when it holds one, and
 /// from the device otherwise. Without a terminal the device is never
 /// asked: such a command fails at once instead of waiting for a touch.
+/// At a terminal the device is looked for as soon as it is known to be
+/// needed — before the keychain is read and before the master password is
+/// asked for — so a key that is not connected ends the command with
+/// nothing typed (passlane#184). Looking for it waits for nothing: the
+/// touch comes later, when the vault issues its challenge.
 struct Candidates<'a> {
     config: &'a VaultConfig,
     sources: &'a UnlockSources<'a>,
     key: ChallengeKey<'a>,
     stage: Stage,
+    /// The vault's connected hardware key, once a source needed it: looked
+    /// for once, and used by every later candidate.
+    connected_key: Option<ChallengeFactor>,
     /// Why the candidates already handed out did not do, for the error
     /// that ends the chain.
     failures: Vec<(PasswordSource, Error)>,
@@ -289,6 +301,7 @@ impl<'a> Candidates<'a> {
             sources,
             key,
             stage: Stage::Session,
+            connected_key: None,
             failures: Vec::new(),
         }
     }
@@ -320,7 +333,7 @@ impl<'a> Candidates<'a> {
         }
     }
 
-    fn session_candidate(&self) -> Result<Option<Candidate>, Error> {
+    fn session_candidate(&mut self) -> Result<Option<Candidate>, Error> {
         // A phone-gated vault's answer comes from the same agent, keyed by
         // the vault's current challenge. An agent that is running but
         // cannot serve it is the same error as one that cannot serve the
@@ -336,8 +349,10 @@ impl<'a> Candidates<'a> {
         };
         let Some(factors) = factors else {
             // No session for this vault: a hardware-key vault then has
-            // nothing left that could supply the key without a terminal.
-            self.check_unattended_hardware_key(false)?;
+            // nothing left that could supply the key without a terminal,
+            // and at one the key has to be connected for any other source
+            // to be worth consulting.
+            self.device_key(false)?;
             return Ok(None);
         };
         // A held phone answer is fetched only now that a session password
@@ -361,10 +376,7 @@ impl<'a> Candidates<'a> {
             ),
             // The session holds the password only — a physical key's factor
             // cannot be held — so the key has to come from the device.
-            None => {
-                self.check_unattended_hardware_key(true)?;
-                None
-            }
+            None => self.device_key(true)?,
         };
         Ok(Some(Candidate {
             master_password: factors.master_password,
@@ -375,11 +387,13 @@ impl<'a> Candidates<'a> {
     }
 
     fn keychain_candidate(&mut self) -> Result<Option<Candidate>, Error> {
-        self.check_unattended_hardware_key(false)?;
+        // Before the keychain is read: its permission dialog is a prompt
+        // too, and answering it is wasted on a key that is not connected.
+        let device_key = self.device_key(false)?;
         match (self.sources.keychain)(&self.config.name) {
             PasswordLookup::Found(master_password) => Ok(Some(Candidate {
                 master_password,
-                held_challenge_factor: None,
+                held_challenge_factor: device_key,
                 held_phone_answer: None,
                 source: PasswordSource::Keychain,
             })),
@@ -405,8 +419,8 @@ impl<'a> Candidates<'a> {
         }
     }
 
-    fn prompt_candidate(&self) -> Result<Option<Candidate>, Error> {
-        self.check_unattended_hardware_key(false)?;
+    fn prompt_candidate(&mut self) -> Result<Option<Candidate>, Error> {
+        let device_key = self.device_key(false)?;
         if !self.sources.interactive {
             return Err(self.with_failures(no_terminal(self.config)));
         }
@@ -417,29 +431,47 @@ impl<'a> Candidates<'a> {
         }
         Ok(Some(Candidate {
             master_password: Zeroizing::new((self.sources.prompt)(&self.config.name)),
-            held_challenge_factor: None,
+            held_challenge_factor: device_key,
             held_phone_answer: None,
             source: PasswordSource::Prompt,
         }))
     }
 
-    /// Called whenever the session left the vault's hardware-key factor
-    /// unheld: without a terminal nobody can touch the key, so a command
-    /// that would need the device fails here — before any other source
-    /// waits on something. `password_only` says whether a live session
-    /// holds the master password but not the key.
-    fn check_unattended_hardware_key(&self, password_only: bool) -> Result<(), Error> {
+    /// The vault's hardware key from the device, for a source that does
+    /// not hold the factor itself — called before that source is consulted,
+    /// so that nothing is read, asked or waited for on behalf of a key that
+    /// cannot answer. `None` when the open needs no device: the vault has
+    /// no hardware key, or the caller chose the key.
+    ///
+    /// Without a terminal nobody can touch the key, so a command that
+    /// would need the device fails here and the device is not asked.
+    /// `password_only` says whether a live session holds the master
+    /// password but not the key. At a terminal the key is looked for,
+    /// once: one that is not connected ends the chain with the lookup's
+    /// own message, which names the vault and its key.
+    fn device_key(&mut self, password_only: bool) -> Result<Option<ChallengeFactor>, Error> {
         // A key given by the caller (a recovery secret) needs no device,
         // and is not what this is about.
-        if matches!(self.key, ChallengeKey::Enrolled)
-            && hardware_key_needs_a_touch(self.config)
-            && !self.sources.interactive
-        {
+        if !matches!(self.key, ChallengeKey::Enrolled) {
+            return Ok(None);
+        }
+        let Some(hwkey) = &self.config.hwkey else {
+            return Ok(None);
+        };
+        if !self.sources.interactive {
             return Err(
                 self.with_failures(hardware_key_needs_a_terminal(self.config, password_only))
             );
         }
-        Ok(())
+        // A phone-held key answers the challenge of such a vault, not a
+        // device (see `Candidate::into_factors`).
+        if self.config.phone_key.is_some() {
+            return Ok(None);
+        }
+        if self.connected_key.is_none() {
+            self.connected_key = Some((self.sources.hardware_key)(hwkey)?);
+        }
+        Ok(self.connected_key.clone())
     }
 
     /// Add what the sources already tried, so the error names the real
@@ -522,15 +554,9 @@ fn last_failure(config: &VaultConfig, key: ChallengeKey, error: Error) -> Error 
     }
 }
 
-/// Whether opening this vault means waiting for someone to touch a
-/// hardware key. The registry's hardware key is a device-backed one,
-/// which always does; a secret-backed factor recorded in the registry
-/// (passlane#43, passlane#48) and a phone-held key (#53) answer their
-/// challenge elsewhere and are excluded here.
-fn hardware_key_needs_a_touch(config: &VaultConfig) -> bool {
-    config.hwkey.is_some()
-}
-
+/// Why a vault with a hardware key does not open without a terminal: the
+/// registry's hardware key is a device-backed one, and opening with it
+/// means waiting for someone to touch it.
 pub(crate) fn hardware_key_needs_a_terminal(config: &VaultConfig, password_only: bool) -> Error {
     let session_note = if password_only {
         " The live session for this vault holds its master password only, not its key factor: a \
@@ -1703,6 +1729,169 @@ mod tests {
         };
         let unlocked = unlock_test(&sources).expect("the password alone opens the vault");
         assert!(unlocked.factors.challenge_factor.is_none());
+    }
+
+    /// What the real lookup says of a key that is not connected.
+    const KEY_NOT_CONNECTED: &str = "The hardware key of vault 'chain-test' (slot 1) is not \
+                                     connected.";
+
+    /// The vault's hardware key, not connected: the lookup fails the way
+    /// the real one does, counting how often the chain reaches for it.
+    fn missing_key(calls: &Cell<usize>) -> impl Fn(&HwKeyConfig) -> Result<ChallengeFactor, Error> {
+        move |_| {
+            calls.set(calls.get() + 1);
+            Err(Error::new(KEY_NOT_CONNECTED))
+        }
+    }
+
+    #[test]
+    fn at_a_terminal_a_key_that_is_not_connected_ends_the_unlock_before_anything_is_asked() {
+        let _guard = use_vault(true);
+        // With no session for the vault, and with no agent at all.
+        let sessions: [&dyn Fn(&str) -> Result<Option<UnlockFactors>, AgentError>; 2] =
+            [&no_session(), &no_agent()];
+        for session in sessions {
+            let device_calls = Cell::new(0);
+            let sources = UnlockSources {
+                interactive: true,
+                keychain: &|_| panic!("the keychain must not be read: the key is not connected"),
+                session,
+                phone_answer: &no_phone_answer(),
+                phone_transport: &phone_transport(),
+                hardware_key: &missing_key(&device_calls),
+                prompt: &|_| panic!("the password must not be asked for: the key is missing"),
+                announce: &|_| panic!("nothing opens the vault"),
+            };
+            let error = unlock_error(&sources, "the key is not connected");
+            assert_eq!(error.message, KEY_NOT_CONNECTED);
+            assert_eq!(device_calls.get(), 1, "the key was looked for once");
+        }
+    }
+
+    #[test]
+    fn the_key_is_looked_for_before_the_keychain_and_the_prompt() {
+        let _guard = use_vault(true);
+        let events = std::cell::RefCell::new(Vec::new());
+        let sources = UnlockSources {
+            interactive: true,
+            keychain: &|_| {
+                events.borrow_mut().push("keychain");
+                PasswordLookup::Found(Zeroizing::new("changed-since".to_string()))
+            },
+            session: &no_session(),
+            phone_answer: &no_phone_answer(),
+            phone_transport: &phone_transport(),
+            hardware_key: &|_| {
+                events.borrow_mut().push("key");
+                Ok(ChallengeFactor::Virtual {
+                    secret_hex: SLOT_SECRET.to_string(),
+                })
+            },
+            prompt: &|_| {
+                events.borrow_mut().push("prompt");
+                PASSWORD.to_string()
+            },
+            announce: &nothing_announced(),
+        };
+        let unlocked = unlock_test(&sources).expect("the typed password opens the vault");
+        assert_eq!(unlocked.source, PasswordSource::Prompt);
+        assert!(unlocked.factors.challenge_factor.is_some());
+        // First, and once: the stale keychain password and the typed one
+        // are both tried with the key that was found.
+        assert_eq!(*events.borrow(), ["key", "keychain", "prompt"]);
+    }
+
+    #[test]
+    fn a_session_that_holds_the_factor_opens_the_vault_with_no_key_connected() {
+        let _guard = use_vault(true);
+        let device_calls = Cell::new(0);
+        let sources = UnlockSources {
+            interactive: true,
+            keychain: &|_| panic!("a live session must not be shadowed by the keychain"),
+            session: &session_with(true),
+            phone_answer: &no_phone_answer(),
+            phone_transport: &phone_transport(),
+            hardware_key: &missing_key(&device_calls),
+            prompt: &no_prompt(),
+            announce: &nothing_announced(),
+        };
+        let unlocked = unlock_test(&sources).expect("the session's factors open the vault");
+        assert_eq!(unlocked.source, PasswordSource::SessionAgent);
+        assert_eq!(device_calls.get(), 0, "the session holds the factor");
+    }
+
+    #[test]
+    fn a_session_holding_only_the_password_needs_the_key_connected() {
+        let _guard = use_vault(true);
+        let device_calls = Cell::new(0);
+        let sources = UnlockSources {
+            interactive: true,
+            keychain: &|_| panic!("the keychain must not be read: the key is not connected"),
+            session: &session_with(false),
+            phone_answer: &no_phone_answer(),
+            phone_transport: &phone_transport(),
+            hardware_key: &missing_key(&device_calls),
+            prompt: &no_prompt(),
+            announce: &|_| panic!("nothing opens the vault"),
+        };
+        let error = unlock_error(&sources, "the key is not connected");
+        assert_eq!(error.message, KEY_NOT_CONNECTED);
+        assert_eq!(device_calls.get(), 1);
+    }
+
+    #[test]
+    fn a_stale_session_that_held_the_factor_leaves_the_key_to_be_found_before_the_keychain() {
+        let _guard = use_vault(true);
+        let device_calls = Cell::new(0);
+        // A session from before the master password changed: it holds the
+        // factor, so no key is needed for its attempt — only after it.
+        let stale = |_: &str| {
+            Ok(Some(UnlockFactors {
+                master_password: Zeroizing::new("re-keyed-since".to_string()),
+                challenge_response: Some(ChallengeResponseMaterial::Secret {
+                    secret_hex: SecretString::new(SLOT_SECRET),
+                }),
+                expires_at: None,
+            }))
+        };
+        let announced = Cell::new(0);
+        let sources = UnlockSources {
+            interactive: true,
+            keychain: &|_| panic!("the keychain must not be read: the key is not connected"),
+            session: &stale,
+            phone_answer: &no_phone_answer(),
+            phone_transport: &phone_transport(),
+            hardware_key: &missing_key(&device_calls),
+            prompt: &no_prompt(),
+            announce: &|_| announced.set(announced.get() + 1),
+        };
+        let error = unlock_error(&sources, "the key is not connected");
+        assert_eq!(error.message, KEY_NOT_CONNECTED);
+        assert_eq!(announced.get(), 1, "the session's factors had their turn");
+        assert_eq!(device_calls.get(), 1);
+    }
+
+    #[test]
+    fn a_key_the_command_chooses_is_not_looked_for_on_the_device() {
+        // `hwkey remove --secret` with the key lost: the recovery secret
+        // opens the vault, and the device that is not there is not asked.
+        let _guard = use_vault(true);
+        let device_calls = Cell::new(0);
+        let recovery = ChallengeFactor::from_existing_secret_hex(SLOT_SECRET).unwrap();
+        let sources = UnlockSources {
+            interactive: true,
+            keychain: &stored(PASSWORD),
+            session: &no_session(),
+            phone_answer: &no_phone_answer(),
+            phone_transport: &phone_transport(),
+            hardware_key: &missing_key(&device_calls),
+            prompt: &no_prompt(),
+            announce: &nothing_announced(),
+        };
+        let unlocked = unlock_test_with(ChallengeKey::Given(Some(&recovery)), &sources)
+            .expect("the recovery secret opens the vault");
+        assert_eq!(unlocked.source, PasswordSource::Keychain);
+        assert_eq!(device_calls.get(), 0);
     }
 
     #[test]

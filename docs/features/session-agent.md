@@ -188,6 +188,19 @@ they chose (the recovery secret, or none while the first key is enrolled).
 When several live sessions cover one vault, the agent serves the one that
 holds the key factor, if any.
 
+**A hardware key is looked for first.** At a terminal, a vault with a
+hardware key needs the key connected whenever the session does not hold
+its factor. The chain looks for the key as soon as that is known — after
+the session agent is asked, before the keychain is read and before the
+master password is asked for — so a key that is not connected ends the
+command with nothing typed, with the message that names the vault and its
+key. Looking for the key waits for nothing; the touch comes when the vault
+is opened. A session that holds the factor opens the vault with no key
+connected, and a command that chose its own key (`hwkey remove --secret`)
+does not look for the device. `passwd` and the completion-cache build of
+`completions`, which open the vault themselves, look for the key before
+they ask for the password too.
+
 **What a session holds.** `passlane unlock --session` hands the agent
 everything a command needs to open the vault without a prompt: the master
 password, and — when the vault has a hardware-key factor a session *can*
