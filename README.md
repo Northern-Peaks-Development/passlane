@@ -252,6 +252,9 @@ Enroll the key (or choose the hardware key when `passlane init` asks for a secon
 passlane hwkey add
 ```
 
+The key has to be connected. Passlane opens the vault first (the master password, unless the vault is unlocked) and
+then asks which slot the key uses; `--slot 1` or `--slot 2` answers that on the command line.
+
 After enrolling, the hardware key must be connected whenever the vault is opened or saved:
 
 - Read commands (`show`, `list`, `export`) need one touch, when opening the vault.
