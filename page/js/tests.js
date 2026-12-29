@@ -1586,3 +1586,77 @@ function cborText(s) {
   if (bytes.length >= 24) throw new Error("test helper: text too long");
   return concat(new Uint8Array([0x60 | bytes.length]), bytes);
 }
+
+// -- the fragment leaves the address once it is read --------------------------
+
+{
+  const { takeFragment } = await import("./fragment.js");
+
+  /** A location and a history that behave like a browser's for replaceState. */
+  const fakeAddress = (pathname, search, hash) => {
+    const loc = { pathname, search, hash };
+    const calls = [];
+    const hist = {
+      state: { kept: true },
+      replaceState(state, unused, url) {
+        calls.push({ state, unused, url });
+        const at = url.indexOf("#");
+        loc.hash = at < 0 ? "" : url.slice(at);
+      },
+    };
+    return { loc, hist, calls };
+  };
+
+  test("fragment: returned whole and removed from the address", () => {
+    const { loc, hist, calls } = fakeAddress("/approve.html", "", "#UExBUAID");
+    eq(takeFragment(loc, hist), "#UExBUAID", "the fragment as the page reads it");
+    eq(loc.hash, "", "nothing of it is left in the address");
+    eq(calls.length, 1, "one replacement, no new history entry");
+    eq(calls[0].url, "/approve.html", "the bare path");
+    eq(calls[0].state, { kept: true }, "the entry's state is kept");
+  });
+
+  test("fragment: the query of the address stays", () => {
+    const { loc, hist, calls } = fakeAddress("/enroll.html", "?x=1", "#n=00&c=04&s=04");
+    takeFragment(loc, hist);
+    eq(calls[0].url, "/enroll.html?x=1", "path and query");
+  });
+
+  test("fragment: an address without one is left alone", () => {
+    const { loc, hist, calls } = fakeAddress("/approve.html", "", "");
+    eq(takeFragment(loc, hist), "", "nothing to read");
+    eq(calls.length, 0, "nothing replaced");
+  });
+
+  test("fragment: still read where the address cannot be rewritten", () => {
+    const loc = { pathname: "/approve.html", search: "", hash: "#abc" };
+    const refusing = {
+      replaceState() {
+        throw new Error("SecurityError");
+      },
+    };
+    eq(takeFragment(loc, refusing), "#abc", "a refusing history");
+    eq(takeFragment(loc, undefined), "#abc", "no history at all");
+    eq(takeFragment(undefined, undefined), "", "no address at all");
+  });
+
+  // In a browser (test.html) the real address is used: a fragment put
+  // there is gone after the read, and going back does not bring it up.
+  if (
+    typeof window !== "undefined" &&
+    typeof window.history?.replaceState === "function" &&
+    typeof window.location?.href === "string"
+  ) {
+    test("fragment: removed from this page's own address (browser)", () => {
+      const before = window.location.href;
+      const entries = window.history.length;
+      window.history.replaceState(window.history.state, "", "#probe-fragment");
+      eq(window.location.hash, "#probe-fragment", "the probe is in the address");
+      eq(takeFragment(), "#probe-fragment", "read");
+      eq(window.location.hash, "", "and gone from the address");
+      eq(window.location.href.includes("probe-fragment"), false, "nowhere in the address");
+      eq(window.history.length, entries, "no history entry was added");
+      window.history.replaceState(window.history.state, "", before);
+    });
+  }
+}

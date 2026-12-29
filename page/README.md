@@ -58,7 +58,7 @@ runs the exact same files.
 | ------------------- | ------------------------------------------------------------------ |
 | `/enroll.html#…`    | One-time enrollment (`passlane approvals enroll` prints the link). Fragment: `n=<nonce hex>&c=<CLI encryption public key hex>&s=<CLI verifying public key hex>`. |
 | `/approve.html#…`   | An approval request envelope (base64url in the fragment). Show, verify the CLI's signature, decide, paste the reply back into the terminal. Only a reveal is shown as something to decide; a request for a vault's key gets the fixed message above. Each produced response is labeled with the request it answers (purpose + short request id) and visibly expires when that request lapses — a stale blob is refused by the CLI, so the page stops offering it as current. |
-| `/pair.html#…`      | The iOS app's pairing entry (`passlane approvals pair` shows it as a QR code, and prints the link with `--link` or `--no-qr`). Fragment: `s=<pairing secret hex>&e=<pairing request envelope>`. No page is served here — the path exists for the app, which iOS routes there through the domain's `apple-app-site-association`; the fragment never reaches the domain either way. |
+| `/pair.html#…`      | The iOS app's pairing entry (`passlane approvals pair` shows it as a QR code, and prints the link with `--link` or `--no-qr`). Fragment: `s=<pairing secret hex>&e=<pairing request envelope>`. The path is the app's, which iOS routes there through the domain's `apple-app-site-association`. A browser that opens the link all the same (the app is not installed yet, the link was pasted into the address bar) gets a fixed page that says to open it in the Passlane app. That page has **no script**, and never gets one: the pairing secret in the fragment is for the app alone (SPEC §8). |
 | `/test.html`        | In-browser self-test of the protocol layer against pinned vectors. |
 | `/`                 | Landing page for people who paste the domain. Like the enrollment and the approval page, it deletes vault keys the browser still stores and shows the notice about them. (The self-test page does not.) |
 
@@ -68,7 +68,32 @@ real deployment can add a `/approve` → `/approve.html` rewrite later; the
 bytes are the same.
 
 The envelope always rides the URL **fragment**, which browsers never send
-to the host. The domain also serves the app's
+to the host. The enrollment and the approval page read the fragment as
+the first thing they do and replace their address with the bare path
+(`js/fragment.js`): the address bar, a reload, a bookmark and a restored
+tab then carry nothing of the link, and after a reload the link has to
+be opened again. A browser's history can still hold the address the
+link was opened with; SPEC §8 says what such a link is worth.
+
+### Scripts, styles and response headers
+
+Every page takes its script from a file in `js/` and its style from
+`style.css`; no page has a `<script>` with a body, a `style` attribute
+or an event-handler attribute. That is what the deployment's content
+policy allows, and `tests/run.mjs` checks the pages against it.
+`headers.json` lists the response headers the site is served with:
+
+- `Content-Security-Policy`: nothing by default, scripts, styles, images
+  and connections from the site itself, no `<base>`, no form target, and
+  `frame-ancestors 'none'` (the page cannot be framed);
+- `Strict-Transport-Security`, `Referrer-Policy: no-referrer` and
+  `X-Content-Type-Options: nosniff`.
+
+`deploy.sh` turns that file into the CloudFront response headers policy
+and checks the live answers against it; `tests/serve.mjs` sends the same
+headers locally.
+
+The domain also serves the app's
 `apple-app-site-association` (see `.well-known/`), so that on an iPhone
 with the app installed universal links route to the app instead — the
 same envelopes, a different carrier.
@@ -119,8 +144,10 @@ supported route). One implementation in `js/lib.js` serves both pages.
 
 Any static host serving this directory over HTTPS on a real domain
 (WebAuthn needs a secure context and a registrable RP id). For local
-development `python3 -m http.server` in this directory works (browsers
-treat `localhost` as a secure context; some allow it as an RP id too).
+development `node tests/serve.mjs [port]` serves the site's files on
+`127.0.0.1` with the response headers of the deployment, so a script or
+a style the content policy refuses is refused there too (browsers treat
+`localhost` as a secure context; some allow it as an RP id too).
 
 There is exactly one deployment choice you should not make lightly: the
 domain is pinned into every enrollment (`webauthn.rp_id` /
@@ -160,7 +187,14 @@ drives the real `runEnrollment` ceremony into `tests/fixtures/page-enrollment-v2
 the CLI's Rust tests then open the response envelope and verify the
 enrollment blob with passlane-approval — the JS↔Rust legs of the
 end-to-end proof. `test.html` runs the same suite inside a browser
-(the ceremony test included, via deterministic seams).
+(the ceremony test included, via deterministic seams), and one test
+more that only a browser can run: a fragment put into the page's own
+address is gone from it after `takeFragment()`. Open it through
+`node tests/serve.mjs` to run it under the content policy.
+
+The node run also checks the pages themselves: that none carries a
+script or a style of its own, that `pair.html` has no script at all, and
+that `headers.json` allows no source but the site.
 
 What only a real device can cover: the passkey prompts themselves. The
 mocked-assertion paths are identical to the real ones up to

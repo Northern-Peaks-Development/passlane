@@ -52,10 +52,16 @@ The script:
 
 1. creates the `<domain>` bucket in `eu-north-1` (public read via
    bucket policy — the account's established website pattern; re-ensured
-   on every run) and uploads the page with per-type `Content-Type` (the
+   on every run) and uploads the site with per-type `Content-Type` (the
    `apple-app-site-association` **must** be `application/json`) and
    conservative cache headers (`no-cache` for HTML, `max-age=300` for
-   assets — the page is versionless). All S3 calls go through the
+   assets — the page is versionless). **The site is the pages,
+   `style.css`, `js/*.js` and the association file**; tests,
+   documentation and configuration are not uploaded. Then it **removes
+   from the bucket whatever was not just uploaded**, and prints each
+   key it removes: a file that left the tree leaves the site with the
+   next deploy. A directory without the page's files is refused before
+   anything is uploaded or removed. All S3 calls go through the
    **regional endpoint** — the global one can 307-redirect fresh
    regional buckets, and CloudFront passes origin redirects through to
    viewers;
@@ -74,14 +80,40 @@ The script:
    aws --profile <dns-profile> route53 change-resource-record-sets \
      --hosted-zone-id <ZONE_ID> --change-batch file://r53-alias.json
    ```
-4. creates/reuses the CloudFront distribution (S3 origin on the regional
-   endpoint, HTTPS redirect, ACM cert, `index.html` root) and waits for
-   deployment;
-5. verifies the live URLs require HTTP 200 with no redirect and the
-   expected MIME — including `apple-app-site-association`.
+4. creates the CloudFront **response headers policy**
+   `passlane-approval-page-<domain, dots as dashes>` from `headers.json`
+   (the content policy, HSTS, `Referrer-Policy: no-referrer`,
+   `X-Content-Type-Options: nosniff`), or updates it when `headers.json`
+   has changed; creates/reuses the distribution (S3 origin on the
+   regional endpoint, HTTPS redirect, ACM cert, `index.html` root, that
+   policy) and attaches the policy to a distribution that does not have
+   it yet; waits for deployment; then **invalidates** everything the
+   distribution has cached (`/*`) and waits for that too;
+5. verifies the live site: every page and the association file answer
+   200 with no redirect and the expected MIME; `/`, `/pair.html` and a
+   script carry each header of `headers.json` with its exact value;
+   `/pair.html` is the tree's file byte for byte; and paths that are not
+   the site (`/headers.json`, `/package.json`, `/deploy.sh`,
+   `/tests/run.mjs`, `/cloudfront-config.json`, and every key this run
+   removed) are not served.
 
-The two `r53-*.json` and `cloudfront-config.json` files are generated at
-run time — do not commit them.
+The two `r53-*.json` files are generated at run time next to the script,
+for the case where the DNS records have to be applied by hand — do not
+commit them. The distribution and policy configurations the script sends
+are written to a temporary directory and removed when it ends.
+
+**Which profile.** A deploy that changes nothing but files needs, beyond
+S3: `cloudfront:ListResponseHeadersPolicies`,
+`cloudfront:GetResponseHeadersPolicy`, `cloudfront:GetDistributionConfig`
+and `cloudfront:CreateInvalidation` (with `GetInvalidation` for the
+wait). The first deploy after the response headers policy was introduced
+creates the policy and updates the distribution, and so does any deploy
+after `headers.json` changed: run those with the capable profile
+(`AWS_PROFILE=anssi-admin ./deploy.sh`). Whether the default profile has
+the rights for a content-only deploy was not recorded; if the script
+stops at the policy or at the invalidation, the files are already
+uploaded, and running it again with the capable profile finishes the
+job.
 
 ## How `approve.northernpeaks.dev` was provisioned
 
@@ -136,8 +168,9 @@ Only two kinds of link have a browser side: the `enroll.html` link of
 `passlane approvals enroll`, and the `approve.html` link of an approval
 request. On a phone with the app installed an `approve.html` link opens
 the app instead, by design; the page is still reachable there with
-long-press → Open in Safari. A `pair.html` link has none: no page is
-served at that path, so in a browser it is an error page.
+long-press → Open in Safari. A `pair.html` link opened in a browser
+shows a fixed page that says to open the link in the Passlane app; it
+has no script and does nothing with the link.
 
 Found on the way, and tracked in the app's repo, not here: an approval
 QR scanned with the iPhone's Camera opens the app without showing the
@@ -156,7 +189,10 @@ first — the domain is part of the enrollment.
 ## After deploying
 
 - open `https://<domain>/test.html` on desktop and on iOS Safari — the
-  in-browser protocol self-test must pass;
+  in-browser protocol self-test must pass, and the browser's console
+  must show no content-policy refusal;
+- open `https://<domain>/pair.html#s=00&e=00` in a browser: the fixed
+  page, and nothing else happens;
 - enroll from the Mac:
 
   ```sh

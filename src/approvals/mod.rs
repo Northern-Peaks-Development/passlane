@@ -15,7 +15,7 @@
 //! - **Enrollment** — `passlane approvals enroll` runs the SPEC §6
 //!   ceremony: the page enrolls a WebCrypto ECDH key (the encryption
 //!   identity) and a WebAuthn passkey (the signing identity), and the
-//!   passkey's assertion over `SHA-256(enrollment_nonce ‖ ECDH_public)`
+//!   passkey's assertion over the enrollment challenge (SPEC §6)
 //!   binds the two before anything is pinned.
 //!
 //! State lives under the approvals directory (default `~/.passlane`,
@@ -1119,7 +1119,8 @@ pub struct EnrollmentBlob {
     /// The passkey's credential public key, base64url CBOR COSE_Key
     /// (verbatim from `attestedCredentialData`).
     pub cose_key: String,
-    /// The binding assertion over `SHA-256(nonce ‖ enc_pub)`.
+    /// The binding assertion over the enrollment challenge (SPEC §6):
+    /// a labelled hash of the nonce, `enc_pub` and both keys of this CLI.
     pub assertion: WebauthnAssertion,
 }
 
@@ -1129,8 +1130,8 @@ pub struct EnrollmentBlob {
 ///
 /// Verification is the SPEC §6 binding ceremony: the passkey must have
 /// signed (with user presence) the challenge
-/// `SHA-256(enrollment_nonce ‖ ECDH_public_key ‖ cli_enc_pub ‖
-/// cli_sig_pub)` on the page's origin — the signature vouches that this
+/// `SHA-256(framed("passlane-enrollment-challenge/v2", enrollment_nonce,
+/// ECDH_public_key, cli_enc_pub, cli_sig_pub))` on the page's origin — the signature vouches that this
 /// exact ECDH key belongs to this passkey's owner, and covering this
 /// CLI's keys means a relay that swapped the link's key material cannot
 /// elicit an assertion the genuine CLI will accept (the challenge is
@@ -2950,7 +2951,7 @@ mod tests {
 
     /// An enrollment blob with a real binding assertion, built the way the
     /// page builds it: ECDH pub + COSE passkey pub + a passkey signature
-    /// over SHA-256(nonce ‖ ECDH pub).
+    /// over the enrollment challenge.
     fn enrollment_blob(nonce_hex: &str, rp_id: &str, origin: &str, cli: &IdentityKeys) -> String {
         use p256::ecdsa::signature::hazmat::PrehashSigner;
         use sha2::{Digest, Sha256};

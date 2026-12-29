@@ -434,12 +434,39 @@ on two displays. The CLI persists the
 pin only after the human confirms the two displays match — a substituted
 link or raced-in blob produces mismatched codes. The enrollment blob the
 page hands back carries `"v": 2`, the version of this ceremony: a CLI
-refuses a blob of another version and says which side is the older one. The CLI verifies the
-assertion (`webauthn::verify_assertion` semantics: origin, RP-id hash,
-UP flag, credential-key signature) and pins
+refuses a blob of another version and says which side is the older one.
+The CLI verifies the
+assertion (`webauthn::verify_assertion`, below) and pins
 `enc_pub = ECDH public key`, `sig_pub = passkey public key`,
 `webauthn = { rp_id, origin }`. (COSE parsing and this ceremony land with
 the CLI command — passlane#51.)
+
+**What the passkey check verifies.** For the enrollment's binding
+assertion and for every signature of kind 2, `webauthn::verify_assertion`
+requires all of:
+
+1. the client data's `type` is `webauthn.get`;
+2. its `challenge` is the expected one (the enrollment challenge above,
+   or the envelope's transcript challenge, §3);
+3. its `origin` is the pinned page origin, compared exactly;
+4. its `crossOrigin` member is absent or `false`. A browser sets it when
+   the assertion is asked for in a frame whose top-level page is another
+   site; the page is never used that way (its response headers forbid
+   framing it), so such an assertion is refused. A `crossOrigin` that is
+   not a boolean is refused as well;
+5. the authenticator data's RP-id hash is `SHA-256(rp_id)` of the pinned
+   RP id;
+6. the user-present (UP) flag is set;
+7. the signature over `authenticator_data ‖ SHA-256(client_data_json)`
+   verifies under the pinned passkey public key.
+
+Other members of the client data are not read. The check is for
+**presence**, not for verification: the user-verified (UV) flag is not
+required. The page asks for `userVerification: "preferred"`, so a
+platform passkey verifies the user with its biometric or the device
+passcode, and a security key that has no PIN can still approve.
+Requiring UV would turn such keys away; who may approve is decided by
+who holds the enrolled authenticator.
 
 **Approvals**: request envelopes are HPKE-sealed to the pinned ECDH key;
 the page decrypts with WebCrypto (ECDH + HKDF + AES-GCM composing DHKEM
@@ -455,7 +482,11 @@ produced for it.
 **Domain**: the page domain later serves the app's
 `apple-app-site-association`, so the universal link routes to the app
 instead. The envelope always rides the URL **fragment**, which browsers
-never send to the domain.
+never send to the domain. The enrollment and the approval page take the
+fragment out of their address as soon as they have read it; §8 says what
+a browser keeps of a link all the same. The pairing link's path
+(`/pair.html`) is the app's: in a browser it is a fixed page with no
+script, which says to open the link in the app.
 
 ## 7. The unlock application flow (phone-held key)
 
@@ -569,7 +600,8 @@ wire format is unchanged by this: it is a rule about who answers.
 | Attacker | Capability | Result |
 |---|---|---|
 | Relay/chat/link host | read, drop, delay, replay envelopes | sees opaque bytes; replays rejected (§4); drops = DoS only |
-| Malicious page host | serves its own JS on the domain | cannot decrypt (fragment never sent; keys pinned at enrollment); origin pinning fails closed; the page holds no vault key (§6) |
+| Malicious page host | serves its own JS on the domain | cannot decrypt a request without the browser that enrolled (fragment never sent; keys pinned at enrollment, the encryption key non-extractable); origin pinning fails closed; the page holds no vault key (§6). The pairing link is the one link whose fragment alone is enough to act on: see "What a link leaves in a browser" below |
+| Another site that embeds the page | frames the approval page and steers clicks | the page's response headers forbid framing (`frame-ancestors 'none'`), and an assertion made in a cross-origin frame is refused by the CLI (§6) |
 | Stolen Mac, locked vault | full disk + memory of a dead process | no factors; unlock requires the phone's approval |
 | The computer's stored keys and files, at any later time | the identity keys, the pending store, any envelope that was ever relayed | approval responses do not open: each was sealed to a one-time key that was erased at redemption or at its deadline, and the ones that carry a challenge response never had their key in a file (§2) |
 | Compromised Mac (live) | anything | **out of scope** — the CLI holds decrypted vault data by design; approvals defend entry *access*, not a rooted host |
@@ -582,6 +614,35 @@ Honest limitations: revocation of a stolen *phone's* approvals is cooperative
 holds does not rotate without re-keying the vault — re-key guidance lives in
 passlane#53); the link transport carries no proximity signal (shown on the
 approval screen; BLE adds it in v1.1).
+
+**What a link leaves in a browser.** A fragment is not sent to the
+domain, but the browser that opens a link keeps its address locally. The
+enrollment and the approval page replace their address with the bare
+path as soon as the fragment is read (`history.replaceState`), which
+takes it out of the address bar, of the tab's current entry, and of what
+a reload, a bookmark or a copied address would carry. A browser's
+history is not the page's to edit: Chrome, for one, keeps the address a
+link was opened with in its history, beside the rewritten one. What a
+kept link is worth differs by link:
+
+- an **approval link** is a request sealed to the encryption key of the
+  browser that enrolled. Elsewhere it is opaque bytes; in that browser
+  it shows the request again, and after the request's lifetime (§4) no
+  answer to it is redeemed;
+- an **enrollment link** holds the CLI's two public keys and the
+  enrollment nonce, none of them secret, and the confirmation code
+  decides the ceremony (§6);
+- a **pairing link** holds the pairing secret (§5), which is all the
+  phone's side of the ceremony needs until the computer stops waiting.
+  It is the one link the domain must never be in a position to read, so
+  its page carries no script: a browser that opens the link (the app is
+  not installed, the link was pasted into the address bar, another
+  app's built-in browser took it) shows a fixed text and does nothing
+  with the fragment, the page declares a content policy that allows no
+  script, and the deployment ends by comparing what the domain serves at
+  that path with the repository's file, byte for byte. The confirmation
+  code compared on both screens remains the check that the phone that
+  paired is the one in the owner's hand.
 
 ## 9. Test vectors
 
