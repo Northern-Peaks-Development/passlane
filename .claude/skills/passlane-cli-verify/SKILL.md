@@ -144,7 +144,9 @@ Rules:
   `A code cannot have <n> digits: it has 1 to 10. The usual number is 6.`, a period of 0
   with `A period of 0 seconds gives no code: the period is 1 second or more. The usual
   period is 30.`, an answer that is no number with `'<answer>' is not a period: …` /
-  `… is not a number of digits: …`), cards ask name → color →
+  `… is not a number of digits: …`, an algorithm other than SHA1, SHA256 and SHA512 (either case) with
+  `'<answer>' is not one of the algorithms SHA1, SHA256 and SHA512. The usual one is SHA1.`;
+  the algorithm prompts are `Enter algorithm:` and `Algorithm:`, default `SHA1` or the entry's), cards ask name → color →
   number → holder → month → year → cvv → address (a month outside 1 to 12 stays at its
   prompt with `The month is a number from 1 to 12.`, a year that is not four digits with
   `The year has four digits, such as 2030.`; inquire keeps that line on screen while the
@@ -238,7 +240,7 @@ active vault is the test vault), wait for `passlane> ` before each line:
 | --- | --- |
 | `import otp <good file>` (every column) | `Imported 2 entries` |
 | `import otp <minimal file>` (`label,secret`) | `Imported 1 entry` |
-| `import otp <bad file>` (a row with algorithm `MD5`) | `row 3 (label '…'): the algorithm 'MD5' is not one of …`, and no master-password prompt before it |
+| `import otp <bad file>` (a row with algorithm `MD5`) | `row 3 (label '…'): 'MD5' is not one of the algorithms SHA1, SHA256 and SHA512. …`, and no master-password prompt before it |
 | `import otp <missing file>` | `Could not read '<absolute path>': No such file or directory` |
 | `import otp <good file>` again | `2 rows are already in the vault (same label and issuer) and were skipped. Import them anyway with --duplicates.`, `Imported 0 entries, skipped 2 already in the vault`, and, for a phone-keyed vault, the `open vault` approval block only (nothing is saved) |
 | `import otp --duplicates <good file>` | `Imported 2 entries` |

@@ -666,6 +666,8 @@ pub enum TotpEntryError {
     DigitsFormat(String),
     /// A digit count outside the range a code can have.
     DigitsRange(u32),
+    /// The algorithm is none of [`Totp::ALGORITHMS`]; the answer as entered.
+    Algorithm(String),
 }
 
 impl fmt::Display for TotpEntryError {
@@ -685,6 +687,11 @@ impl fmt::Display for TotpEntryError {
                 "'{answer}' is not a number of digits: a code has {MIN_CODE_DIGITS} to \
                  {MAX_CODE_DIGITS} digits. The usual number is 6."
             ),
+            TotpEntryError::Algorithm(answer) => write!(
+                f,
+                "'{answer}' is not one of the algorithms SHA1, SHA256 and SHA512. \
+                 The usual one is SHA1."
+            ),
             TotpEntryError::DigitsRange(digits) => write!(
                 f,
                 "A code cannot have {digits} digits: it has {MIN_CODE_DIGITS} to \
@@ -701,6 +708,27 @@ impl Totp {
     pub const PERIOD_FORMAT: &'static str = "Seconds, 1 or more. The usual period is 30";
     /// The format of a digit count, as the help line of a prompt.
     pub const DIGITS_FORMAT: &'static str = "A number from 1 to 10. The usual number is 6";
+
+    /// The format of an algorithm, as the help line of a prompt.
+    pub const ALGORITHM_FORMAT: &'static str = "SHA1, SHA256 or SHA512. The usual one is SHA1";
+    /// The algorithms a code can be computed with, as an `otpauth://` URL
+    /// names them.
+    pub const ALGORITHMS: [&'static str; 3] = ["SHA1", "SHA256", "SHA512"];
+
+    /// The algorithm of a new or edited entry: one of
+    /// [`Self::ALGORITHMS`], in either case, returned as the URL names it
+    /// (`sha256` is `SHA256`). Spaces around the answer are ignored. This
+    /// is the one rule for an algorithm that is being entered, by the
+    /// prompts of `add -o` and `edit -o` and by the rows of a CSV import.
+    pub fn entered_algorithm(answer: &str) -> Result<String, TotpEntryError> {
+        let answer = answer.trim();
+        let algorithm = answer.to_ascii_uppercase();
+        if Self::ALGORITHMS.contains(&algorithm.as_str()) {
+            Ok(algorithm)
+        } else {
+            Err(TotpEntryError::Algorithm(answer.to_string()))
+        }
+    }
 
     /// The period of a new or edited entry: 1 second or more. This is the
     /// one rule for a period that is being entered, by the prompts of
@@ -1634,6 +1662,52 @@ mod tests {
             Totp::entered_digits("six").unwrap_err().to_string(),
             "'six' is not a number of digits: a code has 1 to 10 digits. The usual number is 6."
         );
+    }
+
+    #[test]
+    fn an_entered_algorithm_is_one_of_the_three_in_either_case() {
+        for (answer, algorithm) in [
+            ("SHA1", "SHA1"),
+            ("sha256", "SHA256"),
+            (" Sha512 ", "SHA512"),
+        ] {
+            assert_eq!(
+                Totp::entered_algorithm(answer).as_deref(),
+                Ok(algorithm),
+                "{answer:?}"
+            );
+        }
+        for answer in ["", "MD5", "SHA", "SHA-256", "SHA384", "SHA1 SHA256", "ſha1"] {
+            assert_eq!(
+                Totp::entered_algorithm(answer),
+                Err(TotpEntryError::Algorithm(answer.to_string())),
+                "{answer:?}"
+            );
+        }
+        assert_eq!(
+            Totp::entered_algorithm(" md5 ").unwrap_err().to_string(),
+            "'md5' is not one of the algorithms SHA1, SHA256 and SHA512. The usual one is SHA1."
+        );
+    }
+
+    /// Every algorithm the entry rule takes parses in an otpauth URL and
+    /// gives codes.
+    #[test]
+    fn every_algorithm_the_entry_rule_takes_gives_codes() {
+        for algorithm in Totp::ALGORITHMS {
+            let totp = Totp::new(
+                None,
+                &format!("otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&algorithm={algorithm}"),
+                "x",
+                "",
+                "JBSWY3DPEHPK3PXP",
+                algorithm,
+                30,
+                6,
+                None,
+            );
+            assert_eq!(totp.get_code_at(59).unwrap().value.len(), 6, "{algorithm}");
+        }
     }
 
     /// The entry rule is the rule of the code computation: what it takes
