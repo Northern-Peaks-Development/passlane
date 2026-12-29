@@ -176,7 +176,8 @@ cd page && node tests/run.mjs --write-fixture  # regenerate the Rust-verified fi
 cd page && node tests/browser.mjs              # every page in headless Chrome, under the headers
 ```
 
-CI runs the first and the last on every push (the `page` job).
+CI runs the first and the last (the `page` job) when the rest of CI
+runs: on every pull request and on every push to `master`.
 
 `tests/run.mjs` opens the envelopes in
 `../crates/passlane-approval/vectors/v2.json` with node's WebCrypto — the

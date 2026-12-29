@@ -350,7 +350,9 @@ async function run() {
       child.exitCode !== null || child.signalCode !== null
         ? Promise.resolve()
         : new Promise((resolve) => child.once("exit", resolve));
-    await cdp?.send("Browser.close").catch(() => {});
+    // Neither wait is open-ended: a browser that does not answer the
+    // request, or does not exit after it, is killed.
+    await Promise.race([cdp?.send("Browser.close").catch(() => {}), sleep(5000)]);
     await Promise.race([exited, sleep(5000)]);
     child.kill("SIGKILL");
     cdp?.close();

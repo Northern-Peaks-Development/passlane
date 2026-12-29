@@ -29,19 +29,22 @@ function makeElement() {
   };
 }
 
-function installDom({ withLinkId = true, hash = "", pathname = "/enroll.html", ownPage = true } = {}) {
-  // `request` and `start` are what approve.js and enroll.js know their
-  // own page by. Another page (ownPage: false, the self-test page) has
-  // neither, only its own output element.
-  const elements = ownPage
-    ? {
-        "link-ok": makeElement(),
-        request: makeElement(),
-        start: makeElement(),
-        status: makeElement(),
-        ...(withLinkId ? { "link-id": makeElement() } : {}),
-      }
-    : { out: makeElement() };
+function installDom({ withLinkId = true, hash = "", pathname = "/enroll.html" } = {}) {
+  // The elements of the page at `pathname`. `request` is what approve.js
+  // knows its own page by and `start` is what enroll.js knows its own
+  // by: each page has only its own, and any other page (the self-test
+  // page) has neither.
+  const elements =
+    pathname === "/enroll.html"
+      ? {
+          "link-ok": makeElement(),
+          start: makeElement(),
+          status: makeElement(),
+          ...(withLinkId ? { "link-id": makeElement() } : {}),
+        }
+      : pathname === "/approve.html"
+        ? { request: makeElement(), status: makeElement() }
+        : { out: makeElement() };
   globalThis.document = {
     getElementById: (id) => elements[id] ?? null,
     createElement: makeElement,
@@ -176,7 +179,7 @@ export async function runDomTests() {
   // approve.js's main() runs at import but returns early on the empty
   // hash; the export is what this exercises.
   await test("dom: the response label is created when cached HTML lacks it", async () => {
-    const elements = installDom({ withLinkId: false, hash: "" });
+    const elements = installDom({ hash: "", pathname: "/approve.html" });
     const approve = await import(`../js/approve.js?dom=${Date.now()}-${Math.random()}`);
     elements["response-wrap"] = makeElement();
     const created = approve.ensureResponseLabel();
@@ -190,7 +193,7 @@ export async function runDomTests() {
     elements["response-label"] = created;
     assert(approve.ensureResponseLabel() === created, "idempotent");
     // And with no wrap at all there is nothing to label — not a throw.
-    const bare = installDom({ withLinkId: false, hash: "" });
+    installDom({ hash: "", pathname: "/approve.html" });
     const again = await import(`../js/approve.js?dom2=${Date.now()}-${Math.random()}`);
     assert(again.ensureResponseLabel() === null, "no wrap: null, no crash");
     uninstallDom();
@@ -200,10 +203,17 @@ export async function runDomTests() {
   // exports. Neither may start there: main() would take the fragment out
   // of the address, delete stored keys, and then fail on the first
   // element the page does not have — an uncaught error in the console of
-  // the page that is opened to look for errors (passlane#202).
-  for (const script of ["approve.js", "enroll.js"]) {
-    await test(`dom: ${script} does not start on a page that is not its own`, async () => {
-      installDom({ ownPage: false, hash, pathname: "/test.html" });
+  // the page that is opened to look for errors (passlane#202). Nor does
+  // either start on the other's page: each knows its own by its own
+  // element, and the tests above show that it starts there.
+  for (const [script, pathname] of [
+    ["approve.js", "/test.html"],
+    ["enroll.js", "/test.html"],
+    ["approve.js", "/enroll.html"],
+    ["enroll.js", "/approve.html"],
+  ]) {
+    await test(`dom: ${script} does not start on ${pathname}`, async () => {
+      installDom({ hash, pathname });
       const { location, history } = globalThis;
       const rejections = [];
       const onRejection = (reason) => rejections.push(reason);

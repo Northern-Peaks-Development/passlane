@@ -76,7 +76,9 @@ jobs:
     # headless Chrome from the local server, which sends the response
     # headers of page/headers.json. The browser run fails on an uncaught
     # error, a console error or anything the content policy refuses, and
-    # on a self-test (test.html) that does not pass (passlane#202).
+    # on a self-test (test.html) that does not pass (passlane#202). It
+    # runs when the other jobs do: every pull request, every push to
+    # master.
     # Nothing is installed: the suite has no dependencies, and Chrome is
     # part of the runner image.
     runs-on: ubuntu-latest
