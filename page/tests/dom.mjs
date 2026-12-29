@@ -29,13 +29,19 @@ function makeElement() {
   };
 }
 
-function installDom({ withLinkId = true, hash = "", pathname = "/enroll.html" } = {}) {
-  const elements = {
-    "link-ok": makeElement(),
-    start: makeElement(),
-    status: makeElement(),
-    ...(withLinkId ? { "link-id": makeElement() } : {}),
-  };
+function installDom({ withLinkId = true, hash = "", pathname = "/enroll.html", ownPage = true } = {}) {
+  // `request` and `start` are what approve.js and enroll.js know their
+  // own page by. Another page (ownPage: false, the self-test page) has
+  // neither, only its own output element.
+  const elements = ownPage
+    ? {
+        "link-ok": makeElement(),
+        request: makeElement(),
+        start: makeElement(),
+        status: makeElement(),
+        ...(withLinkId ? { "link-id": makeElement() } : {}),
+      }
+    : { out: makeElement() };
   globalThis.document = {
     getElementById: (id) => elements[id] ?? null,
     createElement: makeElement,
@@ -189,6 +195,33 @@ export async function runDomTests() {
     assert(again.ensureResponseLabel() === null, "no wrap: null, no crash");
     uninstallDom();
   });
+
+  // The self-test page (test.html) imports both scripts for their
+  // exports. Neither may start there: main() would take the fragment out
+  // of the address, delete stored keys, and then fail on the first
+  // element the page does not have — an uncaught error in the console of
+  // the page that is opened to look for errors (passlane#202).
+  for (const script of ["approve.js", "enroll.js"]) {
+    await test(`dom: ${script} does not start on a page that is not its own`, async () => {
+      installDom({ ownPage: false, hash, pathname: "/test.html" });
+      const { location, history } = globalThis;
+      const rejections = [];
+      const onRejection = (reason) => rejections.push(reason);
+      process.on("unhandledRejection", onRejection);
+      try {
+        await import(`../js/${script}?dom=${Date.now()}-${Math.random()}`);
+        // main() is async: give a start that should not have happened
+        // the time to fail.
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      } finally {
+        process.off("unhandledRejection", onRejection);
+      }
+      assert(location.hash === hash, `the address was changed to '${location.hash}'`);
+      assert(history.replaced.length === 0, `replaced with: ${JSON.stringify(history.replaced)}`);
+      assert(rejections.length === 0, `uncaught: ${rejections.map(String).join("; ")}`);
+      uninstallDom();
+    });
+  }
 
   return { passed: results.filter((r) => r.ok).length, failed: results.filter((r) => !r.ok).length, results };
 }

@@ -243,5 +243,9 @@ async function main() {
   }
 }
 
-// Node (the test harness) has no DOM: run only in a browser context.
-if (typeof document !== "undefined") main();
+// Started on the enrollment page only, which is the page with the start
+// button. Node's test harness has no DOM, and the self-test page
+// (test.html) imports this module for its exports: there, main() would
+// take the fragment out of the address and delete stored keys on a page
+// that says it does neither.
+if (typeof document !== "undefined" && document.getElementById("start")) main();

@@ -518,4 +518,8 @@ async function main() {
 }
 
 // Node (the test harness) has no DOM: run only in a browser context.
-if (typeof document !== "undefined") main();
+// Started on the approval page only, which is the page with the request
+// section. Node's test harness and the self-test page (test.html) import
+// this module for its exports: there, main() would take the fragment out
+// of the address and then fail on the first element it does not find.
+if (typeof document !== "undefined" && document.getElementById("request")) main();
