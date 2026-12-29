@@ -138,7 +138,13 @@ Rules:
   above). Every `add` opens the vault **before** its fields (passlane#187): with the vault
   locked the first prompt is `Master password of vault '<name>':`, and a vault that does
   not open ends the command with no field asked. Then TOTP asks label → issuer → website
-  (optional, Enter skips) → secret → defaults-confirm, cards ask name → color →
+  (optional, Enter skips) → secret → defaults-confirm (`n` there asks `Enter number of
+  digits:` → `Enter period:` → algorithm; `edit -o` asks `Digits:` and `Period:` with the
+  entry's values as defaults. A digit count outside 1 to 10 stays at its prompt with
+  `A code cannot have <n> digits: it has 1 to 10. The usual number is 6.`, a period of 0
+  with `A period of 0 seconds gives no code: the period is 1 second or more. The usual
+  period is 30.`, an answer that is no number with `'<answer>' is not a period: …` /
+  `… is not a number of digits: …`), cards ask name → color →
   number → holder → month → year → cvv → address (a month outside 1 to 12 stays at its
   prompt with `The month is a number from 1 to 12.`, a year that is not four digits with
   `The year has four digits, such as 2030.`; inquire keeps that line on screen while the

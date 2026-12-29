@@ -503,11 +503,11 @@ pub fn read_totp_from_csv(file_path: &str) -> anyhow::Result<Vec<Totp>> {
                 "the algorithm '{algorithm}' is not one of SHA1, SHA256 and SHA512"
             )));
         }
-        let period = row.period.unwrap_or(30);
-        if period == 0 {
-            return Err(fail("the period is 0 seconds"));
-        }
-        let digits = row.digits.unwrap_or(6);
+        // The rule of the prompts of `add -o` and `edit -o`.
+        let period =
+            Totp::checked_period(row.period.unwrap_or(30)).map_err(|e| fail(&e.to_string()))?;
+        let digits =
+            Totp::checked_digits(row.digits.unwrap_or(6)).map_err(|e| fail(&e.to_string()))?;
         let issuer = row.issuer.as_deref().unwrap_or("").trim();
         let totp = Totp::new(
             None,
@@ -1154,25 +1154,38 @@ mod tests {
     fn test_totp_csv_import_refuses_a_row_that_gives_no_codes() {
         for (rows, expected) in [
             (
-                "ok:a,JBSWY3DPEHPK3PXP,SHA1,30\nbad:b,,SHA1,30\n",
+                "ok:a,JBSWY3DPEHPK3PXP,SHA1,30,\nbad:b,,SHA1,30,\n",
                 "row 3 (label 'bad:b'): the secret is empty",
             ),
             (
-                ",JBSWY3DPEHPK3PXP,SHA1,30\n",
+                ",JBSWY3DPEHPK3PXP,SHA1,30,\n",
                 "row 2 (label ''): the label is empty",
             ),
             (
-                "bad:b,JBSWY3DPEHPK3PXP,MD5,30\n",
+                "bad:b,JBSWY3DPEHPK3PXP,MD5,30,\n",
                 "the algorithm 'MD5' is not one of",
             ),
-            ("bad:b,JBSWY3DPEHPK3PXP,SHA1,0\n", "the period is 0 seconds"),
             (
-                "bad:b,not-base32!,SHA1,30\n",
+                "bad:b,JBSWY3DPEHPK3PXP,SHA1,0,\n",
+                "row 2 (label 'bad:b'): A period of 0 seconds gives no code: the period is 1 \
+                 second or more. The usual period is 30.",
+            ),
+            (
+                "bad:b,JBSWY3DPEHPK3PXP,SHA1,30,0\n",
+                "row 2 (label 'bad:b'): A code cannot have 0 digits: it has 1 to 10. The usual \
+                 number is 6.",
+            ),
+            (
+                "bad:b,JBSWY3DPEHPK3PXP,SHA1,30,11\n",
+                "row 2 (label 'bad:b'): A code cannot have 11 digits: it has 1 to 10.",
+            ),
+            (
+                "bad:b,not-base32!,SHA1,30,\n",
                 "row 2 (label 'bad:b'): no code can be generated",
             ),
-            ("bad:b,JBSWY3DPEHPK3PXP,SHA1,soon\n", "row 2: "),
+            ("bad:b,JBSWY3DPEHPK3PXP,SHA1,soon,\n", "row 2: "),
         ] {
-            let tmp = csv_file(&format!("label,secret,algorithm,period\n{rows}"));
+            let tmp = csv_file(&format!("label,secret,algorithm,period,digits\n{rows}"));
             let error = match read_totp_from_csv(tmp.path().to_str().unwrap()) {
                 Ok(totps) => panic!("{rows:?} imported {} entries", totps.len()),
                 Err(e) => e.to_string(),

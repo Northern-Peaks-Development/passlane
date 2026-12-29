@@ -66,7 +66,11 @@ A row must be an entry that the vault will list as that type:
   correct it with `edit -p` or in the file;
 - a note needs content (an entry with a title only is not listed as a
   note);
-- a one-time-password entry must give codes.
+- a one-time-password entry must give codes: a period of 1 second or
+  more and 1 to 10 digits (the rule of the `add -o` and `edit -o`
+  prompts; `row 2 (label 'bank:alice'): A period of 0 seconds gives no
+  code: the period is 1 second or more. The usual period is 30.`), one
+  of the three algorithms and a secret that is base32.
 
 A row whose cells are all empty is skipped; a card row with a value in
 any column is checked as a card.

@@ -8,7 +8,7 @@ use rustyline_derive::Helper;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use inquire::validator::Validation;
-use inquire::{Confirm, CustomType, Password, Select, Text};
+use inquire::{Confirm, Password, Select, Text};
 use passlane_core::vault::entities::{
     Address, Credential, Expiry, ExpiryEntryError, Note, PaymentCard,
     RESERVED_CUSTOM_ATTRIBUTE_KEYS, Totp, parse_tags,
@@ -165,13 +165,6 @@ pub fn ask_new_password(question: &str) -> Option<String> {
     Some(prompt.prompt().or_cancel())
 }
 
-pub fn ask_number(question: &str) -> u64 {
-    CustomType::<u64>::new(question)
-        .with_error_message("Please enter a valid number")
-        .prompt()
-        .or_cancel()
-}
-
 /// Ask for a payment card's expiry, the month and then the year, with
 /// the card's current values as the defaults when it is being edited.
 /// Each part is checked by `passlane-core` (`Expiry::entered_month`,
@@ -194,19 +187,38 @@ fn ask_card_expiry(current: Option<&Expiry>) -> Expiry {
 }
 
 /// One part of a card's expiry: asked until `parse` takes the answer.
-/// The validator keeps a refused answer at the prompt; the loop is what
-/// yields the value, so an unchecked answer is never used.
 fn ask_expiry_part(
     question: &str,
     current: Option<u32>,
     format: &str,
     parse: fn(&str) -> Result<u32, ExpiryEntryError>,
 ) -> u32 {
-    let default = current.map(|value| value.to_string());
+    ask_checked(
+        question,
+        current.map(|value| value.to_string()),
+        format,
+        parse,
+    )
+}
+
+/// A field with a rule of `passlane-core`: asked until `parse` takes the
+/// answer. The validator keeps a refused answer at the prompt with the
+/// reason under it; the loop is what yields the value, so an unchecked
+/// answer is never used (Enter on a default the rule refuses asks again).
+fn ask_checked<T, E>(
+    question: &str,
+    default: Option<String>,
+    format: &str,
+    parse: fn(&str) -> Result<T, E>,
+) -> T
+where
+    T: 'static,
+    E: std::fmt::Display + 'static,
+{
     loop {
         let mut prompt = Text::new(question)
             .with_help_message(format)
-            .with_validator(move |answer: &str| Ok(expiry_part_validation(parse(answer))));
+            .with_validator(move |answer: &str| Ok(checked_validation(parse(answer))));
         if let Some(default) = &default {
             prompt = prompt.with_default(default);
         }
@@ -217,13 +229,36 @@ fn ask_expiry_part(
     }
 }
 
-/// A checked part of an expiry as inquire's validation: the reason is
-/// the line shown under the prompt.
-fn expiry_part_validation(parsed: Result<u32, ExpiryEntryError>) -> Validation {
+/// A checked answer as inquire's validation: the reason is the line
+/// shown under the prompt.
+fn checked_validation<T, E: std::fmt::Display>(parsed: Result<T, E>) -> Validation {
     match parsed {
         Ok(_) => Validation::Valid,
         Err(reason) => Validation::Invalid(reason.to_string().into()),
     }
+}
+
+/// The digit count of a one-time-password entry's codes, with the
+/// entry's current count as the default when it is being edited. The
+/// rule is `Totp::entered_digits` of `passlane-core`.
+fn ask_totp_digits(question: &str, current: Option<u32>) -> u32 {
+    ask_checked(
+        question,
+        current.map(|digits| digits.to_string()),
+        Totp::DIGITS_FORMAT,
+        Totp::entered_digits,
+    )
+}
+
+/// The period of a one-time-password entry, in seconds; the rule is
+/// `Totp::entered_period`.
+fn ask_totp_period(question: &str, current: Option<u64>) -> u64 {
+    ask_checked(
+        question,
+        current.map(|period| period.to_string()),
+        Totp::PERIOD_FORMAT,
+        Totp::entered_period,
+    )
 }
 
 pub fn ask_credentials(password: &str) -> Credential {
@@ -499,12 +534,10 @@ pub(crate) fn ask_modified_totp<'a>(the_match: &'a Totp) -> Totp {
     let label = ask_with_initial("Enter label", Some(the_match.label()), None);
     let issuer = ask_with_initial("Enter issuer", Some(the_match.issuer()), None);
     let secret = ask_with_initial("Secret", Some(the_match.secret()), None);
-    let digits = ask_with_initial("Digits", Some(&the_match.digits().to_string()), None)
-        .parse::<u32>()
-        .unwrap();
-    let period = ask_with_initial("Period", Some(&the_match.period().to_string()), None)
-        .parse::<u64>()
-        .unwrap();
+    // An entry that was saved with a count or a period the rule refuses
+    // shows it as the default, and Enter on it asks again.
+    let digits = ask_totp_digits("Digits:", Some(the_match.digits()));
+    let period = ask_totp_period("Period:", Some(the_match.period()));
     let algorithm = ask_with_initial("Algorithm", Some(the_match.algorithm()), None);
     let website = ask_with_initial_optional(
         "Enter website (optional):",
@@ -520,7 +553,7 @@ pub(crate) fn ask_modified_totp<'a>(the_match: &'a Totp) -> Totp {
         &issuer,
         &secret,
         &algorithm,
-        period as u64,
+        period,
         digits,
         None,
     )
@@ -809,26 +842,19 @@ pub(crate) fn ask_totp_info() -> Totp {
     );
 
     if proceed.to_lowercase() == "n" || proceed.to_lowercase() == "no" {
-        let digits = ask_number("Enter number of digits:");
-        let period = ask_number("Enter period:");
+        let digits = ask_totp_digits("Enter number of digits:", None);
+        let period = ask_totp_period("Enter period:", None);
         let algorithm = ask_algorithm();
 
         Totp::new(
             None,
-            &format_totp_url(
-                &label,
-                &secret,
-                &issuer,
-                period as u64,
-                &algorithm,
-                digits as u32,
-            ),
+            &format_totp_url(&label, &secret, &issuer, period, &algorithm, digits),
             &label,
             &issuer,
             &secret,
             &algorithm,
-            period as u64,
-            digits as u32,
+            period,
+            digits,
             None,
         )
         .with_website(website.as_deref())
@@ -1169,7 +1195,7 @@ mod tests {
     fn a_refused_expiry_part_is_the_line_shown_under_the_prompt() {
         use inquire::validator::ErrorMessage;
 
-        let shown = |parsed| match expiry_part_validation(parsed) {
+        let shown = |parsed| match checked_validation(parsed) {
             Validation::Valid => None,
             Validation::Invalid(ErrorMessage::Custom(message)) => Some(message),
             other => panic!("unexpected validation {other:?}"),
@@ -1190,6 +1216,52 @@ mod tests {
                 "{year:?}"
             );
         }
+    }
+
+    /// The lines `add -o` and `edit -o` show under a refused digit count
+    /// or period name the value and what is allowed; an answer the rule
+    /// takes shows nothing.
+    #[test]
+    fn a_refused_totp_period_or_digit_count_is_shown_with_the_value_and_the_range() {
+        fn shown<T>(
+            parsed: Result<T, passlane_core::vault::entities::TotpEntryError>,
+        ) -> Option<String> {
+            match checked_validation(parsed) {
+                Validation::Valid => None,
+                Validation::Invalid(inquire::validator::ErrorMessage::Custom(message)) => {
+                    Some(message)
+                }
+                other => panic!("unexpected validation {other:?}"),
+            }
+        }
+        for answer in ["1", "6", "10", " 8 "] {
+            assert_eq!(shown(Totp::entered_digits(answer)), None, "{answer:?}");
+        }
+        for answer in ["1", "30", "60"] {
+            assert_eq!(shown(Totp::entered_period(answer)), None, "{answer:?}");
+        }
+        assert_eq!(
+            shown(Totp::entered_digits("11")).as_deref(),
+            Some("A code cannot have 11 digits: it has 1 to 10. The usual number is 6.")
+        );
+        assert_eq!(
+            shown(Totp::entered_digits("0")).as_deref(),
+            Some("A code cannot have 0 digits: it has 1 to 10. The usual number is 6.")
+        );
+        assert_eq!(
+            shown(Totp::entered_period("0")).as_deref(),
+            Some(
+                "A period of 0 seconds gives no code: the period is 1 second or more. \
+                 The usual period is 30."
+            )
+        );
+        assert_eq!(
+            shown(Totp::entered_period("soon")).as_deref(),
+            Some(
+                "'soon' is not a period: it is a whole number of seconds, 1 or more. \
+                 The usual period is 30."
+            )
+        );
     }
 
     #[test]
