@@ -110,7 +110,7 @@ src/                     # The passlane CLI package
 │   ├── import.rs       # Import from CSV
 │   ├── init.rs         # First-time setup (creates the first vault)
 │   ├── lock.rs         # Lock vaults (remove from keychain)
-│   ├── saving.rs       # The save of add and edit: retry a failed save, reopen a vault that changed
+│   ├── saving.rs       # The save of add, edit and delete: retry a failed save, reopen a vault that changed
 │   ├── show.rs         # Display entries
 │   ├── unlock.rs       # Unlock vaults (store in keychain)
 │   └── vault.rs        # Manage vaults: list/add/use/remove/rename/info
@@ -164,8 +164,8 @@ Never match keepass-ng's `ChallengeResponseKey` in `passlane-core` without a wil
 A save replaces the whole vault file, so `KeepassVault` (passlane#190) replaces it only while it still holds what was read: it keeps a SHA-256 digest of the bytes it was opened from (or last wrote) and compares the file with it before the factor is challenged and again immediately before the rename, with the vault's lock file held (`.<file name>.lock` next to the vault; `std::fs::File::try_lock`, no dependency). A file that changed gives the error `is_changed_elsewhere` recognises, and nothing is written; a file that cannot be read fails the save too. Never write a vault file around `KeepassVault` (a copy, a rename over it) while a handle is open, and in tests give each writer its own handle: the second handle's save is refused until it calls `reload`.
 
 - The keyfile is read once, at the open or the creation, and kept as bytes: no save reads its path again, so only `change_master_password` and `update_challenge_factor` change the composite key. A test that needs a failing save uses an `External` factor that can be switched off, not a keyfile that is moved away.
-- A failed save leaves the vault in memory as its file is for added and edited entries (`save_*` take the new entries out again, `update_*` put the entry back), so the call can be repeated. A failed delete does not; its caller ends or reloads.
-- In the CLI, `actions/saving.rs` (`save_with`) is the save of a command that asked for something first: it retries a failed save (`Try to save again?`) and, on a changed vault, calls `Vault::reload` and makes the change to what the file holds now. `add` and `edit` use it; every other command ends with core's message.
+- A failed save leaves the vault in memory as its file is (`save_*` take the new entries out again, `update_*` put the entry back, `delete_*` and `delete_entries` put the whole database back as it was copied before the first removal: passlane#195), so the call can be repeated.
+- In the CLI, `actions/saving.rs` (`save_with`) is the save of a command that asked for something first: it retries a failed save (`Try to save again?`) and, on a changed vault, calls `Vault::reload` and makes the change to what the file holds now. `add`, `edit` and `delete` use it (`delete` deletes from the reopened vault only while every listed entry is still what was listed); every other command ends with core's message.
 
 ### Configuration Files
 

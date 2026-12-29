@@ -1002,8 +1002,12 @@ at any time.
 A save writes the whole vault file. Passlane never replaces a file that changed since the command opened
 it: before it saves, it compares the file with what it read, and when another passlane command, another
 KeePass client or a file sync wrote the file in between, nothing is saved and the other change stays.
-`add` and `edit` then open the vault again and save what you typed to what it holds now. Every other
-command (`delete`, `csv`, `passwd`, `hwkey add`, ...) ends with a message that says so: run it again.
+`add` and `edit` then open the vault again and save what you typed to what it holds now. `delete` opens
+it again too and deletes the entries you chose, unless one of them was itself changed or deleted in
+between: then nothing is deleted, and you run it again to see the entry as it is now. After a save that
+failed for another reason (a hardware key that was not touched, a refused approval), `delete` asks
+`Try to save again?` like `add` and `edit`; nothing is deleted until a save goes through. Every other
+command (`csv`, `passwd`, `hwkey add`, ...) ends with a message that says so: run it again.
 
 Passlane's own commands also take a lock file next to the vault for the last step of a save
 (`.<vault file name>.lock`, empty, and left in place), so two of them cannot both pass the comparison and

@@ -1,6 +1,6 @@
-//! The save of a command that asked for something first (`add`, `edit`):
-//! what was typed is kept until it is saved or given up (passlane#187,
-//! passlane#190).
+//! The save of a command that asked for something first (`add`, `edit`,
+//! `delete`): what was typed or chosen is kept until it is saved or given
+//! up (passlane#187, passlane#190, passlane#195).
 
 use crate::actions::at_a_terminal;
 use crate::ui;
@@ -84,8 +84,18 @@ pub(crate) fn retry_decision(
     }
 }
 
-/// [`retry_decision`] at the real terminal.
+/// [`retry_decision`] at the real terminal, for a save of something that
+/// was typed.
 pub(crate) fn ask_to_save_again(error: Error, not_saved: &str) -> Result<(), Error> {
+    ask_to_save_again_with(error, not_saved, ui::input::ask_save_again)
+}
+
+/// [`retry_decision`] at the real terminal, with the question `ask`.
+pub(crate) fn ask_to_save_again_with(
+    error: Error,
+    not_saved: &str,
+    ask: fn() -> bool,
+) -> Result<(), Error> {
     retry_decision(
         at_a_terminal(),
         error,
@@ -94,7 +104,7 @@ pub(crate) fn ask_to_save_again(error: Error, not_saved: &str) -> Result<(), Err
         // Esc or Ctrl+C at the question ends the command as at any
         // prompt (`Cancelled.`, and exit code 130 for Ctrl+C), with the
         // line that says nothing was saved under it.
-        || ui::cancel::noting(not_saved, ui::input::ask_save_again),
+        || ui::cancel::noting(not_saved, ask),
     )
 }
 

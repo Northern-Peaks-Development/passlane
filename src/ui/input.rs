@@ -659,6 +659,19 @@ pub fn ask_save_again() -> bool {
         .or_cancel()
 }
 
+/// The question after the save of a delete failed, once its error was
+/// shown: the entries are still in the vault. Yes is the default.
+pub fn ask_save_delete_again() -> bool {
+    Confirm::new("Try to save again?")
+        .with_default(true)
+        .with_help_message(
+            "Nothing is deleted until the save goes through. Connect the hardware key or \
+             have your phone at hand first.",
+        )
+        .prompt()
+        .or_cancel()
+}
+
 /// The question of an edit whose entry was changed by another writer
 /// while it was edited: the prompts showed the older version. No is the
 /// default.

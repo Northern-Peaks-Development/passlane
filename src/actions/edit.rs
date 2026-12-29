@@ -7,20 +7,18 @@ use crate::ui::output::{
     show_credentials_table, show_notes_table, show_payment_cards_table, show_totp_table,
 };
 use crate::{ItemType, MatchHandlerTemplate, UnlockingAction, handle_matches, ui};
-use passlane_core::vault::entities::{AGENT_ATTRIBUTE, Credential, Error, Note, PaymentCard, Totp};
+use passlane_core::vault::entities::{
+    AGENT_ATTRIBUTE, AgentPolicy, Credential, Error, Note, PaymentCard, Totp,
+};
 use passlane_core::vault::vault_trait::Vault;
+use uuid::Uuid;
 
 /// The edit prompts pre-fill the entry's current values — including secret
 /// fields such as the TOTP secret, card number and note content — so an
 /// edit reveals the entry just like `show` does, and the agent policy
 /// applies the same way: `ask` entries prompt for approval, and without an
 /// interactive terminal restricted entries are refused outright.
-fn gate_edit(
-    policy: passlane_core::vault::entities::AgentPolicy,
-    entry_id: &str,
-    entry: &str,
-    field: &str,
-) -> Result<(), Error> {
+fn gate_edit(policy: AgentPolicy, entry_id: &str, entry: &str, field: &str) -> Result<(), Error> {
     agent::enforce_reveal(
         policy,
         RevealContext::for_reveal(false),
@@ -31,8 +29,15 @@ fn gate_edit(
 }
 
 /// An entry `edit` changes: how it is found again in a vault that was
-/// opened a second time, and how its edit is saved.
-trait Editable: Clone + serde::Serialize {
+/// opened a second time, and how its edit is saved. `delete` finds its
+/// entries again the same way (passlane#195).
+pub(crate) trait Editable: Clone + serde::Serialize {
+    /// The entry's id.
+    fn entry_id(&self) -> Uuid;
+    /// The entry's agent policy, as it was read from the vault. An edit
+    /// does not write it and [`same`] leaves it out; `delete` compares
+    /// it.
+    fn policy(&self) -> AgentPolicy;
     /// The entry with this entry's id, as `vault` holds it now.
     fn stored(&self, vault: &dyn Vault) -> Option<Self>;
     /// Save this entry over the one with its id.
@@ -53,6 +58,14 @@ trait Editable: Clone + serde::Serialize {
 }
 
 impl Editable for Credential {
+    fn policy(&self) -> AgentPolicy {
+        self.agent_policy()
+    }
+
+    fn entry_id(&self) -> Uuid {
+        *self.uuid()
+    }
+
     fn stored(&self, vault: &dyn Vault) -> Option<Self> {
         let mut all = vault.grep(None);
         let index = all.iter().position(|c| c.uuid() == self.uuid())?;
@@ -97,6 +110,14 @@ impl Editable for Credential {
 }
 
 impl Editable for PaymentCard {
+    fn policy(&self) -> AgentPolicy {
+        self.agent_policy()
+    }
+
+    fn entry_id(&self) -> Uuid {
+        *self.id()
+    }
+
     fn stored(&self, vault: &dyn Vault) -> Option<Self> {
         let mut all = vault.find_payments();
         let index = all.iter().position(|c| c.id() == self.id())?;
@@ -113,6 +134,14 @@ impl Editable for PaymentCard {
 }
 
 impl Editable for Note {
+    fn policy(&self) -> AgentPolicy {
+        self.agent_policy()
+    }
+
+    fn entry_id(&self) -> Uuid {
+        self.id()
+    }
+
     fn stored(&self, vault: &dyn Vault) -> Option<Self> {
         let mut all = vault.find_notes();
         let index = all.iter().position(|n| n.id() == self.id())?;
@@ -129,6 +158,14 @@ impl Editable for Note {
 }
 
 impl Editable for Totp {
+    fn policy(&self) -> AgentPolicy {
+        self.agent_policy()
+    }
+
+    fn entry_id(&self) -> Uuid {
+        *self.id()
+    }
+
     fn stored(&self, vault: &dyn Vault) -> Option<Self> {
         let mut all = vault.find_totp(None);
         let index = all.iter().position(|t| t.id() == self.id())?;
@@ -173,7 +210,7 @@ struct EditSources<'a> {
 /// (an entry that has none in the file is read with the time of the
 /// read) and the agent policy, which an edit does not write: it stays
 /// as the file has it.
-fn same<T: Editable>(a: &T, b: &T) -> bool {
+pub(crate) fn same<T: Editable>(a: &T, b: &T) -> bool {
     let fields = |entry: &T| {
         let mut value = serde_json::to_value(entry).ok()?;
         value.as_object_mut()?.remove("last_modified");
