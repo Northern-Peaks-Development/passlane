@@ -139,7 +139,11 @@ Rules:
   locked the first prompt is `Master password of vault '<name>':`, and a vault that does
   not open ends the command with no field asked. Then TOTP asks label → issuer → website
   (optional, Enter skips) → secret → defaults-confirm, cards ask name → color →
-  number → holder → month → year → cvv → address, and a credential asks `Enter password
+  number → holder → month → year → cvv → address (a month outside 1 to 12 stays at its
+  prompt with `The month is a number from 1 to 12.`, a year that is not four digits with
+  `The year has four digits, such as 2030.`; inquire keeps that line on screen while the
+  answer is edited, so `expect` it once and check a second refusal by the next prompt
+  not coming; erase an answer with `\x7f` per character), and a credential asks `Enter password
   to save` → title → URL → username → note → `Configure advanced fields` (y/N).
 - **A save that fails after the fields:** the error, then `Try to save again? (Y/n)`.
   To get there at a pty, move the vault's file away once the vault is open (expect's
@@ -261,6 +265,7 @@ terminal. At a terminal, on the command line (the REPL lines are `import cards <
 | `csv -n <notes file>` twice | `Imported 2 entries`, then `2 rows are already in the vault (same title and content) and were skipped. …` |
 | `csv -n -d <notes file>` | `Imported 2 entries` |
 | `csv -p <a row with expiry 'soon'>` | `row 3 (card '…'): the expiry 'soon' is not MM/YYYY`, exit 1, no master-password prompt |
+| `csv -p <a row with expiry '13/2031' or '12/30'>` | the same line with that expiry: the month is 1 to 12 and the year four digits, as at the `add -p` prompts |
 | `csv -n <a row without content>` | `row 3 (note '…'): the note is empty`, exit 1, no master-password prompt |
 | `csv -p <a notes file>` | ``row 2: CSV deserialize error: … missing field `name` `` |
 | `csv -p -n <file>` | clap's `the argument '--payments' cannot be used with '--notes'`, exit 2 |

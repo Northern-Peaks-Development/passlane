@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
 use std::path::Path;
 use std::path::PathBuf;
-use std::str::FromStr;
 use uuid::Uuid;
 
 /// `Error` lives in passlane-core, so the orphan rule forbids a `From`
@@ -577,7 +576,8 @@ fn imported_address(row: &CsvCardImportRow) -> Result<Option<Address>, String> {
 /// the one-line `billing_address` of an earlier export). Every row must be
 /// a card the vault lists: one without a number or without an expiry it
 /// can read would be saved and never shown as a card. The month is 1 to
-/// 12. Such a row ends the
+/// 12 and the year has four digits (`Expiry::entered`, the rule of the
+/// `add -p` prompts). Such a row ends the
 /// import with an error that names its row number, and nothing is
 /// returned: a file is imported whole or not at all.
 pub fn read_payment_cards_from_csv(file_path: &str) -> anyhow::Result<Vec<PaymentCard>> {
@@ -594,16 +594,14 @@ pub fn read_payment_cards_from_csv(file_path: &str) -> anyhow::Result<Vec<Paymen
         let fail =
             |reason: &str| anyhow::anyhow!("row {row_number} (card '{}'): {reason}", row.name);
         // The vault reads any two numbers as an expiry; a month that is
-        // no month is a mistake in the file, and is refused here.
-        let expiry = Expiry::from_str(row.expiry.trim())
-            .ok()
-            .filter(|expiry| (1..=12).contains(&expiry.month))
-            .ok_or_else(|| {
-                fail(&format!(
-                    "the expiry '{}' is not MM/YYYY",
-                    row.expiry.trim()
-                ))
-            })?;
+        // no month or a year of two digits is a mistake in the file, and
+        // is refused here by the rule of the `add -p` prompts.
+        let expiry = Expiry::entered(&row.expiry).map_err(|_| {
+            fail(&format!(
+                "the expiry '{}' is not MM/YYYY",
+                row.expiry.trim()
+            ))
+        })?;
         let address = imported_address(&row).map_err(|reason| fail(&reason))?;
         let card = PaymentCard::new(
             None,
@@ -1325,6 +1323,15 @@ mod tests {
             (
                 "Bad,4111111111111111,0/2031,\n",
                 "row 2 (card 'Bad'): the expiry '0/2031' is not MM/YYYY",
+            ),
+            // A year is four digits, as at the prompts of `add -p`.
+            (
+                "Bad,4111111111111111,4/31,\n",
+                "row 2 (card 'Bad'): the expiry '4/31' is not MM/YYYY",
+            ),
+            (
+                "Bad,4111111111111111,4/20311,\n",
+                "row 2 (card 'Bad'): the expiry '4/20311' is not MM/YYYY",
             ),
             // Only an optional cell has a value: not an empty row.
             (

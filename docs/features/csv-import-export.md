@@ -59,7 +59,11 @@ row 3 (card 'Broken'): the expiry 'soon' is not MM/YYYY
 A row must be an entry that the vault will list as that type:
 
 - a card needs a number and an expiry as `MM/YYYY`, with a month from 1
-  to 12;
+  to 12 and a year of four digits (`4/2031` and `04/2031` are both
+  read; `4/31` is refused). It is the rule of the `add -p` and
+  `edit -p` prompts. A card that an earlier version saved with another
+  month or year still exports, and its row is the one the import names:
+  correct it with `edit -p` or in the file;
 - a note needs content (an entry with a title only is not listed as a
   note);
 - a one-time-password entry must give codes.

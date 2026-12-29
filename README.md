@@ -735,7 +735,7 @@ the import with its row number, and nothing is imported.
 
 Payment cards and secure notes are imported with `passlane csv -p <path_to_csv_file>` and
 `passlane csv -n <path_to_csv_file>`, from the files `passlane export -p` and `passlane export -n`
-write. A cards file has the columns `name`, `number` and `expiry` (`MM/YYYY`), and optionally
+write. A cards file has the columns `name`, `number` and `expiry` (`MM/YYYY`: a month from 1 to 12 and a four-digit year, as `add -p` asks for them), and optionally
 `name_on_card`, `cvv`, `color` and the billing address (`billing_street`, `billing_zip`,
 `billing_city`, `billing_state`, `billing_country`); a notes file has `title` and `note`. As for
 one time passwords, a row that cannot be imported ends the import with its row number, and nothing

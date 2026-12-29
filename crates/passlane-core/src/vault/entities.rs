@@ -626,6 +626,88 @@ impl Display for Expiry {
     }
 }
 
+/// Why an expiry that somebody enters is refused. The messages are the
+/// lines the prompts show under a refused answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpiryEntryError {
+    /// Not two parts with one `/` between them.
+    Format,
+    /// The month is not a number from 1 to 12.
+    Month,
+    /// The year is not four digits.
+    Year,
+}
+
+impl fmt::Display for ExpiryEntryError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            ExpiryEntryError::Format => "The expiry is MM/YYYY, such as 04/2030.",
+            ExpiryEntryError::Month => "The month is a number from 1 to 12.",
+            ExpiryEntryError::Year => "The year has four digits, such as 2030.",
+        })
+    }
+}
+
+impl std::error::Error for ExpiryEntryError {}
+
+impl Expiry {
+    /// The format of a month, as the help line of a prompt.
+    pub const MONTH_FORMAT: &'static str = "A number from 1 to 12";
+    /// The format of a year, as the help line of a prompt.
+    pub const YEAR_FORMAT: &'static str = "Four digits, such as 2030";
+
+    /// The month of an expiry that is being entered: one or two digits
+    /// that give a number from 1 to 12 (`4` and `04` are both April).
+    /// Spaces around the answer are ignored.
+    pub fn entered_month(answer: &str) -> Result<u32, ExpiryEntryError> {
+        let digits = answer.trim();
+        if !(1..=2).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ExpiryEntryError::Month);
+        }
+        digits
+            .parse::<u32>()
+            .ok()
+            .filter(|month| (1..=12).contains(month))
+            .ok_or(ExpiryEntryError::Month)
+    }
+
+    /// The year of an expiry that is being entered: exactly four digits,
+    /// the first of them not 0. Spaces around the answer are ignored.
+    pub fn entered_year(answer: &str) -> Result<u32, ExpiryEntryError> {
+        let digits = answer.trim();
+        if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ExpiryEntryError::Year);
+        }
+        digits
+            .parse::<u32>()
+            .ok()
+            .filter(|year| *year >= 1000)
+            .ok_or(ExpiryEntryError::Year)
+    }
+
+    /// An expiry that is being entered as `MM/YYYY`: by the prompts of
+    /// `add -p` and `edit -p` (a part at a time, with [`Self::entered_month`]
+    /// and [`Self::entered_year`]) and by the rows of a CSV import. This is
+    /// the one rule for a new expiry.
+    ///
+    /// Reading a vault does not use it: [`Expiry::from_str`] takes any two
+    /// numbers, so a card that was saved with another month or year still
+    /// opens, lists and exports.
+    pub fn entered(text: &str) -> Result<Expiry, ExpiryEntryError> {
+        let (month, year) = text
+            .trim()
+            .split_once('/')
+            .ok_or(ExpiryEntryError::Format)?;
+        if year.contains('/') {
+            return Err(ExpiryEntryError::Format);
+        }
+        Ok(Expiry {
+            month: Self::entered_month(month)?,
+            year: Self::entered_year(year)?,
+        })
+    }
+}
+
 #[derive(Debug)]
 pub enum ExpiryParseError {
     InvalidFormat,
@@ -649,6 +731,9 @@ impl From<ParseIntError> for ExpiryParseError {
     }
 }
 
+/// The tolerant reading, for what a vault already holds: any two numbers
+/// with a `/` between them. What somebody enters goes through
+/// [`Expiry::entered`].
 impl FromStr for Expiry {
     type Err = ExpiryParseError;
 
@@ -839,6 +924,90 @@ impl FromStr for Address {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rule for an expiry that is entered (passlane#189): a month
+    /// from 1 to 12 and a year of four digits.
+    #[test]
+    fn an_entered_expiry_has_a_month_from_1_to_12_and_a_four_digit_year() {
+        for (text, month, year) in [
+            ("4/2031", 4, 2031),
+            ("04/2031", 4, 2031),
+            ("1/1000", 1, 1000),
+            ("12/9999", 12, 9999),
+            (" 12/2027 ", 12, 2027),
+        ] {
+            let expiry = Expiry::entered(text).unwrap_or_else(|e| panic!("{text:?}: {e}"));
+            assert_eq!((expiry.month, expiry.year), (month, year), "{text:?}");
+        }
+        for (text, reason) in [
+            ("0/2031", ExpiryEntryError::Month),
+            ("00/2031", ExpiryEntryError::Month),
+            ("13/2031", ExpiryEntryError::Month),
+            ("004/2031", ExpiryEntryError::Month),
+            ("+4/2031", ExpiryEntryError::Month),
+            ("-1/2031", ExpiryEntryError::Month),
+            ("/2031", ExpiryEntryError::Month),
+            ("apr/2031", ExpiryEntryError::Month),
+            ("4/31", ExpiryEntryError::Year),
+            ("4/203", ExpiryEntryError::Year),
+            ("4/20311", ExpiryEntryError::Year),
+            ("4/0031", ExpiryEntryError::Year),
+            ("4/+203", ExpiryEntryError::Year),
+            ("4/", ExpiryEntryError::Year),
+            ("4/2o31", ExpiryEntryError::Year),
+            ("", ExpiryEntryError::Format),
+            ("soon", ExpiryEntryError::Format),
+            ("2031-04", ExpiryEntryError::Format),
+            ("4/2031/1", ExpiryEntryError::Format),
+        ] {
+            assert_eq!(Expiry::entered(text).err(), Some(reason), "{text:?}");
+        }
+    }
+
+    /// The prompts ask for the parts one at a time, with the same rule.
+    #[test]
+    fn the_parts_of_an_entered_expiry_are_checked_alone() {
+        assert_eq!(Expiry::entered_month("4"), Ok(4));
+        assert_eq!(Expiry::entered_month(" 09 "), Ok(9));
+        assert_eq!(Expiry::entered_month("12"), Ok(12));
+        for month in ["0", "13", "", " ", "1.5", "１２", "4/2031"] {
+            assert_eq!(
+                Expiry::entered_month(month),
+                Err(ExpiryEntryError::Month),
+                "{month:?}"
+            );
+        }
+        assert_eq!(Expiry::entered_year(" 2030 "), Ok(2030));
+        for year in ["30", "0999", "20301", "", "２０３０", "20 30"] {
+            assert_eq!(
+                Expiry::entered_year(year),
+                Err(ExpiryEntryError::Year),
+                "{year:?}"
+            );
+        }
+        assert_eq!(
+            ExpiryEntryError::Month.to_string(),
+            "The month is a number from 1 to 12."
+        );
+        assert_eq!(
+            ExpiryEntryError::Year.to_string(),
+            "The year has four digits, such as 2030."
+        );
+        assert_eq!(
+            ExpiryEntryError::Format.to_string(),
+            "The expiry is MM/YYYY, such as 04/2030."
+        );
+    }
+
+    /// Reading stays tolerant: what a vault already holds is not refused.
+    #[test]
+    fn an_expiry_read_from_a_vault_is_any_two_numbers() {
+        for (text, month, year) in [("13/2031", 13, 2031), ("0/30", 0, 30), ("12/30", 12, 30)] {
+            let expiry = Expiry::from_str(text).unwrap_or_else(|e| panic!("{text:?}: {e}"));
+            assert_eq!((expiry.month, expiry.year), (month, year), "{text:?}");
+            assert!(Expiry::entered(text).is_err(), "{text:?}");
+        }
+    }
 
     fn make_card(number: &str) -> PaymentCard {
         PaymentCard::new(
