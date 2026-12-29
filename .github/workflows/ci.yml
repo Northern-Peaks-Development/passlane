@@ -71,6 +71,27 @@ jobs:
       - uses: actions/checkout@v4
       - run: tests/linux-keychain/run.sh
 
+  page:
+    # The approval page (page/): its node suite, and then every page in
+    # headless Chrome from the local server, which sends the response
+    # headers of page/headers.json. The browser run fails on an uncaught
+    # error, a console error or anything the content policy refuses, and
+    # on a self-test (test.html) that does not pass (passlane#202). It
+    # runs when the other jobs do: every pull request, every push to
+    # master.
+    # Nothing is installed: the suite has no dependencies, and Chrome is
+    # part of the runner image.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node tests/run.mjs
+        working-directory: page
+      - run: node tests/browser.mjs
+        working-directory: page
+
   ios:
     # The no-USB configuration must build for iOS, where libusb does not
     # exist: the vault still opens with password, keyfile and virtual keys.

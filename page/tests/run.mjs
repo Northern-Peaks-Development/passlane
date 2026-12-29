@@ -333,6 +333,112 @@ if (process.argv.includes("--write-fixture")) {
     }
   });
 
+  // The browser run (tests/browser.mjs) needs a browser; what it makes
+  // of the browser's reports does not, and is checked here.
+  const browser = await import(join(here, "browser.mjs"));
+  pureTest("the browser run: uncaught errors, console errors and refusals are problems", () => {
+    const kinds = (events) => browser.problemsOf(events).map((p) => p.kind).join(",");
+    assertEq(kinds([]), "", "a quiet page");
+    const thrown = {
+      method: "Runtime.exceptionThrown",
+      params: { exceptionDetails: { text: "Uncaught (in promise)", exception: { description: "TypeError: x\n    at main" } } },
+    };
+    assertEq(kinds([thrown]), "uncaught", "an unhandled rejection");
+    assertEq(browser.problemsOf([thrown])[0].text.includes("TypeError: x"), true, "with the error's text");
+    const logged = (type) => ({
+      method: "Runtime.consoleAPICalled",
+      params: { type, args: [{ value: "a" }, { description: "Error: b" }] },
+    });
+    assertEq(kinds([logged("log"), logged("warning"), logged("info")]), "", "other console levels pass");
+    assertEq(kinds([logged("error"), logged("assert")]), "console,console", "console.error and console.assert");
+    assertEq(browser.problemsOf([logged("error")])[0].text, "console.error: a Error: b", "every argument");
+    const entry = (level, text) => ({ method: "Log.entryAdded", params: { entry: { level, text, url: "http://h/p.html" } } });
+    assertEq(kinds([entry("warning", "slow"), entry("verbose", "x")]), "", "the browser's own warnings pass");
+    assertEq(kinds([entry("error", "Failed to load resource: 404")]), "console", "a file that did not load");
+    const refusal = entry("error", "Executing inline script violates the following Content Security Policy directive");
+    const issue = (isReportOnly) => ({
+      method: "Audits.issueAdded",
+      params: {
+        issue: {
+          code: "ContentSecurityPolicyIssue",
+          details: { contentSecurityPolicyIssueDetails: { violatedDirective: "script-src-elem", isReportOnly } },
+        },
+      },
+    });
+    assertEq(kinds([refusal]), "refused", "a refusal in the console");
+    assertEq(kinds([issue(false)]), "refused", "a refusal reported as an issue only");
+    assertEq(kinds([refusal, issue(false)]), "refused", "the same refusal reported both ways, once");
+    assertEq(kinds([issue(true)]), "", "a policy that only reports refused nothing");
+    assertEq(
+      kinds([{ method: "Audits.issueAdded", params: { issue: { code: "CookieIssue", details: {} } } }]),
+      "",
+      "other issues",
+    );
+  });
+
+  pureTest("the browser run: the self-test is done at its summary line", () => {
+    assertEq(browser.selfTestSummary("running…"), null, "still running");
+    assertEq(browser.selfTestSummary(undefined), null, "no output element");
+    assertEq(browser.selfTestSummary("ok   12 passed, 3 failed and more\nok   x"), null, "a test's name is no summary");
+    assertEq(JSON.stringify(browser.selfTestSummary("ok   a\n\n51 passed, 0 failed")), '{"passed":51,"failed":0}', "all passed");
+    assertEq(JSON.stringify(browser.selfTestSummary("FAIL a\n\n50 passed, 1 failed")), '{"passed":50,"failed":1}', "one failed");
+  });
+
+  pureTest("the browser run: $CHROME first, then the PATH, then /Applications", () => {
+    const have = (...paths) => (path) => paths.includes(path);
+    const sep = process.platform === "win32" ? ";" : ":";
+    assertEq(browser.findChrome({ CHROME: "/x/chrome", PATH: "/usr/bin" }, have("/usr/bin/chromium")), "/x/chrome", "$CHROME");
+    assertEq(
+      browser.findChrome({ PATH: ["/a", "/usr/bin"].join(sep) }, have(join("/usr/bin", "chromium"))),
+      join("/usr/bin", "chromium"),
+      "on the PATH",
+    );
+    const app = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+    assertEq(browser.findChrome({ PATH: "/a" }, have(app)), app, "the macOS application");
+    assertEq(browser.findChrome({}, have()), null, "none");
+  });
+
+  // The canary pages prove in every browser run that a refusal and an
+  // uncaught error are seen. They are served under the same headers as
+  // the site, and are not part of it.
+  const { handler: siteHandler, responseHeaders } = await import(join(here, "serve.mjs"));
+  const answer = (handle, url) => {
+    const out = { status: 0, headers: {}, body: "" };
+    handle(
+      { url, method: "GET" },
+      {
+        writeHead(status, headers) {
+          out.status = status;
+          out.headers = headers;
+        },
+        end(body) {
+          out.body = String(body ?? "");
+        },
+      },
+    );
+    return out;
+  };
+  pureTest("the browser run: the canary pages carry the site's headers and are no part of the site", () => {
+    const policy = responseHeaders()["Content-Security-Policy"];
+    assertEq(browser.CANARIES.map((c) => c.expect).sort().join(","), "refused,uncaught", "one canary of each kind");
+    for (const canary of browser.CANARIES) {
+      const served = answer(browser.handlerWithCanaries, `/${canary.path}`);
+      assertEq(served.status, 200, canary.path);
+      assertEq(served.headers["Content-Security-Policy"], policy, `${canary.path}: the content policy`);
+      assertEq(served.body, canary.body, `${canary.path}: its body`);
+      assertEq(answer(siteHandler, `/${canary.path}`).status, 404, `${canary.path}: not served by serve.mjs`);
+      assertEq(existsSync(join(page, canary.path)), false, `${canary.path}: no file of the site`);
+    }
+    assertEq(/<script>[^<]+<\/script>/.test(browser.CANARIES.find((c) => c.expect === "refused").body), true, "an inline script");
+    const script = answer(browser.handlerWithCanaries, "/__canary-error.js");
+    assertEq(script.headers["Content-Type"], "text/javascript; charset=utf-8", "the throwing script's type");
+    assertEq(script.body.startsWith("throw "), true, "it throws");
+    const index = answer(browser.handlerWithCanaries, "/");
+    assertEq(index.status, 200, "the site's pages are served as before");
+    assertEq(index.headers["Content-Security-Policy"], policy, "under the same policy");
+    assertEq(answer(browser.handlerWithCanaries, "/headers.json").status, 404, "and nothing else of the directory");
+  });
+
   let purePassed = 0;
   let pureFailed = 0;
   for (const r of pure) {

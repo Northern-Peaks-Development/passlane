@@ -173,7 +173,11 @@ the side that is behind refuses the other's envelopes — safely, with an
 ```
 cd page && node tests/run.mjs                  # protocol suite vs the crate's vectors
 cd page && node tests/run.mjs --write-fixture  # regenerate the Rust-verified fixture
+cd page && node tests/browser.mjs              # every page in headless Chrome, under the headers
 ```
+
+CI runs the first and the last (the `page` job) when the rest of CI
+runs: on every pull request and on every push to `master`.
 
 `tests/run.mjs` opens the envelopes in
 `../crates/passlane-approval/vectors/v2.json` with node's WebCrypto — the
@@ -190,7 +194,23 @@ end-to-end proof. `test.html` runs the same suite inside a browser
 (the ceremony test included, via deterministic seams), and one test
 more that only a browser can run: a fragment put into the page's own
 address is gone from it after `takeFragment()`. Open it through
-`node tests/serve.mjs` to run it under the content policy.
+`node tests/serve.mjs` to run it under the content policy. The page
+imports `js/approve.js` and `js/enroll.js` for what they export; each of
+the two starts only on its own page (the one with `#request`, the one
+with `#start`), so the self-test page's console shows nothing but what
+is wrong.
+
+`tests/browser.mjs` loads every page of the site in headless Chrome
+(the one on the `PATH` or in `/Applications`, or the one `CHROME`
+names; node 22 or later, no dependencies) from the local server, and so
+under the response headers of `headers.json`. It fails on an uncaught
+error or an unhandled rejection, on a console message of level error, on
+anything the content policy refused, and on a self-test that does not
+end with every test passed. It first loads two pages of its own that are
+not part of the site, one with an inline script and one whose script
+throws: a run in which the browser reports neither would see nothing on
+the real pages either, so it fails. The browser gets a profile directory
+of its own, which is deleted afterwards.
 
 The node run also checks the pages themselves: that none carries a
 script or a style of its own, that `pair.html` has no script at all, and
