@@ -665,6 +665,11 @@ Website column, `list -o` a `Website:` line (`website` in the JSON), and both co
 entry by its website. An entry without a stored website still shows one when its issuer, or the part
 of its label before the `:`, is a host name such as `github.com`.
 
+Answer `n` at the defaults question to give the number of digits, the period and the algorithm
+yourself. The period is 1 second or more and a code has 1 to 10 digits: `add -o` and `edit -o` keep
+another answer at its prompt with the reason under it (`A code cannot have 12 digits: it has 1 to
+10. The usual number is 6.`), and `csv -o` refuses such a row with the same sentence.
+
 Use -o to show the one time passwords. Following lists all OTP entries in the active vault:
 
 ```bash
