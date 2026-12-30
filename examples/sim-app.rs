@@ -263,9 +263,6 @@ fn hmac_sha1(key: &[u8], message: &[u8]) -> [u8; 20] {
 /// The pairing ceremony's app side: scan the link, open the request,
 /// show both confirmation codes, hand back the sealed response.
 fn pair(link: &str, state: &mut State, state_path: &Path) -> Result<(), String> {
-    if !state.enc_secret.is_empty() {
-        return Err("this simulator is already paired; delete the state file to pair again".into());
-    }
     let fragment = link.split_once('#').ok_or("the link has no fragment")?.1;
     let (s, e) = fragment
         .split_once("&e=")
@@ -277,7 +274,14 @@ fn pair(link: &str, state: &mut State, state_path: &Path) -> Result<(), String> 
     .map_err(|e| e.to_string())?;
     let request = Envelope::from_base64url(e).map_err(|e| format!("bad request envelope: {e}"))?;
 
-    let app = IdentityKeys::generate(&mut OsRng).map_err(|e| format!("keygen: {e}"))?;
+    // One identity for every pairing, as the app: only the first pairing
+    // creates it. The vault keys stay too, so a phone that pairs again
+    // is still the holder of what it held.
+    let app = if state.enc_secret.is_empty() {
+        IdentityKeys::generate(&mut OsRng).map_err(|e| format!("keygen: {e}"))?
+    } else {
+        state.identity()
+    };
     let policy = Policy::default();
     let (_body, cli_pin) = open_pairing_request(
         &secret,

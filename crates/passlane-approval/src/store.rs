@@ -5,7 +5,7 @@
 //! - `approval_identity.json` — this device's private keys (owner-only)
 //! - `approval_peers.json` — the pins established by pairing
 //!
-//! The iOS side keeps equivalent state in the Keychain/Secure Enclave; this
+//! The iOS side keeps equivalent state in the Keychain; this
 //! module exists for the CLI and the session agent.
 //!
 //! Secret-material hygiene: every buffer holding key bytes — the file

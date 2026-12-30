@@ -349,8 +349,9 @@ SIM="$PWD/target/debug/examples/sim-app"; AG="$PWD/target/debug/passlane-agent" 
   `PASSLANE_COMPUTER_NAME=<NAME>` sets it (unset the variable in the scratch environment
   unless it is what is being verified). `$SIM answer` prints the requester of a request
   as `App shows — asked by:    <name>`.
-- **Pair a second phone**: the same with another `--state` file (the simulator pairs once per
-  file). It reports `simulator` too, so `Name for this phone:` follows the confirm, with
+- **Pair a second phone**: the same with another `--state` file (one file is one
+  phone: pairing with the same file again keeps its identity and its keys, as the app
+  does). It reports `simulator` too, so `Name for this phone:` follows the confirm, with
   `simulator 2` filled in: Enter accepts it, and clearing the line (backspaces) and Enter
   cancels with `no name was given`. `approvals pair --label <NAME>` skips the question.
   `approvals rename <OLD> <NEW>` needs no pty and prints `Phone '<OLD>' renamed to '<NEW>'.`

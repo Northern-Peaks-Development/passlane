@@ -136,8 +136,9 @@ kills the agent, and scans every file it could have touched.
 **Cooperative revocation.** Clients that subscribe receive pushed
 events (`session_revoked`, `session_expired`, `sessions_locked`) so a
 connected CLI knows to forget session-backed state instead of failing
-obscurely later. This mirrors the protocol crate's
-`Body::SessionRevoke`: cooperative, same-trust-domain enforcement.
+obscurely later: cooperative, same-trust-domain enforcement. The
+protocol crate defines a message of the same purpose for the phone,
+`Body::SessionRevoke`; nothing sends or handles it yet.
 
 ## The socket
 
@@ -537,7 +538,7 @@ refused before anything is recorded; the command that asked is run
 again for a fresh request. The
 [deposit-offer](#the-deposit-offer) is the interactive counterpart: a
 pasted answer can be held for the commands that follow.
-`Body::SessionRevoke` from the phone maps
-to `revoke_session`, as before. A physical key's one touch still cannot
+The phone cannot end a session: `passlane sessions revoke` and `passlane
+lock` on the computer do. A physical key's one touch still cannot
 serve a whole session — its secret never leaves the device — which is
 why `unlock --session` says so plainly for those.

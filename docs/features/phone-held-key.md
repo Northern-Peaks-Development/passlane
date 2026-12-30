@@ -554,11 +554,13 @@ copy of the key: remove it there too (Phone Key).
   paste is read on macOS and Linux; on Windows the prompt reads one
   line, so the secret is pasted as one.) A YubiKey programmed from the sheet secret opens
   the vault too, without removing anything.
-- **The holder is gone** (device lost, pin dropped): `hwkey remove
-  --secret` from the sheet is the way in. Re-pairing does not restore
-  the pin: the app generates a fresh identity on every pairing, so the
-  new pin holds no key for the vault while the registry still
-  references the old holder. Recover from the sheet first, then pair
+- **The pin was removed, the phone is still there**: pair the same phone
+  again (`passlane approvals pair`). The app keeps one identity for every
+  pairing, so the new pin has the key id the registry references, and the
+  phone still holds the vault's key.
+- **The holder is gone** (phone lost, erased or replaced: the key does not
+  move to another phone): `hwkey remove
+  --secret` from the sheet is the way in. Recover first, then pair
   (`passlane approvals pair`) and enroll the key again
   (`passlane hwkey add --phone`).
 
@@ -794,8 +796,9 @@ are in the keychain where there is one: [take them out into `approval_identity.j
 first](agent-approvals.md#the-ask-flow), move the file securely and
 never over an existing identity), or
 strip the factor there with the recovery sheet and enroll a key here
-afresh. Pairing fresh would be a new identity that holds no key for
-this vault.
+afresh. Pairing the same phone here is enough only when the vault's file
+has the same path as on the machine where it was enrolled: the phone finds
+the key by an id made from that path.
 
 ## Limits, honestly
 

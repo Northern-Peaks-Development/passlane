@@ -19,8 +19,8 @@
 //!   `AES-256-GCM` — one-shot public-key encryption to a pinned peer; an
 //!   approval response is sealed to a one-time key its request carried.
 //! - **ECDSA P-256 / SHA-256** sender signatures over the envelope
-//!   transcript; on the phone these are Secure Enclave keys gated by
-//!   biometry, on the Phase 0 page they are WebAuthn passkey assertions.
+//!   transcript; on the phone they are made with a software key in v1, on
+//!   the approval page they are WebAuthn passkey assertions.
 //! - **AES-256-GCM under an HKDF-derived key** for the pairing exchange,
 //!   which cannot use public-key encryption because no keys are pinned yet.
 //!

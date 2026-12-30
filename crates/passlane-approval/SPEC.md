@@ -51,10 +51,13 @@ and costs a state machine on every platform. HPKE's single-shot seal/open is
 exactly our shape, and every consumer platform has either a native
 implementation (swift-crypto) or the primitives to compose the KEM
 deterministically (WebCrypto). Sender authentication is layered as a
-signature rather than HPKE `mode_auth`, because the approver's signing key is
-a **Secure Enclave** key — the SE signs (ECDSA) and does ECDH, which maps
-cleanly onto HPKE-base + signature, while `mode_auth` would require the SE
-key to be the KEM sender key in the response direction.
+signature rather than HPKE `mode_auth`, because an approver's signing key may
+live where it can only sign: a WebAuthn authenticator (the approval page), or
+the phone's **Secure Enclave**, which signs (ECDSA) and does ECDH. Both map
+cleanly onto HPKE-base + signature, while `mode_auth` would require that key
+to be the KEM sender key in the response direction. In v1 the phone's two
+keys are software keys that the app keeps in the Keychain; the choice leaves
+room for Secure Enclave keys without a change of the wire format.
 
 Pairing messages cannot use HPKE (no pinned recipient exists yet), so they
 use `AES-256-GCM` under a key derived by `HKDF-SHA256` from a 32-byte
@@ -141,8 +144,8 @@ Alternatives considered, and what was chosen:
   one-shot shape and base mode — each platform already seals to a P-256
   public key — and takes the identity key out of responses entirely.
 - *HPKE base mode plus a signature is kept* for sender authentication, for
-  the reason given above (the approver's signing key is a Secure Enclave
-  or WebAuthn key).
+  the reason given above (an approver's signing key may be a WebAuthn or a
+  Secure Enclave key, which can only sign).
 - *A hash of the request inside the response* is not added. The response
   key is unique to the request and travels only inside it, so a response
   sealed to it is already a response to that request and no other; `rid`
@@ -472,7 +475,8 @@ who holds the enrolled authenticator.
 the page decrypts with WebCrypto (ECDH + HKDF + AES-GCM composing DHKEM
 exactly as §3 specifies), shows the request, and — for a reveal —
 produces an
-`approval_response` HPKE-sealed to the CLI's key with signature-kind 2 —
+`approval_response` HPKE-sealed to the request's one-time response key (§2)
+with signature-kind 2 —
 the WebAuthn assertion over the envelope transcript (§3). The passkey
 proves the human is present; the ECDH key provides confidentiality;
 enrollment binds the two together. A request whose operation carries a
@@ -591,7 +595,7 @@ for a vault it holds no key for — answering one would only produce a wrong key
 The holder is the Passlane app, which keeps the secret in the device's
 Keychain behind Face ID. The approval page of §6 is not a holder: it has no
 storage of that kind (a browser's site storage can be evicted, and nothing
-gates it), so it answers none of the three operations above, and the CLI
+gates it), so it answers none of the four operations above, and the CLI
 does not offer a pin with WebAuthn data as the holder of a vault's key. The
 wire format is unchanged by this: it is a rule about who answers.
 
@@ -610,9 +614,10 @@ wire format is unchanged by this: it is a rule about who answers.
 | Approval-fatigue flood | many requests | display rate limiting (§4); `request_id` dedupe |
 
 Honest limitations: revocation of a stolen *phone's* approvals is cooperative
-(the CLI forgets pins on `session_revoke`/re-pair, but the HMAC secret it
-holds does not rotate without re-keying the vault — re-key guidance lives in
-passlane#53); the link transport carries no proximity signal (shown on the
+(the owner removes the phone's pin on the computer with `passlane approvals
+remove`; the `session_revoke` message is defined, and nothing sends or
+handles it yet; the HMAC secret the phone holds does not rotate without
+re-keying the vault — re-key guidance lives in passlane#53); the link transport carries no proximity signal (shown on the
 approval screen; BLE adds it in v1.1).
 
 **What a link leaves in a browser.** A fragment is not sent to the
@@ -654,7 +659,12 @@ proof its body carries and both confirmation codes of the pairing. The
 approval response case gives the response key
 (`response_key.secret`, `.public`, `.kid`), the window of the request it
 answers, and the requester's identity keys, which must **not** open it.
-Regenerate with `cargo run --example gen-vectors`. Cross-implementation
+`cargo run --example gen-vectors` writes the file again, but not byte for
+byte: the three HPKE envelopes get a new random ephemeral key each time,
+and only the PSK pairing request comes out the same. So the committed file
+is the reference, and a run replaces it. The vectors hold no
+passkey-signed envelope (signature kind 2), no `reveal` and no
+`remove_key` request. Cross-implementation
 tests (Swift, JS) open these exact envelopes — no shared code required.
 
 ## 10. Implementation notes
@@ -667,6 +677,8 @@ tests (Swift, JS) open these exact envelopes — no shared code required.
   only function that opens an `approval_response`.
 - A `ResponseKey` zeroizes its scalar on drop and prints nothing of it.
 - Decode limits (header 4 KiB, enc 1 KiB, ct 1 MiB) cap hostile allocations.
-- All randomness enters through caller-provided RNGs; no hidden global state.
+- Keys, nonces, ids and secrets are drawn from caller-provided RNGs. The
+  exception is HPKE's ephemeral key: the HPKE library draws it from the
+  operating system's generator when it seals.
 - `rand` 0.8 at the API boundary (matches the CLI); p256 0.14 shares one
   version with the hpke-rs backend.
