@@ -9,6 +9,7 @@
 
 use passlane_core::challenge::ChallengeFactor as CoreChallengeFactor;
 use passlane_core::vault::entities::{Credential, Expiry, Note, PaymentCard, Totp};
+use passlane_core::vault::kdf_params::NEW_VAULT_KDF;
 use passlane_core::vault::keepass_vault::KeepassVault;
 use passlane_core::vault::vault_trait::{NoteVault, PasswordVault, PaymentVault, TotpVault};
 use passlane_ffi::{
@@ -285,8 +286,8 @@ fn a_virtual_challenge_vault_opens_with_the_secret() {
 /// before anything is derived, and the error carries both numbers.
 #[test]
 fn a_vault_above_the_callers_memory_ceiling_is_a_kdf_limit_error() {
-    // A new vault's key derivation uses 1 MiB.
-    const MIB: u64 = 1024 * 1024;
+    let asks = NEW_VAULT_KDF.memory_bytes;
+    let mib = asks / (1024 * 1024);
     let fixture = Fixture::plain("memory-ceiling");
     let open = |password: &str, ceiling| {
         PasslaneVault::open(
@@ -298,13 +299,13 @@ fn a_vault_above_the_callers_memory_ceiling_is_a_kdf_limit_error() {
         )
     };
 
-    assert!(open(PASSWORD, Some(MIB)).is_ok());
+    assert!(open(PASSWORD, Some(asks)).is_ok());
     assert!(open(PASSWORD, None).is_ok());
 
     // Below the vault's setting, with the right password and a wrong one
     // alike: the key is never tried.
     for password in [PASSWORD, "not-the-password"] {
-        match open(password, Some(MIB / 2)) {
+        match open(password, Some(asks / 2)) {
             Err(CoreError::KdfLimit {
                 parameter,
                 asked,
@@ -312,12 +313,15 @@ fn a_vault_above_the_callers_memory_ceiling_is_a_kdf_limit_error() {
                 message,
             }) => {
                 assert_eq!(parameter, KdfParameter::Argon2Memory);
-                assert_eq!((asked, limit), (MIB, MIB / 2));
+                assert_eq!((asked, limit), (asks, asks / 2));
                 assert_eq!(
                     message,
-                    "This vault's key derivation asks for 1 MiB of memory, and at most 512 KiB \
-                     can be used here. Lower it in the vault's key derivation settings with a \
-                     KeePass app, then open the vault again."
+                    format!(
+                        "This vault's key derivation asks for {mib} MiB of memory, and at most \
+                         {} MiB can be used here. Lower it in the vault's key derivation \
+                         settings with a KeePass app, then open the vault again.",
+                        mib / 2
+                    )
                 );
             }
             Err(other) => panic!("{other}"),

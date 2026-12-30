@@ -6,7 +6,7 @@
 
 ### Upgrading from 4.0.0
 
-Your vaults and `~/.passlane` stay as they are, and nothing has to be converted. What to do:
+Your vaults and `~/.passlane` stay as they are, and nothing has to be converted. That includes the key derivation settings of your vaults: `passlane vault kdf --upgrade` is there if you want the default of new vaults for an existing one. What to do:
 
 - **Scripts and agents that read secrets: set the `agent` attribute of the entries they use.** Every entry now has an agent policy, `never`, `ask` or `allow`, and an entry without one counts as `never`: programs see that it exists and not its secrets. This covers `list` with `--json`, `-v`, `-p`, `-n` or `--code`, `show --out`, `show -o --once`, `export`, and every command that runs without a terminal. For a credential, run `passlane edit <regexp>`, answer yes to `Configure advanced fields?` and add the custom attribute `agent` with the value `allow`; for payment cards, notes and one-time passwords, set it in another KeePass client. Your own use at the terminal is not limited. See `docs/features/agent-approvals.md`.
 - **Scripts that parse `list --json`:** a withheld field is `null`, entries have a new `agent` field, and an empty `url`, `note` or `expiry_time` is left out where it was `null`.
@@ -34,10 +34,12 @@ Your vaults and `~/.passlane` stay as they are, and nothing has to be converted.
 - **A session agent**, `passlane-agent`, for macOS and Linux. `passlane unlock --session [SECS]` holds a vault's unlock factors in memory for a limited time, one hour by default, and nothing is written to disk. `passlane sessions list`, `revoke` and `lock` manage the sessions; `passlane lock`, `vault rename` and `vault remove` end those of the vault. Commands ask the agent first, then the keychain, then you. The release archives for macOS and Linux hold `passlane-agent` next to `passlane`; the Windows archive holds `passlane` alone. See `docs/features/session-agent.md`.
 - **The keychain on Windows and Linux:** `passlane unlock` stores the master password in Credential Manager, or in the Secret Service (GNOME Keyring, KWallet, KeePassXC). On a system without a keychain it says so and ends with an error. See `docs/features/keychain.md`.
 - **Import and export of every entry type.** `csv -p`, `csv -n` and `csv -o` import payment cards, secure notes and one-time-password entries, and `export -o` exports the last. A file is checked whole before the vault is opened, and a bad row is named by its number. `export -p` has a column for each field of the billing address. See `docs/features/csv-import-export.md`.
+- **`passlane vault kdf`** shows a vault's key derivation settings, and `passlane vault kdf --upgrade` sets the current default, or the values given with `--memory`, `--passes` and `--lanes`. The master password, the keyfile and the second factor stay the same. `vault info` shows the settings too, and a command that opens a vault below the default at a terminal says so, at most once a day. See `docs/features/key-derivation.md`.
 - **One-time-password entries have a website:** `add -o` asks for it, `edit -o` changes it, `show -o` and `list -o` show it and search by it. It is stored in the entry's URL field.
 
 ### Changed
 
+- **New vaults use Argon2id** with 32 MiB of memory, 6 passes and 2 lanes. Existing vaults keep their settings until you change them.
 - **`init` and `vault add`** ask their questions in one order, under `Vault`, `Protection` and `Finish`, and end with a summary of the vault. A second factor that cannot be used does not end the command: the question is asked again. Locations and keyfiles may be given with `~`, in quotes or with `\ `, and creating a vault never replaces a file.
 - **A save does not replace a vault file that something else changed meanwhile.** `add`, `edit` and `delete` open the vault again and continue on what it holds now; other commands end with a message, and are run again. Passlane keeps an empty lock file, `.<vault file name>.lock`, next to the vault.
 - **`add` opens the vault first,** and `add`, `edit` and `delete` ask `Try to save again?` when a save fails, so what you typed is kept.

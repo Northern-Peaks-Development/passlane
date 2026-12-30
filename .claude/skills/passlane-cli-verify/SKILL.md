@@ -291,6 +291,19 @@ terminal. At a terminal, on the command line (the REPL lines are `import cards <
   when the file has no fields. Put a comma in a street and a state in one card to see both
   survive the move.
 
+## Key derivation (`vault kdf`, the hint at an unlock)
+
+- `$P vault kdf $NAME` and the `KDF:` line of `vault info` read the file's header and ask
+  nothing. `$P vault kdf $NAME --upgrade` asks what an open asks (and, with a phone key, one
+  approval more for the save), then prints `Key derivation of vault '<name>' changed.` with
+  `Before:` and `Now:`. A vault that needs no change, and refused values, end before any prompt.
+- A vault below the default comes from another KeePass client, for example KeePassXC with
+  AES-KDF: passlane does not write one. `keepassxc-cli db-info` shows the result.
+- The hint (`Tip: the key derivation settings of vault …`) needs a pty and comes once in
+  24 hours: `rm` or `touch -t` the mark, `~/.passlane/.kdf_hint.<name>`, to see it again.
+- Under expect, the password prompt is drawn more than once: answer its first match only, or
+  the password is typed into the next prompt.
+
 ## Phone-keyed vaults: the simulated phone
 
 `examples/sim-app.rs` plays the Passlane app (pairing, answering approval requests,

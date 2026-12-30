@@ -11,6 +11,7 @@ pub mod help;
 pub mod hwkey;
 pub mod import;
 pub mod init;
+pub(crate) mod kdf;
 pub mod list;
 pub mod lock;
 pub(crate) mod saving;
@@ -741,13 +742,13 @@ pub(crate) fn unlock() -> Result<Box<dyn Vault>, Error> {
 /// [`unlock`], also returning the factors that opened the vault:
 /// `unlock --session` hands them to the agent.
 pub(crate) fn unlock_reporting_factors() -> Result<Unlocked<Box<dyn Vault>>, Error> {
-    open_through_chain(
-        ChallengeKey::Enrolled,
-        |password, path, keyfile, challenge_factor| {
-            KeepassVault::open_with_challenge_factor(password, path, keyfile, challenge_factor)
-                .map(|vault| Box::new(vault) as Box<dyn Vault>)
-        },
-    )
+    let unlocked = unlock_keepass(ChallengeKey::Enrolled)?;
+    kdf::hint_after_unlock(&unlocked.vault);
+    Ok(Unlocked {
+        vault: Box::new(unlocked.vault),
+        source: unlocked.source,
+        factors: unlocked.factors,
+    })
 }
 
 /// The vault's enrolled challenge-response factor, resolved directly: the

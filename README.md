@@ -537,6 +537,21 @@ Options:
   -h, --help          Print help
 ```
 
+#### Key derivation settings
+
+New vaults use Argon2id with 32 MiB of memory, 6 passes and 2 lanes. An existing vault keeps the settings
+its file has until you change them:
+
+```bash
+# Show the settings of the active vault, or of the vault you name
+passlane vault kdf
+
+# Set the current default; the password, keyfile and second factor stay the same
+passlane vault kdf --upgrade
+```
+
+See [docs/features/key-derivation.md](docs/features/key-derivation.md) for other values and the limits.
+
 ### Generating and saving passwords
 
 To generate a new password without saving it. The generated password value is copied to the clipboard and **automatically cleared after 20 seconds**. If you press Ctrl+C during the wait, the clipboard is cleared immediately before exiting.

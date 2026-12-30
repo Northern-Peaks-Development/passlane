@@ -5,6 +5,7 @@ use comfy_table::Table;
 use comfy_table::presets::ASCII_MARKDOWN;
 
 use crate::actions::Action;
+use crate::actions::kdf::{self, KdfUpgrade};
 use crate::completion_cache;
 use crate::keychain;
 use crate::ui::input::{
@@ -43,6 +44,11 @@ pub enum VaultCommand {
     },
     Info {
         name: Option<String>,
+    },
+    Kdf {
+        name: Option<String>,
+        /// The settings to write; without them the current ones are shown.
+        upgrade: Option<KdfUpgrade>,
     },
 }
 
@@ -100,6 +106,12 @@ impl VaultAction {
                     name: sub.get_one::<String>("NAME").cloned(),
                 },
             },
+            Some(("kdf", sub)) => VaultAction {
+                command: VaultCommand::Kdf {
+                    name: sub.get_one::<String>("NAME").cloned(),
+                    upgrade: KdfUpgrade::from_args(sub),
+                },
+            },
             _ => VaultAction {
                 command: VaultCommand::List,
             },
@@ -116,6 +128,7 @@ impl Action for VaultAction {
             VaultCommand::Remove { name } => self.remove(name),
             VaultCommand::Rename { old_name, new_name } => self.rename(old_name, new_name),
             VaultCommand::Info { name } => self.info(name.as_deref()),
+            VaultCommand::Kdf { name, upgrade } => kdf::run(name.as_deref(), *upgrade),
         }
     }
 }
@@ -182,6 +195,7 @@ impl VaultAction {
             );
         }
         completion_cache::clear_cache_for(name);
+        kdf::forget_hint(name);
         // And what the session agent holds for it: once the vault is not
         // registered, no 'passlane lock' names it any more.
         let sessions = ended_sessions_note(name, crate::session_agent::revoke_vault_sessions(name));
@@ -203,6 +217,7 @@ impl VaultAction {
         let password = keychain::get_master_password(old_name).ok();
         vault_registry::rename_vault(old_name, new_name)?;
         completion_cache::clear_cache_for(old_name);
+        kdf::rename_hint(old_name, new_name);
         // The session agent files what it holds under the vault's name:
         // sessions of the old name end here, where 'passlane lock' can
         // still be told about them.
@@ -268,6 +283,7 @@ impl VaultAction {
                 ),
                 None => "Phone key:    none".to_string(),
             },
+            format!("KDF:          {}", kdf::describe_file(&config.path)),
             format!("State:        {}", lock_state(&config.name)),
             format!(
                 "Active vault: {}",
@@ -964,7 +980,7 @@ const EXISTING_FACTOR_AGAIN: &str = "That second factor cannot be used now. Choo
 
 /// `passlane <command>` for the vault `name`: the plain command when the
 /// vault is the active one, and with `--vault` when it is not.
-fn command_for(name: &str, active: bool, command: &str) -> String {
+pub(crate) fn command_for(name: &str, active: bool, command: &str) -> String {
     if active {
         format!("passlane {command}")
     } else {

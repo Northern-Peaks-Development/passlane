@@ -126,11 +126,12 @@ src/                     # The passlane CLI package
 │   ├── generate.rs     # Generate passwords
 │   ├── import.rs       # Import from CSV
 │   ├── init.rs         # First-time setup (creates the first vault)
+│   ├── kdf.rs          # vault kdf: show and change the key derivation; the hint at an unlock
 │   ├── lock.rs         # Lock vaults (remove from keychain)
 │   ├── saving.rs       # The save of add, edit and delete: retry a failed save, reopen a vault that changed
 │   ├── show.rs         # Display entries
 │   ├── unlock.rs       # Unlock vaults (store in keychain)
-│   └── vault.rs        # Manage vaults: list/add/use/remove/rename/info
+│   └── vault.rs        # Manage vaults: list/add/use/remove/rename/info/kdf
 ├── vault_registry.rs    # Named-vault registry (vaults.json), active vault, current-vault global, migration
 ├── store.rs            # File I/O: CSV operations, low-level config-dir helpers
 ├── keychain.rs         # OS keychain integration for master password storage
@@ -188,6 +189,8 @@ A save replaces the whole vault file, so `KeepassVault` (passlane#190) replaces 
 
 A vault file states its own key derivation settings in its header, and an open runs them before the key can be checked. `passlane_core::vault::kdf_params` reads them first (KDBX 4, KDBX 3 and KDB), and every open and `reload` holds them to `KdfLimits`: the defaults for the CLI and the app (`open`, `open_with_challenge_factor`), or the caller's own with `KeepassVault::open_with_limits`, which the FFI's `maxKdfMemoryBytes` uses for a process with a small memory budget. A vault above a limit is an `OpenError::KdfLimit` with the setting, what the file asks for and the limit; no factor is challenged for it. Any new path that parses a vault file goes through this check.
 
+What passlane writes is in the same module: `NEW_VAULT_KDF` is the one constant for the key derivation of a new vault and for `vault kdf --upgrade` (`KeepassVault::update_kdf`), and `Argon2idSettings::check` holds other values to `KdfLimits::default` and to the default as the floor. Create a vault's database from `new_vault_config()`, never from keepass-ng's `DatabaseConfig::default()`. No other save changes a vault's settings. What counts as below the default, and the once-a-day hint (`actions/kdf.rs`): `docs/features/key-derivation.md`.
+
 The FFI turns a panic on the vault's worker thread into an error (`guard_panic`: the open and every request), which needs panics to unwind; the workspace's profiles say `panic = "unwind"`, and that line stays.
 
 ### Lists and Read-Only Opens
@@ -204,6 +207,7 @@ Whether an entry is a one-time-password entry is decided by `entry_otp_metadata`
 Passlane stores configuration in `~/.passlane/`:
 - `vaults.json`: The vault registry — `{"version": 1, "vaults": [{name, path, keyfile?, hwkey?}]}`, one object per vault
 - `.active_vault`: Name of the vault commands use by default
+- `.kdf_hint.<name>`: Empty; its modification time is when the key derivation hint was last shown for the vault
 - `.completion_cache.<name>`: Per-vault shell-completion caches (entry titles/usernames)
 
 ### Vault Trait System
