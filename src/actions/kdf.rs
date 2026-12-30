@@ -68,28 +68,19 @@ impl FileKdf {
     }
 }
 
-/// How much of a vault file is read for its header, which is a few hundred
-/// bytes: the attachments behind it are not worth reading.
-const HEADER_READ: u64 = 64 * 1024;
+/// The most of a vault file that is read for its header. A header is a few
+/// hundred bytes, and more with another client's custom data; the entries
+/// and attachments behind it are not read.
+const HEADER_READ: u64 = MIB;
 
 /// The settings in the header of the vault file at `path`, which takes no
 /// password and no second factor.
 fn read_file_kdf(path: &str) -> Result<FileKdf, Error> {
-    let unreadable =
-        |e: std::io::Error| Error::new(&format!("The vault file {path} cannot be read: {e}."));
-    let mut file = fs::File::open(path).map_err(unreadable)?;
     let mut bytes = Vec::new();
-    (&mut file)
-        .take(HEADER_READ)
-        .read_to_end(&mut bytes)
-        .map_err(unreadable)?;
-    let mut params = read_kdf_params(&bytes)?;
-    // A header may hold custom data of any size before the settings.
-    if params.is_none() && bytes.len() as u64 == HEADER_READ {
-        file.read_to_end(&mut bytes).map_err(unreadable)?;
-        params = read_kdf_params(&bytes)?;
-    }
-    let params = params.ok_or_else(|| {
+    fs::File::open(path)
+        .and_then(|file| file.take(HEADER_READ).read_to_end(&mut bytes))
+        .map_err(|e| Error::new(&format!("The vault file {path} cannot be read: {e}.")))?;
+    let params = read_kdf_params(&bytes)?.ok_or_else(|| {
         Error::new(&format!(
             "The file {path} has no key derivation settings that passlane can read. Is it a \
              KeePass vault?"
@@ -399,24 +390,28 @@ mod tests {
         assert!(describe_file(path).contains("Is it a KeePass vault?"));
     }
 
-    /// A header longer than the first read, as another client's custom
-    /// data can make it.
+    /// Another client's custom data can make a header long. The read stops
+    /// at a fixed size, however large the file is.
     #[test]
-    fn settings_behind_a_long_header_field_are_found() {
+    fn a_long_header_is_read_up_to_a_limit() {
         let dir = tempfile::tempdir().unwrap();
         let config = vault_at(dir.path(), None);
-        let mut bytes = fs::read(&config.path).unwrap();
-        // A comment field (id 1) right after the signature and version.
-        let comment = vec![b'x'; HEADER_READ as usize];
-        let mut field = vec![1];
-        field.extend((comment.len() as u32).to_le_bytes());
-        field.extend(comment);
-        bytes.splice(12..12, field);
-        fs::write(&config.path, bytes).unwrap();
+        let original = fs::read(&config.path).unwrap();
+        let with_comment = |length: usize| {
+            // A comment field (id 1) right after the signature and version.
+            let mut field = vec![1];
+            field.extend((length as u32).to_le_bytes());
+            field.extend(vec![b'x'; length]);
+            let mut bytes = original.clone();
+            bytes.splice(12..12, field);
+            fs::write(&config.path, bytes).unwrap();
+            read_file_kdf(&config.path)
+        };
         assert_eq!(
-            read_file_kdf(&config.path).unwrap().params,
+            with_comment(HEADER_READ as usize / 2).unwrap().params,
             KdfParams::from(NEW_VAULT_KDF)
         );
+        assert!(with_comment(HEADER_READ as usize).is_err());
     }
 
     #[test]
