@@ -133,6 +133,15 @@ pub fn cli() -> Command {
                         .about("Show details of a vault. Defaults to the active vault.")
                         .arg(arg!([NAME] "Vault name."))
                 )
+                .subcommand(
+                    Command::new("kdf")
+                        .about("Show a vault's key derivation settings, or change them with --upgrade. Defaults to the active vault.")
+                        .arg(arg!([NAME] "Vault name."))
+                        .arg(arg!(--upgrade "Set the key derivation to the current default and save the vault. The master password, the keyfile and the second factor stay the same.").action(ArgAction::SetTrue))
+                        .arg(arg!(--memory <MIB> "With --upgrade: the memory in MiB, in place of the default's.").value_parser(clap::value_parser!(u64)).requires("upgrade"))
+                        .arg(arg!(--passes <COUNT> "With --upgrade: the number of passes, in place of the default's.").value_parser(clap::value_parser!(u64)).requires("upgrade"))
+                        .arg(arg!(--lanes <COUNT> "With --upgrade: the number of lanes, in place of the default's.").value_parser(clap::value_parser!(u32)).requires("upgrade"))
+                )
         )
         .subcommand(
             Command::new("add")
@@ -470,6 +479,17 @@ fn explicit_vault(matches: &clap::ArgMatches) -> Option<String> {
     }
 }
 
+/// Of the vault-management commands only `vault kdf` needs the resolved
+/// vault: without a name it works on it, and may write it, so an unknown
+/// `--vault` name is an error and does not turn into another vault. With a
+/// name and no `--vault` it needs no active vault.
+fn vault_command_needs_vault(matches: &clap::ArgMatches) -> bool {
+    matches
+        .subcommand_matches("vault")
+        .and_then(|vault| vault.subcommand_matches("kdf"))
+        .is_some_and(|kdf| !kdf.contains_id("NAME") || explicit_vault(matches).is_some())
+}
+
 /// The error line of a failed command, for stderr: the text of the error
 /// unchanged, in the error colour when stderr may carry colour.
 fn error_line(error: &dyn std::fmt::Display) -> String {
@@ -520,10 +540,10 @@ fn run() {
     // No subcommand at all means help output (or the bare REPL): never gate
     // that on vault resolution, so 'passlane --vault bogus' still shows help.
     let needs_vault = match subcommand {
-        Some(
-            "vault" | "init" | "gen" | "completions" | "repl" | "approvals" | "approve"
-            | "sessions",
-        ) => false,
+        Some("vault") => vault_command_needs_vault(&matches),
+        Some("init" | "gen" | "completions" | "repl" | "approvals" | "approve" | "sessions") => {
+            false
+        }
         // 'lock --all' is about every vault and the session agent, not
         // about one vault: it runs with none registered or none active.
         Some("lock") => !matches
@@ -752,6 +772,21 @@ mod tests {
             pair.get_one::<String>("label").map(String::as_str),
             Some("Work phone")
         );
+    }
+
+    #[test]
+    fn vault_kdf_does_not_go_past_an_unknown_vault_name() {
+        let needs =
+            |args: &[&str]| vault_command_needs_vault(&cli().try_get_matches_from(args).unwrap());
+        assert!(needs(&["passlane", "vault", "kdf"]));
+        assert!(needs(&["passlane", "--vault", "x", "vault", "kdf"]));
+        assert!(needs(&["passlane", "--vault", "x", "vault", "kdf", "work"]));
+        // The commands that repair a stale name keep working.
+        assert!(!needs(&["passlane", "--vault", "x", "vault", "list"]));
+        assert!(!needs(&["passlane", "--vault", "x", "vault", "info"]));
+        if std::env::var_os("PASSLANE_VAULT").is_none() {
+            assert!(!needs(&["passlane", "vault", "kdf", "work"]));
+        }
     }
 
     #[test]
