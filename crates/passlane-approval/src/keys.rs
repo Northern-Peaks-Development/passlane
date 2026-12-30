@@ -3,11 +3,13 @@
 //! Every party in the protocol holds two P-256 key pairs:
 //!
 //! - an **encryption** key pair, used as the HPKE recipient identity
-//!   (`DHKEM(P-256)`); on the phone this key can live in the Secure Enclave,
-//!   which supports P-256 ECDH;
+//!   (`DHKEM(P-256)`);
 //! - a **signing** key pair (ECDSA P-256, SHA-256), used to authenticate
-//!   outgoing envelopes; on the phone this is the Secure Enclave key gated
-//!   by `biometryCurrentSet`.
+//!   outgoing envelopes.
+//!
+//! On the phone both are software keys in v1, which the app keeps in the
+//! Keychain. P-256 is what the Secure Enclave supports, so they can move
+//! there later.
 //!
 //! A key id (`kid`) is the first 8 bytes of `SHA-256(purpose || public_key)`
 //! in hex — 16 characters, enough to route and pin without collisions in a

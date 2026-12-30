@@ -660,23 +660,26 @@ fn record_factor_to(
 /// The holder of an already phone-protected vault's key, when such a
 /// vault is registered on this machine (passlane#85): the pinned
 /// approver the vault was enrolled under. Unlike [`choose_holder`]
-/// nothing is paired here — the pairing ceremony creates a fresh
-/// device identity that holds no key for this vault — so with nothing
-/// pinned, the error says where the pin lives instead of offering one.
+/// nothing is paired here: whether a pairing on this machine is enough
+/// depends on the vault's path and on the key still being on the phone,
+/// so with nothing pinned, the error says when it is and where the pin
+/// lives otherwise.
 pub(crate) fn choose_registered_holder(
     peers: Vec<passlane_approval::keys::PeerPin>,
 ) -> Result<passlane_approval::keys::PeerPin, Error> {
     match phones(peers).as_slice() {
         [] => Err(Error::new(
             "No phone is paired on this machine, so the phone that holds this vault's key \
-             cannot be asked to verify it. The phone answers only the CLI it was paired with: \
-             register the vault on the machine where it was enrolled, or bring that machine's \
+             cannot be asked to verify it. The phone answers only the CLI it was paired with. \
+             If the vault's file has the same path here as on the machine where it was \
+             enrolled, and Phone Key in the phone's app still lists its key, pair that phone here ('passlane approvals pair') and add the vault \
+             again. Otherwise register the vault on the machine where it was enrolled, or bring that machine's \
              approval state over — approval_peers.json AND the approval identity, this CLI's \
              private keys (they are in the keychain where there is one: see \
              docs/features/agent-approvals.md for taking them out into \
              approval_identity.json), moved securely and never over an existing identity — or strip the factor there with the recovery sheet ('passlane hwkey \
-             remove --secret') and enroll a key here afresh. Pairing here would not help: a \
-             fresh pairing is a new device identity that holds no key for this vault.",
+             remove --secret') and enroll a key here afresh: the \
+             phone finds a vault's key by the path of its file.",
         )),
         [one] => {
             eprintln!("{}", Holder::of(one).using_line());
@@ -1905,10 +1908,11 @@ mod tests {
 
     #[test]
     fn a_registered_vault_with_no_pinned_holder_explains_where_the_pin_is() {
-        // No pairing is offered: a fresh pairing would be a new device
-        // identity that holds no key for this vault. And the phone only
-        // answers the CLI it was paired with, so the guidance names both
-        // state files a migration needs, private keys included.
+        // The phone only answers the CLI it was paired with. It keeps one
+        // identity for every pairing, so pairing it here is enough when
+        // the vault's path is the same (the vault id is made from it);
+        // for any other path the guidance names both state files a
+        // migration needs, private keys included.
         let err = choose_registered_holder(vec![]).unwrap_err();
         assert!(
             err.message.contains("No phone is paired on this machine"),
@@ -1929,8 +1933,8 @@ mod tests {
         );
         assert!(
             err.message
-                .contains("a new device identity that holds no key"),
-            "pairing is explained to be useless here: {}",
+                .contains("has the same path here as on the machine where it was enrolled"),
+            "when pairing here is enough: {}",
             err.message
         );
     }

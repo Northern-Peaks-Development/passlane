@@ -19,6 +19,11 @@ name: Contributor agreement
 #   - the token can read and nothing else, and no secret is used;
 #   - values from the pull request reach the shell as environment variables,
 #     never as text inside the script.
+#
+# GitHub blocks this trigger in public repositories unless an Actions policy
+# of the repository allows it; without one every run ends in startup_failure.
+# The policy, and how to see that the check ran: "Did the check run?" in
+# docs/outside-contributions.md.
 
 on:
   pull_request_target:

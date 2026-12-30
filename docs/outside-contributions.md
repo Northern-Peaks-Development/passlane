@@ -62,3 +62,27 @@ them. The same holds for a member's pull request that brings outside code into t
 cherry-pick from a fork, a contributor's branch reopened): the check fails until a member adds the
 label. Who counts as a member is listed in `.github/scripts/organization-identities.txt`; keep it up
 to date.
+
+### Did the check run?
+
+`Contributor agreement` must be among the checks of the pull request. When it is not there, nothing
+was checked, and the maintainer compares the authors with the table by hand. The workflow's runs:
+
+```bash
+gh run list --workflow contributor-agreement.yml --limit 10
+```
+
+`success` and `failure` are answers of the check. `startup_failure` means that the run never started;
+the run's page on GitHub, not `gh run view`, says why.
+
+The workflow needs one repository setting. GitHub blocks the `pull_request_target` event in public
+repositories [by default](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target#default-policy-for-pull_request_target),
+and an Actions policy has to allow it. An administrator adds it under Settings → Actions → Policies:
+
+- enforcement status: Active;
+- target workflows: only `.github/workflows/contributor-agreement.yml`;
+- Restrict events: allow only `pull_request_target`;
+- Restrict actors and Require lockfile: off.
+
+`gh api repos/Northern-Peaks-Development/passlane/actions/policies` lists the policies that exist.
+The policy applies to new runs: push to an open pull request, or edit it, to start one.

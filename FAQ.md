@@ -95,8 +95,8 @@ key (see below), without removing the factor. In passlane, the typed-secret
 recovery command `passlane hwkey remove --secret` opens the vault and
 **strips** the factor — see the runbook
 for the full recovery order when the holder device is lost (recover from
-the sheet first, then re-pair and re-enroll; a new pairing does not
-restore the old holder's key).
+the sheet first, then pair the new phone and enroll a key on it; the old
+phone's key does not move to it).
 
 ## Can I use StrongBox's virtual hardware keys instead of a physical YubiKey?
 
