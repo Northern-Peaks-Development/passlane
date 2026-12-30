@@ -5,34 +5,26 @@ and other KeePass clients. For the full picture see
 [docs/features/phone-held-key.md](docs/features/phone-held-key.md) (the
 runbook), [docs/features/session-agent.md](docs/features/session-agent.md)
 (what holds answers between commands) and
-[crates/passlane-approval/SPEC.md](crates/passlane-approval/SPEC.md) (the
+[crates/passlane-approval/SPEC.md](https://github.com/Northern-Peaks-Development/passlane/blob/master/crates/passlane-approval/SPEC.md) (the
 protocol).
 
-## Can I unlock my vault with my iPhone today, or do I need the iOS app?
+## Can I unlock my vault with my iPhone?
 
-You do not need the iOS app. The phone side is implemented today by the
-**approval page** in the iPhone's browser:
+Yes, with the Passlane app, which is in testing:
+[northernpeaks.dev/passlane](https://northernpeaks.dev/passlane/) says how to take part.
 
 ```sh
-passlane --vault <vault> hwkey add --phone --page <approval-page-url>
+passlane --vault <vault> hwkey add --phone
 ```
 
-The page creates a **non-extractable WebCrypto HMAC key** (the raw secret
-exists exactly once, for the recovery sheet) and approval is a **passkey**
-assertion. Face ID is the usual prompt on iPhone, but be clear about what
-is enforced: the verifier requires a user-present passkey, and biometric
-verification is requested (`userVerification: "preferred"`) — a setting
-the platform may honor with Face ID rather than something the protocol
-currently requires. From then on every open and every save of that vault
-asks the phone for an approval over the link transport — scan the QR or
-open the link, approve, paste the response back (or let the session agent
-hold it).
+The command pairs the app if no phone is paired yet. The app creates the
+key, keeps it on the phone and shows a recovery sheet, which you print or
+save. From then on every open and every save of that vault asks the phone
+for an approval: scan the QR code, approve, and paste the response back
+(or let the session agent hold it for a limited time).
 
-The iOS app (see the
-[passlane-ios plan](https://github.com/Northern-Peaks-Development/passlane-ios/blob/main/PLAN.md))
-later replaces the page with a native service — Secure Enclave, Face ID,
-universal links. It is an upgrade to the same protocol, not a prerequisite:
-the vault, the factor and the recovery sheet stay the same.
+The [approval page](page/README.md) is not a replacement for the app
+here: it approves reveals for agents and scripts, and holds no vault key.
 
 ## My vault is already protected by a YubiKey. Can I enroll the iPhone as a second, alternative factor?
 
@@ -85,8 +77,8 @@ is the KeeChallenge plugin scheme, which KeePassXC explicitly documents
 itself as *incompatible* with — the same secret does not make a
 KeePass 2.x + KeeChallenge setup open this vault.
 
-What they **cannot** do is ask the iPhone: the approval page speaks
-passlane's approval protocol over HTTPS, and KeePass clients expect a
+What they **cannot** do is ask the iPhone: the Passlane app speaks
+passlane's approval protocol, and KeePass clients expect a
 USB/NFC hardware key. The bridge is the recovery sheet:
 
 1. Program the sheet's secret into a YubiKey slot: run
@@ -103,8 +95,8 @@ key (see below), without removing the factor. In passlane, the typed-secret
 recovery command `passlane hwkey remove --secret` opens the vault and
 **strips** the factor — see the runbook
 for the full recovery order when the holder device is lost (recover from
-the sheet first, then re-pair and re-enroll; a new pairing does not
-restore the old holder's key).
+the sheet first, then pair the new phone and enroll a key on it; the old
+phone's key does not move to it).
 
 ## Can I use StrongBox's virtual hardware keys instead of a physical YubiKey?
 
@@ -137,6 +129,5 @@ a backup of that secret — which is exactly what the recovery sheet is.
   [docs/features/agent-approvals.md](docs/features/agent-approvals.md)
 - The session agent (what holds unlock answers in memory):
   [docs/features/session-agent.md](docs/features/session-agent.md)
-- The protocol: [crates/passlane-approval/SPEC.md](crates/passlane-approval/SPEC.md)
-- The iOS app plan:
-  [passlane-ios/PLAN.md](https://github.com/Northern-Peaks-Development/passlane-ios/blob/main/PLAN.md)
+- The protocol: [crates/passlane-approval/SPEC.md](https://github.com/Northern-Peaks-Development/passlane/blob/master/crates/passlane-approval/SPEC.md)
+- The iPhone app: [northernpeaks.dev/passlane](https://northernpeaks.dev/passlane/)

@@ -230,4 +230,4 @@ mocked-assertion paths are identical to the real ones up to
   — leaves nothing to approve with: enroll again (`passlane approvals
   enroll`). No vault depends on it, since the page holds no vault key.
 
-[approval protocol]: ../crates/passlane-approval/SPEC.md
+[approval protocol]: https://github.com/Northern-Peaks-Development/passlane/blob/master/crates/passlane-approval/SPEC.md
