@@ -8,8 +8,13 @@
 //! wrong length, so every read of a stored URL goes through
 //! [`parse_otp_url`]. Nothing here changes the stored URL: an entry that
 //! another client wrote is read as that client reads it and stays as it is.
+//!
+//! keepass-ng also hands on the label as it stands in the URL's path,
+//! percent-encoded, while it decodes the issuer (passlane#222). The label
+//! is decoded here, once, so everything above this module has it as text.
 
 use keepass_ng::db::{TOTP, TOTPError};
+use percent_encoding::percent_decode_str;
 use std::str::FromStr;
 
 /// The number of digits of a code when the URL has no `digits` parameter.
@@ -20,6 +25,9 @@ pub(crate) const DEFAULT_DIGITS: u32 = 6;
 /// does carry is taken as it is, valid or not: `digits=8` stays 8, and
 /// `digits=` or `digits=six` is the parse error it always was.
 ///
+/// The label is the text the URL's path encodes: `Example%20Mail` is
+/// `Example Mail`, and `100%2525` is `100%25`.
+///
 /// The URL carries the seed. This reads the query in place and makes no
 /// copy of it, so the caller's zeroization of the URL still covers
 /// everything (the returned `TOTP` zeroizes itself on drop).
@@ -28,7 +36,21 @@ pub(crate) fn parse_otp_url(url: &str) -> Result<TOTP, TOTPError> {
     if !has_query_parameter(url, "digits") {
         totp.digits = DEFAULT_DIGITS;
     }
+    if let Some(label) = decoded_label(&totp.label) {
+        totp.label = label;
+    }
     Ok(totp)
+}
+
+/// The text of a percent-encoded label, decoded once. A `%` that no two
+/// hex digits follow is a literal `%`, and a `+` is a plus: the label is a
+/// path, not a query. `None` when the bytes are no UTF-8 text; the label
+/// then stays as the URL has it.
+fn decoded_label(encoded: &str) -> Option<String> {
+    percent_decode_str(encoded)
+        .decode_utf8()
+        .ok()
+        .map(|label| label.into_owned())
 }
 
 /// What a list shows of a stored `otpauth://` URL: everything but the seed.
@@ -385,6 +407,38 @@ mod tests {
         assert!(decoded_equals("%zz", "%zz"));
         assert!(!decoded_equals("digit", "digits"));
         assert!(!decoded_equals("digitss", "digits"));
+    }
+
+    // --- The label, decoded ---
+
+    #[test]
+    fn the_label_is_percent_decoded_once() {
+        for (in_url, label) in [
+            ("Example%20Mail", "Example Mail"),
+            ("Example%20Mail:alice%20smith", "Example Mail:alice smith"),
+            // The separator may be encoded too.
+            ("Example%3A%20alice", "Example: alice"),
+            ("a%2Fb%3Fc%23d", "a/b?c#d"),
+            ("100%25", "100%"),
+            ("100%2525", "100%25"),
+            ("Example%2520Mail", "Example%20Mail"),
+            ("K%C3%A4ytt%C3%A4j%C3%A4:%C3%85sa", "Käyttäjä:Åsa"),
+            // Clients that write the label without encoding it.
+            ("Example Mail:alice", "Example Mail:alice"),
+            ("Käyttäjä:Åsa", "Käyttäjä:Åsa"),
+            ("100%", "100%"),
+            ("50% off", "50% off"),
+            // The label is a path, where a plus is a plus.
+            ("alice+work@example.com", "alice+work@example.com"),
+            // No UTF-8 text: left as it is.
+            ("caf%E9%20bar", "caf%E9%20bar"),
+        ] {
+            let url = format!("otpauth://totp/{in_url}?secret={RFC_SECRET_SHA1}&issuer=a%2520b");
+            let totp = parse_otp_url(&url).unwrap();
+            assert_eq!(totp.label, label, "{url}");
+            assert_eq!(totp.issuer.as_deref(), Some("a%20b"), "{url}");
+            assert_eq!(parse_otp_url_metadata(&url).unwrap().label, label, "{url}");
+        }
     }
 
     // --- The label and the issuer, read without the seed ---
