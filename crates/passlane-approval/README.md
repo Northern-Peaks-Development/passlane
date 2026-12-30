@@ -20,8 +20,9 @@ app and the static approval page all speak this one wire format.
   never opened with an identity key.
 - **Version**: envelope version 2. Envelopes of any other version are
   refused at parse; there is no fallback (SPEC §3, "Versions").
-- **Vectors**: [`vectors/v2.json`](vectors/v2.json) — regenerate with
-  `cargo run --example gen-vectors`; consumed by the Swift/JS ports.
+- **Vectors**: [`vectors/v2.json`](vectors/v2.json) — consumed by the
+  Swift/JS ports. `cargo run --example gen-vectors` writes a new file, with
+  new HPKE envelopes: it does not reproduce the committed bytes (SPEC §9).
 
 ```sh
 cargo test                # unit + property + flow + vector tests
