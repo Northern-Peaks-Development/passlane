@@ -519,6 +519,6 @@ Update command descriptions to clarify the difference between `show` and `list`.
 
 ## References
 
-- [TODO.md Scripting Examples](../../TODO.md)
+- [TODO.md Scripting Examples](https://github.com/Northern-Peaks-Development/passlane/blob/master/TODO.md)
 - [keepass-ng crate documentation](https://docs.rs/keepass-ng/)
 - [Serde JSON documentation](https://docs.rs/serde_json/)
