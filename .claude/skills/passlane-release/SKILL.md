@@ -126,6 +126,9 @@ What each crate would hold:
 .claude/skills/passlane-release/check-crates.sh
 ```
 
+Run it after the pull request with the release texts is in (#219 for the release after 4.0.0): that
+one brings the `include` list of the `passlane` crate, and without it the script fails for that crate.
+
 It fails on a file that does not belong in a crate: only sources, tests and documents do. Fix the
 manifest's `include`; do not widen the script to make it pass. Look at the full list too
 (`cargo package --list -p <crate>`) for anything that should not be public.
