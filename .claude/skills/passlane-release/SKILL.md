@@ -7,8 +7,8 @@ allowed-tools: Bash(git:*), Bash(cargo:*), Bash(gh:*), Bash(make yanked-check), 
 # passlane-release
 
 Cut and publish a new passlane release. A pushed tag that matches `v[0-9]+.*` starts
-`.github/workflows/release.yml`: it creates a GitHub Release with the notes of that version from
-`CHANGELOG.md`, and builds and uploads one archive per system. crates.io is a separate step, by hand.
+`.github/workflows/release.yml`: it builds and checks one archive per system, then creates a GitHub
+Release with the notes of that version from `CHANGELOG.md`, and uploads the archives to it. crates.io is a separate step, by hand.
 
 The order: preflight → version → changelog, README, manifests → package check and dry run → commit
 and push → CI green → tag → archives checked → crates.io → after the release.
@@ -170,7 +170,8 @@ gh run list --workflow=release.yml -L 1       # then: gh run watch <id>
 gh release view vX.Y.Z
 ```
 
-The workflow opens each archive and starts its programs. Three archives have to be there:
+The workflow opens each archive and starts its programs before it creates the release, so a failed
+build leaves a tag without a release. Three archives have to be there:
 `passlane-aarch64-apple-darwin.tar.gz`, `passlane-x86_64-unknown-linux-gnu.tar.gz` and
 `passlane-x86_64-pc-windows-msvc.zip`.
 
