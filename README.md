@@ -47,8 +47,11 @@ See the [full changelog](CHANGELOG.md) for earlier releases.
 - [Installation](#installation)
   - [Windows](#windows)
 - [Usage](#usage)
-  - [Locking and unlocking the vault](#locking-and-unlocking-the-vault)
+  - [First time setup](#first-time-setup)
   - [Hardware key (YubiKey) unlock](#hardware-key-yubikey-unlock)
+  - [Phone-held key unlock](#phone-held-key-unlock)
+  - [Locking and unlocking the vault](#locking-and-unlocking-the-vault)
+  - [Multiple vaults](#multiple-vaults)
   - [Generating and saving passwords](#generating-and-saving-passwords)
   - [Using saved credentials](#using-saved-credentials)
   - [Payment cards](#payment-cards)
@@ -124,7 +127,7 @@ passlane> quit
 | `edit [type] [pattern]`   | Edit an existing entry                  |
 | `delete [type] [pattern]` | Delete an entry                         |
 | `gen`                     | Generate a random password              |
-| `import <file>`           | Import credentials from a CSV file      |
+| `import [type] <file>`    | Import entries from a CSV file          |
 | `export [type] <file>`    | Export entries to a CSV file            |
 | `unlock [otp]`            | Store master password in keychain       |
 | `lock`                    | Remove master passwords from keychain   |
@@ -148,7 +151,7 @@ The REPL supports **tab completion** for commands and types, and **command histo
 ### To compile from sources
 
 1. Install rust development environment: [rustup](https://rustup.rs)
-2. On Linux, install the USB development packages needed by the hardware key support: `libusb-1.0-0-dev` and `libudev-dev` on Debian/Ubuntu, or `libusb-devel` and `systemd-devel` on Fedora. macOS and Windows need no extra prerequisites.
+2. On Linux, install the USB development packages needed by the hardware key support: `libusb-1.0-0-dev` and `libudev-dev` on Debian/Ubuntu, or `libusb-devel` and `systemd-devel` on Fedora, and a C compiler. macOS and Windows need no extra prerequisites.
 3. Clone this repo
 4. Run build: `cargo build --release`
 5. Add the built `passlane` binary to your `$PATH`
@@ -626,7 +629,7 @@ To save a payment card:
 passlane add -p
 ```
 
-You can delete a note with the delete command and the -n option.
+You can delete a payment card with the delete command and the `-p` option.
 
 ### Secure notes
 
