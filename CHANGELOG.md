@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- **New vaults use Argon2id** with 32 MiB of memory, 6 passes and 2 lanes. Existing vaults keep their settings until you change them.
+- **`passlane vault kdf`** shows a vault's key derivation settings, and `passlane vault kdf --upgrade` sets the current default, or the values given with `--memory`, `--passes` and `--lanes`. The master password, the keyfile and the second factor stay the same. `vault info` shows the settings too, and a command that opens a vault below the default at a terminal says so, at most once a day. See `docs/features/key-derivation.md`.
+
 - **A phone whose pin was removed is paired again, not recovered from the sheet.** With the pin of the phone that holds a vault's key gone, passlane said that pairing again makes a new identity without the key, and sent the owner to the recovery sheet. The app keeps one identity for every pairing: the same phone paired again (`passlane approvals pair`) is the holder again, and opens the vault. The error at an open, `hwkey status` and the message of `vault add` for an existing vault now say so; the last one adds that on another computer the vault's file must have the same path. The recovery sheet stays the way back when the phone is lost, erased or replaced, and the messages say to look for the key in Phone Key first.
   - Documents and comments: the approval protocol's SPEC and the feature notes say what the code does about the phone's keys (software keys in v1), the response's recipient, HPKE's ephemeral key, `session_revoke` (defined, not used) and the test vectors.
   - `examples/sim-app.rs`: pairing again with the same `--state` file keeps the simulated phone's identity and keys and adds the computer to the paired ones, as the app does.

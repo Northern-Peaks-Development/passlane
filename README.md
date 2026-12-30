@@ -461,6 +461,21 @@ PASSLANE_VAULT=work passlane list --json
 Each vault is unlocked and locked separately, so your personal vault can stay unlocked while the work
 vault stays locked (`passlane unlock --vault work`, `passlane lock --vault work`).
 
+#### Key derivation settings
+
+New vaults use Argon2id with 32 MiB of memory, 6 passes and 2 lanes. An existing vault keeps the settings
+its file has until you change them:
+
+```bash
+# Show the settings of the active vault, or of the vault you name
+passlane vault kdf
+
+# Set the current default; the password, keyfile and second factor stay the same
+passlane vault kdf --upgrade
+```
+
+See [docs/features/key-derivation.md](docs/features/key-derivation.md) for other values and the limits.
+
 ```bash
 ➜ passlane -h
 

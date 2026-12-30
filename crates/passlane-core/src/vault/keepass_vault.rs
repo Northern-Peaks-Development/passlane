@@ -3,7 +3,9 @@ use crate::vault::entities::{
     Address, Credential, Error, Expiry, Note, PaymentCard, SecretField, Totp, TotpCode, codes_at,
     sanitize, stored_website_of, website_of,
 };
-use crate::vault::kdf_params::{KdfLimits, OpenError, check_kdf_limits};
+use crate::vault::kdf_params::{
+    Argon2idSettings, KdfLimits, KdfParams, NEW_VAULT_KDF, OpenError, check_kdf_limits,
+};
 use crate::vault::otp_url::{OtpMetadata, parse_otp_url, parse_otp_url_metadata};
 use crate::vault::summary::{EntryKind, EntrySummary};
 use crate::vault::vault_trait::{NoteVault, PasswordVault, PaymentVault, TotpVault, Vault};
@@ -53,6 +55,10 @@ pub struct KeepassVault {
     /// challenge-response factor, and can neither save nor reload.
     read_only: bool,
 }
+
+/// Why the key derivation of a KDB or KDBX 3 file is not changed.
+pub const NOT_KDBX4: &str = "The key derivation can only be changed in a vault of the KDBX 4 \
+                             format. Save this vault as KDBX 4 with a KeePass app first.";
 
 /// What a vault opened for reading answers to a save or a reload.
 const OPENED_FOR_READING: &str = "This vault was opened for reading, without keeping its key, so \
@@ -500,6 +506,15 @@ struct NodeCredentialValues {
     last_modified: Option<NaiveDateTime>,
 }
 
+/// What a new vault is written with: KDBX 4.1 as keepass-ng writes it, and
+/// [`NEW_VAULT_KDF`] as the key derivation.
+fn new_vault_config() -> DatabaseConfig {
+    DatabaseConfig {
+        kdf_config: NEW_VAULT_KDF.into(),
+        ..DatabaseConfig::default()
+    }
+}
+
 /// What to tell the user before an operation challenges the enrolled factor.
 /// Every open and save issues a fresh challenge, but only a physical key
 /// makes that wait for a touch; a virtual key answers instantly and
@@ -862,7 +877,7 @@ impl KeepassVault {
             validate_for_enrollment(factor)?;
         }
         let challenge_factor = Self::pinned(challenge_factor)?;
-        let mut db = Database::new(DatabaseConfig::default());
+        let mut db = Database::new(new_vault_config());
         db.meta.database_name = Some("Passlane database".to_string());
         // As on every open: a delete removes the entry. With the recycle
         // bin on, an entry deleted in the process that created the vault
@@ -1143,6 +1158,45 @@ impl KeepassVault {
         let previous = std::mem::replace(&mut self.challenge_factor, challenge_factor);
         if let Err(e) = self.save_database() {
             self.challenge_factor = previous;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// The vault's key derivation settings.
+    pub fn kdf_params(&self) -> KdfParams {
+        KdfParams::from(&self.db.config.kdf_config)
+    }
+
+    /// Whether [`Self::update_kdf`] with the default would raise this
+    /// vault's key derivation settings. Never for a file in an older
+    /// format than KDBX 4, whose settings cannot be changed here.
+    pub fn kdf_can_be_upgraded(&self) -> bool {
+        self.is_kdbx4() && self.kdf_params().is_below_default()
+    }
+
+    fn is_kdbx4(&self) -> bool {
+        matches!(self.db.config.version, DatabaseVersion::KDB4(_))
+    }
+
+    /// Set the vault's key derivation and save. The vault then opens with
+    /// the same master password, keyfile and challenge-response factor,
+    /// and the factor is challenged as in every save. Settings that
+    /// [`Argon2idSettings::check`] refuses, or that are above the limits
+    /// this vault was opened with, change nothing. A failed save puts the
+    /// earlier settings back, as they still are in the file.
+    pub fn update_kdf(&mut self, settings: Argon2idSettings) -> Result<(), Error> {
+        self.refuse_if_opened_for_reading()?;
+        settings.check()?;
+        self.kdf_limits
+            .check(&settings.into())
+            .map_err(|exceeded| Error::from(OpenError::KdfLimit(exceeded)))?;
+        if !self.is_kdbx4() {
+            return Err(Error::new(NOT_KDBX4));
+        }
+        let previous = std::mem::replace(&mut self.db.config.kdf_config, settings.into());
+        if let Err(e) = self.save_database() {
+            self.db.config.kdf_config = previous;
             return Err(e);
         }
         Ok(())
@@ -2407,6 +2461,7 @@ impl Vault for KeepassVault {
 mod tests {
     use super::*;
     use crate::vault::entities::AgentPolicy;
+    use crate::vault::kdf_params::read_kdf_params;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
@@ -2458,15 +2513,16 @@ mod tests {
     }
 
     #[test]
-    fn default_database_config_is_kdbx4_with_argon2_kdf() {
-        use keepass_ng::{DatabaseVersion, KdfConfig};
+    fn a_new_vault_is_kdbx4_with_the_new_vault_kdf() {
+        // keepass-ng refuses to write anything but KDBX 4.1.
+        assert_eq!(new_vault_config().version, DatabaseVersion::KDB4(1));
 
-        // KeepassVault::new relies on DatabaseConfig::default(); pin that it
-        // stays KDBX 4.1 + Argon2 rather than legacy AES-KDF. keepass-ng 0.11
-        // refuses to write anything but KDBX 4.1.
-        let config = DatabaseConfig::default();
-        assert_eq!(config.version, DatabaseVersion::KDB4(1));
-        assert!(matches!(config.kdf_config, KdfConfig::Argon2 { .. }));
+        let path = scratch_vault_path();
+        let vault = KeepassVault::new(&path, "pw", None, None).unwrap();
+        assert_eq!(vault.kdf_params(), NEW_VAULT_KDF.into());
+        assert!(!vault.kdf_can_be_upgraded());
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(read_kdf_params(&bytes).unwrap(), Some(NEW_VAULT_KDF.into()));
     }
 
     /// A scratch vault with one entry of each kind, for the
@@ -5924,6 +5980,129 @@ mod tests {
             parallelism: 1,
             version: keepass_ng::Argon2Version::Version13,
         }
+    }
+
+    fn aes(rounds: u64) -> keepass_ng::KdfConfig {
+        keepass_ng::KdfConfig::Aes { rounds }
+    }
+
+    fn settings_in_file(path: &str) -> KdfParams {
+        read_kdf_params(&std::fs::read(path).unwrap())
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn an_upgraded_vault_opens_and_has_the_new_settings() {
+        for kdf in [argon2id(MIB), aes(10)] {
+            let path = scratch_vault_path();
+            vault_file_with_kdf(&path, kdf);
+            let mut vault = KeepassVault::open("pw", &path, None, None).unwrap();
+            vault
+                .save_one_credential(Credential::new(None, "secret", "kept", "user", None, None))
+                .unwrap();
+            // An ordinary save leaves the settings alone.
+            assert_ne!(settings_in_file(&path), NEW_VAULT_KDF.into());
+            assert!(vault.kdf_can_be_upgraded());
+
+            vault.update_kdf(NEW_VAULT_KDF).unwrap();
+            assert_eq!(settings_in_file(&path), NEW_VAULT_KDF.into());
+
+            let reopened = KeepassVault::open("pw", &path, None, None).unwrap();
+            assert_eq!(reopened.kdf_params(), NEW_VAULT_KDF.into());
+            assert!(!reopened.kdf_can_be_upgraded());
+            assert_eq!(reopened.grep(Some("kept")).len(), 1);
+        }
+    }
+
+    #[test]
+    fn an_upgrade_keeps_the_keyfile_and_the_factor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.kdbx").to_str().unwrap().to_string();
+        let keyfile = dir.path().join("key").to_str().unwrap().to_string();
+        std::fs::write(&keyfile, "keyfile content").unwrap();
+        let factor =
+            ChallengeFactor::from_secret_hex("0102030405060708090a0b0c0d0e0f1011121314").unwrap();
+        let mut vault =
+            KeepassVault::new_with_challenge_factor(&path, "pw", Some(&keyfile), Some(&factor))
+                .unwrap();
+
+        // Not the default, which the vault was created with.
+        let settings = Argon2idSettings {
+            lanes: 1,
+            memory_bytes: 2 * NEW_VAULT_KDF.memory_bytes,
+            ..NEW_VAULT_KDF
+        };
+        vault.update_kdf(settings).unwrap();
+        assert_eq!(settings_in_file(&path), settings.into());
+
+        let open = |keyfile: Option<String>, factor| {
+            KeepassVault::open_with_challenge_factor("pw", &path, keyfile, factor)
+        };
+        assert!(open(Some(keyfile.clone()), Some(&factor)).is_ok());
+        assert!(open(None, Some(&factor)).is_err());
+        assert!(open(Some(keyfile), None).is_err());
+    }
+
+    #[test]
+    fn a_refused_or_failed_upgrade_changes_nothing() {
+        let path = scratch_vault_path();
+        vault_file_with_kdf(&path, argon2id(MIB));
+        let mut vault = KeepassVault::open("pw", &path, None, None).unwrap();
+        let before = vault.kdf_params();
+        let bytes = std::fs::read(&path).unwrap();
+
+        for outside in [
+            Argon2idSettings::new(2048, 6, 2),
+            Argon2idSettings::new(32, 1001, 2),
+            Argon2idSettings::new(32, 6, 65),
+            Argon2idSettings::new(32, 1, 2),
+        ] {
+            assert!(vault.update_kdf(outside).is_err(), "{outside:?}");
+            assert_eq!(vault.kdf_params(), before);
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        // Another writer changed the file: the save is refused.
+        vault_file_with_kdf(&path, argon2id(2 * MIB));
+        let error = vault.update_kdf(NEW_VAULT_KDF).unwrap_err();
+        assert!(is_changed_elsewhere(&error), "{}", error.message);
+        assert_eq!(vault.kdf_params(), before);
+
+        let mut reading =
+            KeepassVault::open_for_reading("pw", &path, None, None, KdfLimits::default())
+                .ok()
+                .unwrap();
+        assert_eq!(
+            reading.update_kdf(NEW_VAULT_KDF).unwrap_err().message,
+            OPENED_FOR_READING
+        );
+    }
+
+    /// Settings above the ceiling of this open would lock its caller out.
+    #[test]
+    fn an_upgrade_stays_within_the_limits_the_vault_was_opened_with() {
+        let path = scratch_vault_path();
+        vault_file_with_kdf(&path, argon2id(MIB));
+        let limits = KdfLimits::default().with_argon2_memory(4 * MIB);
+        let mut vault = KeepassVault::open_with_limits("pw", &path, None, None, limits)
+            .ok()
+            .unwrap();
+        assert!(vault.update_kdf(NEW_VAULT_KDF).is_err());
+        assert_eq!(vault.kdf_params(), settings_in_file(&path));
+    }
+
+    #[test]
+    fn the_kdf_of_an_older_file_format_is_not_changed() {
+        let path = scratch_vault_path();
+        vault_file_with_kdf(&path, argon2id(MIB));
+        let mut vault = KeepassVault::open("pw", &path, None, None).unwrap();
+        vault.db.config.version = DatabaseVersion::KDB3(1);
+        assert!(!vault.kdf_can_be_upgraded());
+        assert_eq!(
+            vault.update_kdf(NEW_VAULT_KDF).unwrap_err().message,
+            NOT_KDBX4
+        );
     }
 
     #[test]

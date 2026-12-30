@@ -19,8 +19,13 @@
 //! `None` and keepass-ng's own error for that file is the one reported.
 //! The one thing it reports itself is a number field that is shorter than
 //! the number it holds, which keepass-ng does not expect.
+//!
+//! The settings passlane writes are here too: [`NEW_VAULT_KDF`] is the
+//! one place that says what a new vault gets and what
+//! `passlane vault kdf --upgrade` sets.
 
 use crate::vault::entities::Error;
+use keepass_ng::{Argon2Version, KdfConfig};
 use std::fmt;
 
 /// The four bytes every KeePass file starts with.
@@ -69,6 +74,103 @@ const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
 const GIB: u64 = 1024 * MIB;
 
+/// The key derivation of a new vault, and the target of
+/// `passlane vault kdf --upgrade`: Argon2id with 32 MiB of memory, 6
+/// passes and 2 lanes. To change the default, change this constant.
+///
+/// The memory is chosen so that the vault also opens in the small memory
+/// budget an iOS AutoFill extension gets; the passes then set the work,
+/// and two lanes let a phone and a computer both use two cores for it.
+pub const NEW_VAULT_KDF: Argon2idSettings = Argon2idSettings::new(32, 6, 2);
+
+/// Argon2id settings to write to a vault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Argon2idSettings {
+    /// The memory the derivation fills, in bytes.
+    pub memory_bytes: u64,
+    /// How many times it goes over that memory.
+    pub passes: u64,
+    /// The number of lanes: one thread each.
+    pub lanes: u32,
+}
+
+impl Argon2idSettings {
+    /// Settings with the memory given in MiB.
+    pub const fn new(memory_mib: u64, passes: u64, lanes: u32) -> Self {
+        Self {
+            memory_bytes: memory_mib.saturating_mul(MIB),
+            passes,
+            lanes,
+        }
+    }
+
+    /// Whether these settings may be written to a vault. They have to be
+    /// within [`KdfLimits::default`], or the vault would not open again,
+    /// and not below [`NEW_VAULT_KDF`] (see [`KdfParams::is_below_default`]).
+    pub fn check(&self) -> Result<(), Error> {
+        let limits = KdfLimits::default();
+        let refuse = |what: String| Err(Error::new(&format!("{what} Nothing was changed.")));
+        if self.lanes == 0 || self.lanes > limits.argon2_lanes {
+            return refuse(format!(
+                "The number of lanes has to be from 1 to {}, not {}.",
+                limits.argon2_lanes, self.lanes
+            ));
+        }
+        if self.passes == 0 || self.passes > limits.argon2_passes {
+            return refuse(format!(
+                "The number of passes has to be from 1 to {}, not {}.",
+                limits.argon2_passes, self.passes
+            ));
+        }
+        // Argon2 needs 8 KiB for each lane.
+        let least = 8 * KIB * u64::from(self.lanes);
+        if self.memory_bytes < least || self.memory_bytes > limits.argon2_memory_bytes {
+            return refuse(format!(
+                "The memory has to be from {} to {}, not {}.",
+                size(least),
+                size(limits.argon2_memory_bytes),
+                size(self.memory_bytes)
+            ));
+        }
+        if KdfParams::from(*self).is_below_default() {
+            return refuse(format!(
+                "These settings are below the default ({}): with less memory, use more passes.",
+                KdfParams::from(NEW_VAULT_KDF)
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl From<Argon2idSettings> for KdfParams {
+    fn from(settings: Argon2idSettings) -> Self {
+        KdfParams::Argon2 {
+            variant: Argon2Variant::Argon2id,
+            memory_bytes: settings.memory_bytes,
+            passes: settings.passes,
+            lanes: settings.lanes,
+        }
+    }
+}
+
+impl From<Argon2idSettings> for KdfConfig {
+    fn from(settings: Argon2idSettings) -> Self {
+        KdfConfig::Argon2id {
+            memory: settings.memory_bytes,
+            iterations: settings.passes,
+            parallelism: settings.lanes,
+            version: Argon2Version::Version13,
+        }
+    }
+}
+
+/// Which Argon2 a vault uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Argon2Variant {
+    Argon2d,
+    Argon2id,
+}
+
 /// The key derivation settings a vault file states in its header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KdfParams {
@@ -76,6 +178,7 @@ pub enum KdfParams {
     Aes { rounds: u64 },
     /// Argon2d or Argon2id.
     Argon2 {
+        variant: Argon2Variant,
         /// The memory the derivation fills, in bytes (the header's unit).
         memory_bytes: u64,
         /// How many times it goes over that memory ("iterations").
@@ -83,6 +186,89 @@ pub enum KdfParams {
         /// The number of lanes ("parallelism"): one thread each.
         lanes: u32,
     },
+}
+
+impl KdfParams {
+    /// Whether [`NEW_VAULT_KDF`] would raise these settings: AES-KDF, or
+    /// an Argon2 with less work (memory times passes) than the default
+    /// and no more memory. Settings with more memory than the default are
+    /// not below it, whatever their passes: the default would lower one of
+    /// the two. The variant and the lanes do not count.
+    pub fn is_below_default(&self) -> bool {
+        let work = |memory: u64, passes: u64| u128::from(memory) * u128::from(passes);
+        match *self {
+            KdfParams::Aes { .. } => true,
+            KdfParams::Argon2 {
+                memory_bytes,
+                passes,
+                ..
+            } => {
+                memory_bytes <= NEW_VAULT_KDF.memory_bytes
+                    && work(memory_bytes, passes)
+                        < work(NEW_VAULT_KDF.memory_bytes, NEW_VAULT_KDF.passes)
+            }
+        }
+    }
+}
+
+impl From<&KdfConfig> for KdfParams {
+    fn from(config: &KdfConfig) -> Self {
+        let argon2 = |variant, memory_bytes, passes, lanes| KdfParams::Argon2 {
+            variant,
+            memory_bytes,
+            passes,
+            lanes,
+        };
+        match *config {
+            KdfConfig::Aes { rounds } => KdfParams::Aes { rounds },
+            KdfConfig::Argon2 {
+                memory,
+                iterations,
+                parallelism,
+                ..
+            } => argon2(Argon2Variant::Argon2d, memory, iterations, parallelism),
+            KdfConfig::Argon2id {
+                memory,
+                iterations,
+                parallelism,
+                ..
+            } => argon2(Argon2Variant::Argon2id, memory, iterations, parallelism),
+        }
+    }
+}
+
+/// `Argon2id, 32 MiB of memory, 6 passes, 2 lanes`.
+impl fmt::Display for KdfParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let counted = |n: u64, one: &str, many: &str| {
+            if n == 1 {
+                format!("1 {one}")
+            } else {
+                format!("{n} {many}")
+            }
+        };
+        match *self {
+            KdfParams::Aes { rounds } => {
+                write!(f, "AES-KDF, {}", counted(rounds, "round", "rounds"))
+            }
+            KdfParams::Argon2 {
+                variant,
+                memory_bytes,
+                passes,
+                lanes,
+            } => write!(
+                f,
+                "{}, {} of memory, {}, {}",
+                match variant {
+                    Argon2Variant::Argon2d => "Argon2d",
+                    Argon2Variant::Argon2id => "Argon2id",
+                },
+                size(memory_bytes),
+                counted(passes, "pass", "passes"),
+                counted(u64::from(lanes), "lane", "lanes")
+            ),
+        }
+    }
 }
 
 /// One key derivation setting, as an error names it.
@@ -158,6 +344,7 @@ impl KdfLimits {
                 memory_bytes,
                 passes,
                 lanes,
+                ..
             } => {
                 over(
                     KdfParameter::Argon2Memory,
@@ -302,6 +489,16 @@ pub fn read_kdf_params(vault_bytes: &[u8]) -> Result<Option<KdfParams>, Error> {
         (FORMAT_KDBX, 4) => kdbx4_params(header),
         _ => Ok(None),
     }
+}
+
+/// Whether `vault_bytes` start as a KDBX 4 file: the one format passlane
+/// saves, so the only one whose key derivation it can change.
+pub fn is_kdbx4(vault_bytes: &[u8]) -> bool {
+    let mut header = Reader::new(vault_bytes);
+    header.take(4) == Some(&KEEPASS_IDENTIFIER[..])
+        && header.u32() == Some(FORMAT_KDBX)
+        && header.u16().is_some()
+        && header.u16() == Some(4)
 }
 
 /// KDB: a 32-bit round count at a fixed place.
@@ -465,6 +662,11 @@ impl<'a> Dictionary<'a> {
         };
         if uuid == KDF_ARGON2D || uuid == KDF_ARGON2ID {
             Some(KdfParams::Argon2 {
+                variant: if uuid == KDF_ARGON2ID {
+                    Argon2Variant::Argon2id
+                } else {
+                    Argon2Variant::Argon2d
+                },
                 memory_bytes: u64_of(self.memory)?,
                 passes: u64_of(self.passes)?,
                 lanes: self
@@ -708,6 +910,7 @@ mod tests {
             }))
             .unwrap(),
             Some(KdfParams::Argon2 {
+                variant: Argon2Variant::Argon2d,
                 memory_bytes: 3 * MIB,
                 passes: 5,
                 lanes: 2
@@ -722,6 +925,7 @@ mod tests {
             }))
             .unwrap(),
             Some(KdfParams::Argon2 {
+                variant: Argon2Variant::Argon2id,
                 memory_bytes: 2 * MIB,
                 passes: 3,
                 lanes: 1
@@ -733,12 +937,122 @@ mod tests {
         );
     }
 
+    /// Pinned: a change of the default is a decision, not a side effect.
     #[test]
-    fn the_default_settings_of_a_new_vault_are_within_the_default_limits() {
-        let params = read_kdf_params(&written_with(DatabaseConfig::default().kdf_config))
+    fn a_new_vault_gets_argon2id_with_32_mib_6_passes_and_2_lanes() {
+        assert_eq!(
+            KdfParams::from(NEW_VAULT_KDF),
+            KdfParams::Argon2 {
+                variant: Argon2Variant::Argon2id,
+                memory_bytes: 32 * MIB,
+                passes: 6,
+                lanes: 2
+            }
+        );
+        assert_eq!(
+            KdfParams::from(NEW_VAULT_KDF).to_string(),
+            "Argon2id, 32 MiB of memory, 6 passes, 2 lanes"
+        );
+    }
+
+    #[test]
+    fn the_settings_of_a_new_vault_are_written_and_are_within_the_default_limits() {
+        let bytes = written_with(NEW_VAULT_KDF.into());
+        assert!(is_kdbx4(&bytes));
+        let params = read_kdf_params(&bytes)
             .unwrap()
             .expect("a new vault states its settings");
+        assert_eq!(params, NEW_VAULT_KDF.into());
         assert_eq!(KdfLimits::default().check(&params), Ok(()));
+        NEW_VAULT_KDF.check().unwrap();
+        assert!(!params.is_below_default());
+    }
+
+    #[test]
+    fn settings_the_default_would_raise_are_below_it() {
+        let below = |variant, mib: u64, passes| {
+            KdfParams::Argon2 {
+                variant,
+                memory_bytes: mib * MIB,
+                passes,
+                lanes: 4,
+            }
+            .is_below_default()
+        };
+        let default_mib = NEW_VAULT_KDF.memory_bytes / MIB;
+        let passes = NEW_VAULT_KDF.passes;
+        for variant in [Argon2Variant::Argon2d, Argon2Variant::Argon2id] {
+            assert!(below(variant, default_mib, passes - 1));
+            assert!(below(variant, default_mib / 2, passes));
+            assert!(!below(variant, default_mib, passes));
+            // Less memory with the passes that make up for it.
+            assert!(!below(variant, default_mib / 2, passes * 2));
+            // The default would lower the memory of these.
+            assert!(!below(variant, default_mib * 2, 1));
+        }
+        assert!(KdfParams::Aes { rounds: 100_000 }.is_below_default());
+        assert!(
+            !KdfParams::Argon2 {
+                variant: Argon2Variant::Argon2d,
+                memory_bytes: u64::MAX,
+                passes: u64::MAX,
+                lanes: 1
+            }
+            .is_below_default()
+        );
+    }
+
+    #[test]
+    fn settings_outside_the_limits_or_below_the_default_are_not_written() {
+        let refusal = |mib, passes, lanes| {
+            Argon2idSettings::new(mib, passes, lanes)
+                .check()
+                .unwrap_err()
+                .message
+        };
+        assert!(refusal(1025, 6, 2).contains("The memory has to be from 16 KiB to 1024 MiB"));
+        assert!(refusal(u64::MAX, 6, 2).contains("The memory has to be"));
+        assert!(refusal(0, 6, 2).contains("The memory has to be"));
+        assert!(refusal(64, 0, 2).contains("passes has to be from 1 to 1000, not 0"));
+        assert!(refusal(64, 1001, 2).contains("passes has to be from 1 to 1000, not 1001"));
+        assert!(refusal(64, 6, 0).contains("lanes has to be from 1 to 64, not 0"));
+        assert!(refusal(64, 6, 65).contains("lanes has to be from 1 to 64, not 65"));
+        let below = refusal(
+            NEW_VAULT_KDF.memory_bytes / MIB,
+            NEW_VAULT_KDF.passes - 1,
+            2,
+        );
+        assert!(below.contains("below the default (Argon2id"), "{below}");
+        assert!(below.ends_with("Nothing was changed."), "{below}");
+
+        Argon2idSettings::new(1024, 1000, 64).check().unwrap();
+        Argon2idSettings::new(64, 1, 1).check().unwrap();
+    }
+
+    #[test]
+    fn settings_are_written_out_in_words() {
+        assert_eq!(
+            KdfParams::from(&KdfConfig::Argon2 {
+                memory: 1536 * KIB,
+                iterations: 1,
+                parallelism: 1,
+                version: Argon2Version::Version13,
+            })
+            .to_string(),
+            "Argon2d, 1536 KiB of memory, 1 pass, 1 lane"
+        );
+        assert_eq!(
+            KdfParams::from(&KdfConfig::Aes { rounds: 60000 }).to_string(),
+            "AES-KDF, 60000 rounds"
+        );
+    }
+
+    #[test]
+    fn only_kdbx4_files_are_kdbx4() {
+        assert!(is_kdbx4(&kdbx_start(4)));
+        assert!(!is_kdbx4(&kdbx_start(3)));
+        assert!(!is_kdbx4(&KEEPASS_IDENTIFIER));
+        assert!(!is_kdbx4(b"not a vault"));
     }
 
     #[test]
@@ -776,6 +1090,7 @@ mod tests {
         assert_eq!(
             read_kdf_params(&kdbx4(&[(KDF_PARAMS, twice)])).unwrap(),
             Some(KdfParams::Argon2 {
+                variant: Argon2Variant::Argon2d,
                 memory_bytes: 5 * MIB,
                 passes: 2,
                 lanes: 1
@@ -859,6 +1174,7 @@ mod tests {
     fn limits_name_the_setting_that_is_over() {
         let limits = KdfLimits::default();
         let argon2 = |memory_bytes, passes, lanes| KdfParams::Argon2 {
+            variant: Argon2Variant::Argon2d,
             memory_bytes,
             passes,
             lanes,
@@ -905,6 +1221,7 @@ mod tests {
     fn a_lower_memory_ceiling_is_named_in_its_unit() {
         let limits = KdfLimits::default().with_argon2_memory(64 * MIB);
         let params = KdfParams::Argon2 {
+            variant: Argon2Variant::Argon2d,
             memory_bytes: 256 * MIB,
             passes: 2,
             lanes: 2,
