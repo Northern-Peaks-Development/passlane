@@ -46,10 +46,12 @@ include = [
     "/tests/**",
     "/examples/**",
     "/docs/**",
-    # The documents link to it.
+    # The documents link to these.
     "/page/README.md",
+    "/.claude/skills/passlane/**",
     # Read by the tests.
     "/page/tests/fixtures/**",
+    "/AGENTS.md",
     "/CHANGELOG.md",
     "/CONTRIBUTING.md",
     "/FAQ.md",
