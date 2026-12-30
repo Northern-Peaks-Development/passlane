@@ -660,9 +660,10 @@ fn record_factor_to(
 /// The holder of an already phone-protected vault's key, when such a
 /// vault is registered on this machine (passlane#85): the pinned
 /// approver the vault was enrolled under. Unlike [`choose_holder`]
-/// nothing is paired here — the pairing ceremony creates a fresh
-/// device identity that holds no key for this vault — so with nothing
-/// pinned, the error says where the pin lives instead of offering one.
+/// nothing is paired here: whether a pairing on this machine is enough
+/// depends on the vault's path and on the key still being on the phone,
+/// so with nothing pinned, the error says when it is and where the pin
+/// lives otherwise.
 pub(crate) fn choose_registered_holder(
     peers: Vec<passlane_approval::keys::PeerPin>,
 ) -> Result<passlane_approval::keys::PeerPin, Error> {
