@@ -133,16 +133,20 @@ It fails on a file that does not belong in a crate: only sources, tests and docu
 manifest's `include`; do not widen the script to make it pass. Look at the full list too
 (`cargo package --list -p <crate>`) for anything that should not be public.
 
-Then the dry run, which packs every crate and builds it from its package:
+Then the dry run, which packs every crate and builds it from its package, in a fresh target
+directory every time:
 
 ```bash
-cargo publish --dry-run --locked --allow-dirty \
+CARGO_TARGET_DIR="$(mktemp -d)" cargo publish --dry-run --locked --allow-dirty \
   -p passlane-core -p passlane-approval -p passlane-agent -p passlane
 ```
 
 All in **one** command: `passlane-agent` and `passlane` need crates that are not on crates.io yet,
 and cargo finds them only among the packages of the same call. Leave out a crate whose version is
 already published. `--allow-dirty` is for this dry run before the commit, never for the publish.
+The target directory is fresh because one from an earlier dry run can hold a build of
+`passlane-core` with the same version number and older code, and `passlane` then fails to compile
+against it.
 
 Then the gate of `AGENTS.md`: `cargo fmt --all -- --check`, the build with warnings denied, and
 `cargo test --locked --workspace`.
