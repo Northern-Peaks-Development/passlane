@@ -1,7 +1,7 @@
 ---
 name: passlane-release
 description: Publish a new version of passlane — determine the next semantic version, update CHANGELOG.md, the README and the crate versions, dry-run the publish of the workspace's four crates, commit, create the git tag (vX.Y.Z) that triggers the GitHub release build, and publish the crates to crates.io in dependency order once the build succeeds. Use when the user wants to release, publish, ship, cut, or tag a new version of passlane, or bump its version.
-allowed-tools: Bash(git:*), Bash(cargo:*), Bash(gh:*), Bash(.claude/skills/passlane-release/check-crates.sh:*), Read, Edit
+allowed-tools: Bash(git:*), Bash(cargo:*), Bash(gh:*), Bash(make yanked-check), Bash(grep:*), Bash(.claude/skills/passlane-release/check-crates.sh:*), Read, Edit
 ---
 
 # passlane-release

@@ -15,7 +15,16 @@ trap 'rm -rf "$dir"' EXIT
 exe=""
 case "$archive" in
   *.tar.gz) tar xzf "$archive" -C "$dir" ;;
-  *.zip) unzip -q "$archive" -d "$dir"; exe=.exe ;;
+  *.zip)
+    # 7z is what the Windows runner has (and what made the archive).
+    case "$archive" in /*) path=$archive ;; *) path=$PWD/$archive ;; esac
+    if command -v 7z >/dev/null; then
+      (cd "$dir" && 7z x "$path" >/dev/null)
+    else
+      unzip -q "$path" -d "$dir"
+    fi
+    exe=.exe
+    ;;
   *) echo "not a release archive: $archive" >&2; exit 2 ;;
 esac
 
