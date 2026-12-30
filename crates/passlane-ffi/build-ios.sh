@@ -4,8 +4,27 @@
 #
 # Usage: make ios-framework          (from the repo root)
 #        sh crates/passlane-ffi/build-ios.sh
+#        make ios-framework-tests    (the library for the app's unit tests)
+#        sh crates/passlane-ffi/build-ios.sh --tests
 #
-# Output, in target/ios/ (gitignored build output):
+# Two libraries (passlane#212):
+#   make ios-framework        -> target/ios/        the library the app
+#       ships: passlane-ffi without its `computer-side` feature, so the
+#       exports only the computer's side of the protocol uses are not in
+#       it. The build fails if one is.
+#   make ios-framework-tests  -> target/ios-tests/  the same build with
+#       `computer-side`: for the app's unit tests, which play the computer
+#       in a round trip. Never for an archive. The build fails if the
+#       exports are missing.
+# Each has its own generated PasslaneCore.swift, which matches its own
+# library and not the other one.
+#
+# Both builds map the build machine's paths away (--remap-path-prefix:
+# the home directory, the cargo and rustup homes, this workspace), and
+# both end with a check of the built libraries that fails when one still
+# carries such a path. See "Paths" below.
+#
+# Output, in target/ios/ or target/ios-tests/ (gitignored build output):
 #   PasslaneCore.xcframework/   the linked artifact: a static-lib slice for
 #                               every target below, each carrying the C FFI
 #                               header and module.modulemap in its Headers/
@@ -42,6 +61,25 @@ FFI_MODULE_NAME=passlane_ffiFFI
 # config.toml, so asking cargo is the only reliable answer.
 OUT_DIR=target/ios
 TARGETS="aarch64-apple-ios aarch64-apple-ios-sim"
+# The cargo feature of the test library, and one export symbol of each
+# function it gates (uniffi's name for it): what `nm` is asked about.
+FEATURE=computer-side
+GATED_EXPORTS="approval_ceremony_policy approval_kid
+approval_seal_pairing_request approval_open_pairing_response
+approval_enrollment_challenge approval_enrollment_confirmation_code
+approval_verify_webauthn_assertion"
+
+tests=0
+case "${1:-}" in
+    "") ;;
+    --tests) tests=1; OUT_DIR=target/ios-tests ;;
+    *) echo "usage: build-ios.sh [--tests]" >&2; exit 2 ;;
+esac
+# The feature flags of every passlane-ffi build below: the host build the
+# bindings are read from and the slices must have the same exports, or
+# the generated Swift names functions the library does not have.
+set --
+[ "$tests" -eq 0 ] || set -- --features "$FEATURE"
 
 cd "$(dirname "$0")/../.."
 
@@ -82,10 +120,59 @@ host_triple=$(rustc -vV | sed -n 's/^host: //p')
     exit 1
 }
 
+# Paths. A panic message, and every `file!()` of a dependency, names its
+# source file: /Users/<name>/.cargo/registry/…, the workspace's own
+# directory. Those strings are data of the library, which stripping the
+# app does not remove, so without this the shipped app would name the
+# build machine's user and directories. Each such prefix is mapped to a
+# fixed name:
+#
+#   the home directory                 -> /builder
+#   RUSTUP_HOME (default ~/.rustup)    -> /rustup
+#   CARGO_HOME  (default ~/.cargo)     -> /cargo
+#   this workspace                     -> /passlane
+#
+# rustc takes the last flag that matches a path, so the home directory is
+# first and what is inside it after. Each path is given as the shell has
+# it and as the system resolves it (a home directory behind a symbolic
+# link). The flags go to rustc through CARGO_ENCODED_RUSTFLAGS, whose
+# separator is the 0x1f character, so a path with a space is one flag.
+# What the caller already set (CARGO_ENCODED_RUSTFLAGS, or RUSTFLAGS) is
+# kept and comes first; a mapping the caller already gave is not repeated.
+# The app repository's script/build-framework gives these same four with
+# these same names, so a library built through it is the library built
+# here. Every cargo call below names --target, so these flags reach the
+# library's crates and not build scripts or proc macros, which run on the
+# build machine and are not in the library.
+sep=$(printf '\037')
+flags=${CARGO_ENCODED_RUSTFLAGS:-}
+if [ -z "$flags" ] && [ -n "${RUSTFLAGS:-}" ]; then
+    flags=$(printf '%s' "$RUSTFLAGS" | tr -s ' ' "$sep")
+fi
+# The prefixes the check at the end looks for, one a line.
+machine_paths=
+remap() { # <path> <name>
+    [ -n "$1" ] || return 0
+    for from in "$1" "$(cd "$1" 2>/dev/null && pwd -P || true)"; do
+        [ -n "$from" ] || continue
+        case "$from" in /) continue ;; esac
+        machine_paths="$machine_paths$from
+"
+        case "$sep$flags$sep" in *"$sep--remap-path-prefix=$from=$2$sep"*) continue ;; esac
+        flags="${flags:+$flags$sep}--remap-path-prefix=$from=$2"
+    done
+}
+remap "${HOME:-}" /builder
+remap "${RUSTUP_HOME:-${HOME:+$HOME/.rustup}}" /rustup
+remap "${CARGO_HOME:-${HOME:+$HOME/.cargo}}" /cargo
+remap "$PWD" /passlane
+export CARGO_ENCODED_RUSTFLAGS="$flags"
+unset RUSTFLAGS
+
 # 1. Host build: the Swift bindgen reads the component metadata straight
 #    out of the compiled cdylib (--library mode), so the bindings cannot
 #    drift from the scaffolding.
-cargo build --release --locked -p passlane-ffi --target "$host_triple"
+cargo build --release --locked -p passlane-ffi "$@" --target "$host_triple"
 host_lib=$target_dir/$host_triple/release/libpasslane_ffi.dylib
 
 # 2. The binding artifacts, generated into a staging dir and placed where
@@ -116,8 +203,57 @@ mv "$stage/$FFI_MODULE_NAME.modulemap" "$headers/module.modulemap"
 
 # 3. The static libs, one release build per slice.
 for t in $TARGETS; do
-    cargo build --release --locked -p passlane-ffi --no-default-features --target "$t"
+    cargo build --release --locked -p passlane-ffi --no-default-features "$@" --target "$t"
 done
+
+# 3a. What the slices must and must not hold, read off the libraries
+#     themselves before anything is packed.
+#
+#     Paths: no slice may carry one of the prefixes mapped above. The
+#     count is printed either way, so a pull request can quote it.
+#     Exports: the shipped library defines none of the computer's side;
+#     the test library defines every one.
+failed=0
+for t in $TARGETS; do
+    lib=$target_dir/$t/release/libpasslane_ffi.a
+    strings_out=$OUT_DIR/strings.txt
+    strings -a "$lib" > "$strings_out"
+    total=0
+    while IFS= read -r prefix; do
+        [ -n "$prefix" ] || continue
+        n=$(grep -cF -- "$prefix" "$strings_out" || true)
+        total=$((total + n))
+    done <<EOF_PATHS
+$machine_paths
+EOF_PATHS
+    remapped=$(grep -cE '^/(builder|rustup|cargo|passlane)/' "$strings_out" || true)
+    rm -f "$strings_out"
+    echo "paths of this machine in $t: $total (strings that start with a mapped name: $remapped)"
+    if [ "$total" -ne 0 ]; then
+        echo "error: $lib carries paths of the build machine" >&2
+        failed=1
+    fi
+
+    defined=$(nm -g -U "$lib" 2>/dev/null | awk '{print $NF}' | sort -u)
+    for export in $GATED_EXPORTS; do
+        symbol=_uniffi_passlane_ffi_fn_func_$export
+        if printf '%s\n' "$defined" | grep -qx -- "$symbol"; then present=1; else present=0; fi
+        if [ "$tests" -eq 0 ] && [ "$present" -eq 1 ]; then
+            echo "error: the shipped library ($t) exports $export, which is behind '$FEATURE'" >&2
+            failed=1
+        fi
+        if [ "$tests" -eq 1 ] && [ "$present" -eq 0 ]; then
+            echo "error: the test library ($t) does not export $export" >&2
+            failed=1
+        fi
+    done
+done
+[ "$failed" -eq 0 ] || exit 1
+if [ "$tests" -eq 0 ]; then
+    echo "exports behind '$FEATURE' in the library: none"
+else
+    echo "exports behind '$FEATURE' in the library: all (a test library, never for an archive)"
+fi
 
 # 4. Assemble the xcframework: one -library per slice, all carrying the
 #    same headers dir. xcodebuild picks the slice matching the consumer's
@@ -139,6 +275,14 @@ rm -rf "$stage" "$headers"
 test -f "$OUT_DIR/$MODULE_NAME.xcframework/Info.plist"
 test -f "$OUT_DIR/$MODULE_NAME.swift"
 find "$OUT_DIR/$MODULE_NAME.xcframework" -name module.modulemap | grep -q .
+
+# The generated Swift agrees with the library: it names the computer's
+# functions in the test build and in no other.
+if grep -q 'approvalSealPairingRequest' "$OUT_DIR/$MODULE_NAME.swift"; then swift_has=1; else swift_has=0; fi
+if [ "$swift_has" -ne "$tests" ]; then
+    echo "error: $OUT_DIR/$MODULE_NAME.swift does not match the library's exports" >&2
+    exit 1
+fi
 
 echo "$MODULE_NAME.xcframework and $MODULE_NAME.swift are in $OUT_DIR/:"
 find "$OUT_DIR/$MODULE_NAME.xcframework" -name '*.a' -exec lipo -info {} \; | sed 's/^/  /'

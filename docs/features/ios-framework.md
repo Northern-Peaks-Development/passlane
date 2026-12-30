@@ -91,9 +91,9 @@ What the app drives:
   Each confirmation-code function is an Argon2id derivation over 64 MiB
   (SPEC §5) and takes a few tenths of a second: call it off the main
   thread, and in the app, not in an extension with a small memory limit.
-  The CLI-role halves (`approvalSealPairingRequest`,
-  `approvalOpenPairingResponse`) are exposed for symmetry and the
-  round-trip tests.
+  The computer's halves (`approvalSealPairingRequest`,
+  `approvalOpenPairingResponse`) are in the test library only (see "Two
+  libraries" below).
 - **Approving** — `approvalOpenRequest` verifies a request envelope
   (pin check, freshness, signature, replay) and returns an
   `OpenedApprovalRequest` whose `view()` feeds the approval screen
@@ -115,12 +115,12 @@ What the app drives:
   another version's rules, and the surface offers none.
 - **Enrollment (the sheet scan-back check)** —
   `approvalGeneratePhoneKeySecret` for the key the recovery sheet
-  carries, plus the `approvalEnrollmentChallenge` /
-  `approvalEnrollmentConfirmationCode` /
-  `approvalVerifyWebauthnAssertion` trio of the Phase 0 ceremony.
+  carries. The approval page's enrollment checks
+  (`approvalEnrollmentChallenge`, `approvalEnrollmentConfirmationCode`,
+  `approvalVerifyWebauthnAssertion`) are in the test library only.
 - **Pins and routing** — `ApprovalPeerPin` (public material, the pin's
-  exact persisted form), `approvalNewPin`, `approvalPinEncKid`,
-  `approvalKid`.
+  exact persisted form), `approvalNewPin`, `approvalPinEncKid`.
+  `approvalKid` is in the test library only.
 
 The identity is `ApprovalIdentity` — software keys in v1, restored per
 run from the Keychain bytes its secret accessors hand out. A
@@ -231,20 +231,98 @@ directly, proving the app opens and answers what the CLI seals.
 ## Prerequisites and reproducibility
 
 - Xcode (for `xcodebuild`) — `sudo xcode-select -s /Applications/Xcode.app`
-- rustup targets: `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`
+- rustup. The compiler and the two iOS targets are named by
+  `rust-toolchain.toml` at the root of the repository; rustup installs
+  them on the first cargo call in the checkout (or at once, with
+  `rustup toolchain install` and no argument). No `rustup target add`.
 - Nothing to `cargo install`: `uniffi-bindgen` has shipped no binaries
   since UniFFI ~0.30, so the CLI is a workspace bin
   (`crates/uniffi-bindgen-swift`), resolved by `cargo run` on the same
   UniFFI version line as the `passlane-ffi` scaffolding — the generated
   bindings and the Rust side cannot mismatch.
 
-Every cargo invocation in the script passes `--locked`, so the build
-resolves exactly the checked-in dependency set. That pins the crate
-versions — not the binaries: CI's `stable` toolchain and `macos-latest`
-runner image float, so the same revision can produce different bytes
-across a toolchain or SDK update.
+Three things are fixed for a build of one revision (passlane#212):
 
-The output location is fixed at `target/ios/` (the consumer contract);
+- **The crate versions.** Every cargo invocation in `build-ios.sh` and
+  in `generate-bindings.sh` passes `--locked`, so the build resolves
+  exactly the checked-in dependency set. CI's `yanked` job fails when
+  `Cargo.lock` names a version that crates.io has yanked
+  (`tests/yanked/check.py`, also `make yanked-check`).
+- **The compiler.** `rust-toolchain.toml` names one Rust release, and
+  every build uses it: `make ios-framework`, the app repository's build
+  of its pin, CI and the release workflow (their jobs run
+  `rustup toolchain install`, which reads the file, and name no channel).
+  The manifests' `rust-version` remains the minimum a build accepts.
+  Moving the compiler is a change to that one file, with the gate run
+  again.
+- **The paths in the library.** See the next section.
+
+What is not fixed: Xcode and the SDK (the `macos-latest` runner image
+floats, and so does the Xcode of the Mac that builds the app), so two
+builds of one revision need not be the same bytes.
+
+### No path of the build machine in the library
+
+A panic message names its source file, and the files of the
+dependencies are under the build machine's home directory
+(`~/.cargo/registry/…`). Those strings are data of the static library,
+and stripping the app does not remove them. `build-ios.sh` maps each
+such prefix to a fixed name with `--remap-path-prefix`:
+
+| Path on the build machine | In the library |
+|---|---|
+| the home directory | `/builder` |
+| `RUSTUP_HOME` (default `~/.rustup`) | `/rustup` |
+| `CARGO_HOME` (default `~/.cargo`) | `/cargo` |
+| the passlane checkout | `/passlane` |
+
+The flags are added to what the caller set in `CARGO_ENCODED_RUSTFLAGS`
+(or `RUSTFLAGS`), and a mapping the caller already gave is not
+repeated. The app repository's `script/build-framework` gives the same
+four with the same names, so its build and a plain `make ios-framework`
+compile the same thing; the app's script no longer has to give them.
+
+After the slices are built the script runs `strings` over each and
+counts the lines that contain one of those prefixes as the machine has
+them. It prints the count and fails when it is not zero:
+
+```
+paths of this machine in aarch64-apple-ios: 0 (strings that start with a mapped name: 388)
+```
+
+The second number is the count of strings that start with one of the
+four names: the paths that were mapped.
+
+### Two libraries: the one that ships and the one for tests
+
+Seven exports of `passlane-ffi` are the computer's part of the approval
+protocol: `approvalCeremonyPolicy`, `approvalKid`,
+`approvalSealPairingRequest`, `approvalOpenPairingResponse`,
+`approvalEnrollmentChallenge`, `approvalEnrollmentConfirmationCode` and
+`approvalVerifyWebauthnAssertion`. The app is the phone's side and calls
+none of them; its unit tests call three, to play the computer in a
+round trip. They are behind the cargo feature **`computer-side`** of
+`passlane-ffi` (`src/approval/computer_side.rs`), which is off by
+default.
+
+| Command | Output | `computer-side` | For |
+|---|---|---|---|
+| `make ios-framework` | `target/ios/` | off | the app: every build that can be archived |
+| `make ios-framework-tests` | `target/ios-tests/` | on | the app's unit tests |
+
+Each directory holds a `PasslaneCore.xcframework` and the
+`PasslaneCore.swift` generated from that library. The two Swift files
+differ (one has the seven functions), and a Swift file works only with
+its own library: the generated code checks the library's exports when
+it loads.
+
+Both builds read the result off the built slices with `nm`: the
+shipped library must define none of the seven, the test library all of
+them, and the build fails otherwise. Both libraries get the path
+mapping and its check.
+
+The output location is fixed at `target/ios/` (the consumer contract;
+`target/ios-tests/` for the test library);
 the build inputs follow `CARGO_TARGET_DIR` / `.cargo/config.toml`
 wherever cargo actually writes them — the script asks cargo for its
 target directory rather than assuming `target/`. An ambient
@@ -252,13 +330,18 @@ target directory rather than assuming `target/`. An ambient
 could carry one for its other Rust work) is likewise overridden: every
 cargo invocation in the script pins `--target` explicitly, the host
 build and the bindgen runs to the host triple. And if anyone points
-cargo's target directory inside `target/ios/` — which this pipeline
-clears on every run — the script refuses rather than eat the cache.
+cargo's target directory inside the output directory — which this
+pipeline clears on every run — the script refuses rather than eat the
+cache.
 
 ## How it is verified
 
 - CI (`ios-framework` job) runs the script from a clean checkout on every
   PR and push, asserts the framework structure, and uploads the artifact.
+  The script's own checks run there too: no path of the runner in a
+  slice, none of the `computer-side` exports in the shipped library. The
+  job also builds the test library (`make ios-framework-tests`), which
+  is not uploaded.
 - The acceptance test for the pipeline: a blank xcodegen SwiftUI app in a
   scratch directory that links the framework and compiles
   `PasslaneCore.swift` (nothing else), built for the iPhone simulator and

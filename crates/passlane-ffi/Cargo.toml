@@ -28,7 +28,23 @@ zeroize = "1.8"
 # same 0.8 line as passlane-approval's.
 rand = "0.8"
 
+[features]
+# The exports only the computer's side of the protocol uses
+# (src/approval/computer_side.rs): sealing a pairing request, opening a
+# pairing response, a key id from a bare public key, the ceremony policy
+# and the approval page's enrollment checks. Off by default, and
+# `make ios-framework` builds without it: the library the app ships
+# carries none of them. Tests that play the computer in a round trip build
+# with it — this crate's own (the dev-dependency below) and the app's unit
+# tests (`make ios-framework-tests`).
+computer-side = []
+
 [dev-dependencies]
+# The crate itself, with `computer-side`: cargo turns a feature on for the
+# tests of a package when a dev-dependency asks for it, so `cargo test`
+# always has the computer's halves, and a plain `cargo build` (no test
+# target, so no dev-dependency) never does.
+passlane-ffi = { path = ".", features = ["computer-side"] }
 tempfile = "3.24.0"
 # The approval-surface tests play the CLI side of each round-trip with the
 # protocol crate directly (proving the FFI opens exactly what the CLI

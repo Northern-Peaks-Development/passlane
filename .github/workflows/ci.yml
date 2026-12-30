@@ -10,6 +10,11 @@ on:
 permissions:
   contents: read
 
+# The compiler of every job is the one rust-toolchain.toml names
+# (passlane#212): `rustup toolchain install` with no argument installs
+# that release with the components and targets the file lists, and every
+# cargo call in the checkout then uses it. No job names a channel.
+
 jobs:
   fmt:
     # The workspace is formatted with rustfmt's defaults (no rustfmt.toml):
@@ -18,16 +23,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
+      - run: rustup toolchain install
       - run: cargo fmt --all -- --check
 
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup toolchain install
       - run: cargo build --locked --workspace --all-targets
       - run: cargo test --locked --workspace
       # passlane-core without its `usb` feature is the mobile (iOS/FFI)
@@ -51,7 +54,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup toolchain install
       - run: cargo build --locked --workspace --all-targets
       - run: cargo test --locked --workspace --no-fail-fast
       - run: cargo test --locked --bin passlane the_real_ -- --ignored
@@ -100,9 +103,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - run: rustup toolchain install
       - run: cargo build --locked -p passlane-core --no-default-features --target aarch64-apple-ios
       - run: cargo build --locked -p passlane-core --no-default-features --target aarch64-apple-ios-sim
       - run: cargo build --locked -p passlane-ffi --target aarch64-apple-ios
@@ -118,10 +119,15 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - run: rustup toolchain install
+      # The library the app ships. The build itself fails when a slice
+      # carries a path of the build machine, or an export of the
+      # `computer-side` feature (crates/passlane-ffi/build-ios.sh, step 3a).
       - run: make ios-framework
+      # The library of the app's unit tests: the same build with
+      # `computer-side`, into target/ios-tests/. Built here so that it
+      # cannot stop building unnoticed; only target/ios/ is uploaded.
+      - run: make ios-framework-tests
       - name: Verify the artifact
         run: |
           test -f target/ios/PasslaneCore.xcframework/Info.plist
@@ -136,6 +142,19 @@ jobs:
           name: PasslaneCore.xcframework
           path: target/ios/
           if-no-files-found: error
+
+  yanked:
+    # A version that crates.io has yanked stays downloadable for a lock
+    # file that names it, so --locked builds say nothing (passlane#212).
+    # This reads each locked version's record from the crates.io index
+    # and fails on a yanked one, naming the `cargo update -p` that moves
+    # it. A version can be yanked on any day: when this job turns red on
+    # a change that did not touch Cargo.lock, that is what happened.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tests/yanked/check.py --selftest
+      - run: python3 tests/yanked/check.py
 
   audit:
     runs-on: ubuntu-latest
@@ -163,7 +182,7 @@ jobs:
           # libdbus one, see Cargo.toml). The step below fails the day
           # that stops being true.
           ignore: RUSTSEC-2026-0543,RUSTSEC-2026-0542,RUSTSEC-2025-0057,RUSTSEC-2026-0173,RUSTSEC-2026-0724
-      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup toolchain install
       - name: zbus is in Cargo.lock but in no build
         run: |
           used=$(cargo tree --locked --workspace --all-features --target all --prefix none -i zbus 2>/dev/null || true)
