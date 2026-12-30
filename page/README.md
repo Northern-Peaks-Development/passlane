@@ -102,7 +102,8 @@ same envelopes, a different carrier.
 
 `.well-known/apple-app-site-association` (passlane#103) is the one file
 iOS reads to decide that a tapped link belongs to the app. It must agree
-with the passlane-ios `project.yml`, which is the source of truth:
+with the app's project settings (`project.yml` in the app's private
+repository), which are the source of truth:
 
 - **The app ID** is `V5838KQK7K.com.anssip.passlane` — the development
   team (`DEVELOPMENT_TEAM`) and the app target's bundle id

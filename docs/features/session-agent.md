@@ -4,7 +4,7 @@ The session agent is passlane's `ssh-agent`: a small, long-running
 daemon that holds vault unlock factors and timed approvals **in memory
 only**, until they expire, are revoked, the agent is locked, or it stops.
 It exists so that one approval can serve many CLI uses without anything
-secret ever being written to disk (passlane#54, [passlane-ios PLAN §3.1]).
+secret ever being written to disk (passlane#54).
 
 ```
 $ passlane-agent &
@@ -92,11 +92,9 @@ password prompt and no keychain write happens until the session ends.
 (`--max-session-secs`, default 3600 = the approval protocol's default).
 The one-hour tier is a deliberate decision (passlane#94): the first
 15-minute tier was shorter than a desk work session, and timed sessions
-are the normal mode for unattended work ([passlane-ios PLAN
-§3.2](https://github.com/Northern-Peaks-Development/passlane-ios/blob/main/PLAN.md)). The
-trade-off: for the window's duration, a held answer opens the vault
-without re-asking — the cap is exactly the width of that door. The cap
-is a hard ceiling of **8 hours** even when configured higher:
+are the normal mode for unattended work. The trade-off: for the
+window's duration, a held answer opens the vault without re-asking — the
+cap is exactly the width of that door. The cap is a hard ceiling of **8 hours** even when configured higher:
 long-lived unlock factors widen the window on a compromised host. The
 agent refuses over-cap requests with a `too_long` error rather than
 silently clamping them.
@@ -391,6 +389,10 @@ or, on one path, about to drop an approval the approver asked to hold:
 
 How it starts the daemon:
 
+- the release archives for macOS and Linux hold `passlane` and
+  `passlane-agent` (from the release after 4.0.0), so both are found when
+  they are unpacked into one directory. The Windows archive holds
+  `passlane` alone: the agent does not run there;
 - the `passlane-agent` binary is located **next to the running `passlane`
   executable** first — beside the real file once symlinks are resolved
   (a `~/bin/passlane` symlink into a `target/release` checkout finds the
@@ -500,8 +502,8 @@ systemctl --user enable --now passlane-agent.service
 - **Local, same-user trust domain.** The 0600 socket restricts access
   to the user's own processes. Anything running as the same user can
   already read an open vault or the keychain entry; the agent does not
-  (and cannot, in-process) defend against a fully compromised host —
-  see PLAN §2.3. What it *does* provide: bounded, revocable,
+  (and cannot, in-process) defend against a fully compromised host.
+  What it *does* provide: bounded, revocable,
   never-on-disk key material instead of an unbounded keychain copy.
 - **IPC buffers** holding serialized secrets are zeroized on both sides
   after use; `Debug` output redacts them; log lines never contain them.

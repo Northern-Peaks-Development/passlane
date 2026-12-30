@@ -39,17 +39,14 @@ pub struct Policy {
     ///
     /// The decision (passlane#94): **one hour** (3600). The first tier
     /// was 15 minutes, and a desk work session outgrew it — timed
-    /// sessions are the normal mode for unattended work ([passlane-ios
-    /// PLAN §3.2]: "A read-only agent reuses one approval until the
-    /// session expires"), so a tier shorter than a sitting kept
-    /// re-asking mid-session. The trade-off, recorded here because
-    /// everything follows this one number: for the window's duration,
+    /// sessions are the normal mode for unattended work (a read-only
+    /// agent reuses one approval until the session expires), so a
+    /// tier shorter than a sitting kept re-asking mid-session. The
+    /// trade-off, recorded here because everything follows this one number: for the window's duration,
     /// a held answer opens the vault without re-asking — a longer cap
     /// widens exactly that window. The CLI's request policy (what
     /// unlock requests offer), the session agent's default cap, and
     /// the app's scope-picker label all track this value.
-    ///
-    /// [passlane-ios PLAN §3.2]: https://github.com/Northern-Peaks-Development/passlane-ios/blob/main/PLAN.md
     pub max_session_secs: u64,
 }
 impl Default for Policy {

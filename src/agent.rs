@@ -1,5 +1,5 @@
 //! The per-entry agent policy (`agent = never | ask | allow`) and the CLI
-//! side of its approval flow (passlane#50, PLAN §3.3 Phase 0).
+//! side of its approval flow (passlane#50).
 //!
 //! Entries carry their policy as a standard KeePass custom attribute so it
 //! survives round-trips through other KeePass clients. The CLI enforces it

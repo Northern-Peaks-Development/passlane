@@ -41,8 +41,8 @@ agent workflows on a dedicated vault if that matters.
 
 The policy governs **agent-facing reveals**: passlane output that a program
 (an AI agent, a script) consumes, as opposed to the owner's own interactive
-use. It is the CLI half of the approvals feature (passlane#50,
-[passlane-ios PLAN §3.3]); the approver half is the link transport — the
+use. It is the CLI half of the approvals feature (passlane#50);
+the approver half is the link transport — the
 Passlane app or the [static approval page].
 
 ## Semantics

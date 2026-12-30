@@ -1238,7 +1238,7 @@ Bugs found while reading and running the code, independent of the design. One is
   mitigation.
 - **The iOS app's screens**, including what the app calls an approval with a time limit. The CLI's
   tip must use the app's own words once they are fixed.
-- **Bluetooth** (passlane-ios#7) removes the scan and the paste. The block of section 3 then loses
+- **Bluetooth** removes the scan and the paste. The block of section 3 then loses
   its QR code and prompt and keeps its heading and expiry; nothing in this design stands in its
   way.
 - **The hardware-key (YubiKey) variants** of these flows get the same order, prompts and closing

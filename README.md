@@ -169,10 +169,12 @@ The REPL supports **tab completion** for commands and types, and **command histo
 
 1. Download the [latest release](https://github.com/Northern-Peaks-Development/passlane/releases)
 2. Unpack the archive
-3. Place the unarchived binary `passlane` to your $PATH
+3. Move the programs in it to a directory on your `$PATH`
 
-The archive holds `passlane` alone. The [session agent](#session-agent-unlocking-memory-only-ssh-agent-style),
-`passlane-agent`, is a separate program for macOS and Linux: install it with cargo or build it from source, as below.
+The archives for macOS and Linux hold two programs: `passlane`, and `passlane-agent`, the
+[session agent](#session-agent-unlocking-memory-only-ssh-agent-style). Put both in the same directory: `passlane` looks
+for the agent next to itself first. The Windows archive holds `passlane` alone, because the session agent runs on macOS
+and Linux only.
 
 ### With cargo
 
