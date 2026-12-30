@@ -908,7 +908,7 @@ that runs without a terminal.
 | `agent`           | What a program gets                                             |
 | ----------------- | --------------------------------------------------------------- |
 | `never` (default) | the entry is listed, its secret fields are withheld             |
-| `ask`             | the secret, after you approve the request                       |
+| `ask`             | withheld until you approve; then the same command, run again, gets the secret |
 | `allow`           | the secret                                                      |
 
 What you do yourself at a terminal (`show`, the clipboard, `edit`, the REPL) is not limited by `never`; an `ask` entry

@@ -2962,6 +2962,7 @@ dependencies = [
  "chrono",
  "keepass-ng",
  "log",
+ "percent-encoding",
  "rand 0.8.8",
  "serde",
  "serde_json",

@@ -1279,6 +1279,47 @@ mod tests {
         assert_eq!(totp.digits, 8);
     }
 
+    /// What is typed or imported is what a vault gives back, however often
+    /// the entry is saved from what was read.
+    #[test]
+    fn totp_label_and_issuer_survive_the_vault() {
+        use passlane_core::vault::keepass_vault::KeepassVault;
+        use passlane_core::vault::summary::EntryKind;
+        use passlane_core::vault::vault_trait::TotpVault;
+
+        const SECRET: &str = "JBSWY3DPEHPK3PXP";
+        let entry = |id: Option<&uuid::Uuid>, label: &str, issuer: &str| {
+            let url = format_totp_url(label, SECRET, issuer, 30, "SHA1", 6);
+            Totp::new(id, &url, label, issuer, SECRET, "SHA1", 30, 6, None)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("labels.kdbx");
+        let mut vault =
+            KeepassVault::new(path.to_str().unwrap(), "labels-password", None, None).unwrap();
+        for (label, issuer) in [
+            ("Example Mail", "Example Inc"),
+            ("Example Mail:alice smith", "Example: Mail"),
+            ("100%", "50% off"),
+            ("100%25", "a%20b"),
+            ("Käyttäjä:Åsa", "Yhtiö Ä"),
+        ] {
+            vault.save_totp(&entry(None, label, issuer)).unwrap();
+            for _ in 0..2 {
+                let read = vault.find_totp(None).remove(0);
+                assert_eq!(read.label(), label);
+                assert_eq!(read.issuer(), issuer);
+                assert_eq!(vault.summaries(EntryKind::Totp, None)[0].title, label);
+                assert_eq!(vault.find_totp(Some(label)).len(), 1, "{label}");
+                // An edit that keeps every answer.
+                let kept = entry(Some(read.id()), read.label(), read.issuer());
+                assert_eq!(kept.url(), read.url());
+                vault.update_totp(kept).unwrap();
+            }
+            let id = *vault.find_totp(None)[0].id();
+            vault.delete_totp(&id).unwrap();
+        }
+    }
+
     #[test]
     fn totp_url_percent_encodes_components() {
         use keepass_ng::db::TOTP;

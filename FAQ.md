@@ -5,7 +5,7 @@ and other KeePass clients. For the full picture see
 [docs/features/phone-held-key.md](docs/features/phone-held-key.md) (the
 runbook), [docs/features/session-agent.md](docs/features/session-agent.md)
 (what holds answers between commands) and
-[crates/passlane-approval/SPEC.md](crates/passlane-approval/SPEC.md) (the
+[crates/passlane-approval/SPEC.md](https://github.com/Northern-Peaks-Development/passlane/blob/master/crates/passlane-approval/SPEC.md) (the
 protocol).
 
 ## Can I unlock my vault with my iPhone?
@@ -129,5 +129,5 @@ a backup of that secret — which is exactly what the recovery sheet is.
   [docs/features/agent-approvals.md](docs/features/agent-approvals.md)
 - The session agent (what holds unlock answers in memory):
   [docs/features/session-agent.md](docs/features/session-agent.md)
-- The protocol: [crates/passlane-approval/SPEC.md](crates/passlane-approval/SPEC.md)
+- The protocol: [crates/passlane-approval/SPEC.md](https://github.com/Northern-Peaks-Development/passlane/blob/master/crates/passlane-approval/SPEC.md)
 - The iPhone app: [northernpeaks.dev/passlane](https://northernpeaks.dev/passlane/)

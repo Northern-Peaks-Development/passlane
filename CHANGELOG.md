@@ -14,7 +14,7 @@ Your vaults and `~/.passlane` stay as they are, and nothing has to be converted.
 - **Scripts that answer prompts (`expect`):** the password prompt reads `Master password of vault 'work':` (it read `Please enter master password of vault 'work'`). `add` opens the vault before it asks for the entry's fields. The questions of `init` and `vault add` have new texts and a new order.
 - **Scripts that import CSV files:** a row whose entry is already in the vault is skipped; add `--duplicates` to import every row. The result line reads `Imported 1 entry` for one, and `Imported 2 entries, skipped 1 already in the vault` when rows were skipped.
 - **Scripts that export:** give the path of a regular file. A symbolic link is refused on macOS and Linux.
-- **Jobs without a terminal:** a command that would have to ask something ends with an error and does not wait. Run `passlane unlock` once, or `passlane unlock --session` for a limited time. A vault with a hardware key needs its touch, so it cannot be opened by such a job.
+- **Jobs without a terminal:** a command that would have to ask something ends with an error and does not wait. Run `passlane unlock` once, or `passlane unlock --session` for a limited time. A vault whose second factor is a connected hardware key (a YubiKey) needs a touch every time, so such a job cannot open it.
 - **`hwkey remove`** asks for a confirmation and needs a terminal.
 - **`delete` with the answer `a`** deletes the listed entries, of every type, after a confirmation.
 - **Windows and Linux: run `passlane unlock` again.** The master password is now kept in Credential Manager and in the Secret Service. On a Linux system without a Secret Service use `passlane unlock --session`.
@@ -52,6 +52,7 @@ Your vaults and `~/.passlane` stay as they are, and nothing has to be converted.
 ### Fixed
 
 - One-time codes have 6 digits for an entry whose `otpauth://` URL does not say how many.
+- The label of a one-time-password entry is shown, searched and exported as text: `Example Mail`, not `Example%20Mail`. An entry that still shows `%20` was saved that way by an earlier `edit -o`; `edit -o` corrects it.
 - An entry whose period or digit count gives no code is reported by name, and other entries are not affected.
 - Ctrl+C or Esc at a prompt ends the command with `Cancelled.` and a non-zero exit code (130 for Ctrl+C).
 - Ctrl+C works in the REPL after a password was copied to the clipboard.
