@@ -2,9 +2,12 @@
 //! stopped. Foreground by design — launchd/systemd/user-session managers
 //! own the lifetime (see docs/features/session-agent.md).
 
+#[cfg(unix)]
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
 
+#[cfg(unix)]
 use clap::{Command, arg};
 #[cfg(unix)]
 use passlane_agent::AgentError;

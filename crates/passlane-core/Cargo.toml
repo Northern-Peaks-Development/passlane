@@ -25,7 +25,6 @@ serde = { version = "1.0.198", features = ["derive"] }
 # The digest of the vault file a save compares before it replaces the file.
 # Already in the tree: the version keepass-ng depends on.
 sha2 = "0.11"
-serde_json = "1.0.116"
 uuid = { version = "1.8.0", features = ["v4", "serde"] }
 # `derive` so ChallengeFactor can zeroize its secret on drop; not a default
 # feature of zeroize 1.9.
@@ -33,6 +32,8 @@ zeroize = { version = "1.8", features = ["derive"] }
 
 [dev-dependencies]
 tempfile = "3.24.0"
+# The serialized form of the entities is checked in tests only.
+serde_json = "1.0.116"
 
 [features]
 default = []

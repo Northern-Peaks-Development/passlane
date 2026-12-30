@@ -178,6 +178,8 @@ pub(crate) fn dir_path() -> PathBuf {
 /// vault registry, the active-vault pointer, per-vault completion caches):
 /// other local users must not even see the filenames.
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    // Only the Unix mode below changes the builder.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {

@@ -34,6 +34,12 @@
 //!    the answer is unfinished and more input is already waiting — a
 //!    paste delivers its lines at once, a person does not.
 
+// The line reader below is driven by the Unix terminal code only. On
+// other platforms the prompts read a plain line, and nothing but this
+// file's tests uses the reader, so a build without tests would call it
+// dead there.
+#![cfg_attr(not(unix), allow(dead_code))]
+
 use zeroize::Zeroizing;
 
 /// What one input byte did to the line being read.

@@ -640,7 +640,9 @@ pub fn set_current(vault: VaultConfig) {
 }
 
 /// Test-only: forget the process-global current vault again.
+// Its callers are tests that talk to an agent, which are Unix-only.
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub fn clear_current_for_tests() {
     let mut current = CURRENT
         .write()

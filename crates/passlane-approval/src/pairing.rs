@@ -538,7 +538,7 @@ mod tests {
             &request,
             DeviceInfo {
                 kind: "phone".into(),
-                name: "anssi-iphone".into(),
+                name: "my-iphone".into(),
                 version: "1".into(),
             },
             now,
@@ -554,7 +554,7 @@ mod tests {
             phone_pin.sig_pub,
             hex_encode(&phone.verifying_key().to_sec1_bytes())
         );
-        assert_eq!(phone_pin.label, "anssi-iphone");
+        assert_eq!(phone_pin.label, "my-iphone");
     }
 
     #[test]

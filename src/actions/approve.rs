@@ -367,10 +367,6 @@ fn denied_message(kind: RequestKind, vault: &str, rid: &str, why: &str) -> Strin
 mod tests {
     use super::*;
 
-    fn no_paste() -> Option<String> {
-        panic!("no prompt may be shown here")
-    }
-
     /// The three approvals of a phone-held key are named as the approval
     /// block names them (passlane#120), and only an open is re-run.
     #[test]
