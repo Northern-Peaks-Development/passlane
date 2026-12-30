@@ -181,13 +181,20 @@ jobs:
           # `crypto-rust` (the Secret Service client in use is the
           # libdbus one, see Cargo.toml). The step below fails the day
           # that stops being true.
-          ignore: RUSTSEC-2026-0543,RUSTSEC-2026-0542,RUSTSEC-2025-0057,RUSTSEC-2026-0173,RUSTSEC-2026-0724
+          #
+          # RUSTSEC-2026-0740 (zbus 4) and RUSTSEC-2026-0741 (zvariant 4,
+          # which only zbus pulls in), both published 2026-12-29, are
+          # ignored for the same reason and under the same step: neither
+          # crate is in any build.
+          ignore: RUSTSEC-2026-0543,RUSTSEC-2026-0542,RUSTSEC-2025-0057,RUSTSEC-2026-0173,RUSTSEC-2026-0724,RUSTSEC-2026-0740,RUSTSEC-2026-0741
       - run: rustup toolchain install
-      - name: zbus is in Cargo.lock but in no build
+      - name: zbus and zvariant are in Cargo.lock but in no build
         run: |
-          used=$(cargo tree --locked --workspace --all-features --target all --prefix none -i zbus 2>/dev/null || true)
-          if [ -n "$used" ]; then
-            echo "zbus is compiled now, so RUSTSEC-2026-0724 applies:"
-            echo "$used"
-            exit 1
-          fi
+          for crate in zbus zvariant; do
+            used=$(cargo tree --locked --workspace --all-features --target all --prefix none -i "$crate" 2>/dev/null || true)
+            if [ -n "$used" ]; then
+              echo "$crate is compiled now, so its ignored advisories apply (RUSTSEC-2026-0724, -0740, -0741):"
+              echo "$used"
+              exit 1
+            fi
+          done

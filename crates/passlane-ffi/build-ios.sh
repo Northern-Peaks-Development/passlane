@@ -92,7 +92,7 @@ fi
 # Where cargo writes build output for this workspace (absolute, or relative
 # to the workspace root). Fallback covers cargo metadata failing for any
 # reason: the default is the plain target/ next to the workspace manifest.
-target_dir=$(cargo metadata --format-version 1 --no-deps 2>/dev/null \
+target_dir=$(cargo metadata --locked --format-version 1 --no-deps 2>/dev/null \
     | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 [ -n "$target_dir" ] || target_dir=target
 case "$target_dir" in /*) ;; *) target_dir=$PWD/$target_dir ;; esac
