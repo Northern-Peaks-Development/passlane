@@ -41,7 +41,7 @@ git fetch origin --tags
 git rev-parse --abbrev-ref HEAD               # master
 git status --short                            # nothing
 git log --oneline HEAD..origin/master         # nothing
-gh run list --workflow=ci.yml --branch master -L 1   # success, on this commit
+gh run list --workflow=ci.yml --commit "$(git rev-parse HEAD)"   # completed, success
 gh pr list                                    # anything held for the release day lands first
 make yanked-check
 ```
@@ -154,8 +154,11 @@ git add README.md CHANGELOG.md Cargo.toml Cargo.lock crates/*/Cargo.toml
 git status --short                            # nothing else
 git commit -m "Release vX.Y.Z"
 git push origin master
-gh run watch                                  # the CI run of this commit: wait until it is green
+gh run list --workflow=ci.yml --commit "$(git rev-parse HEAD)"   # the run of this commit; then:
+gh run watch <id> --exit-status
 ```
+
+No tag before that run is `completed` and `success`. An empty list means it has not started yet.
 
 ## 9. Tag — ask first
 
