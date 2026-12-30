@@ -1,0 +1,18 @@
+# Who counts as inside the organization for the "Contributor agreement" check
+# (contributor-agreement-check.sh): one GitHub login (@name) or e-mail address
+# per line. Everybody else named as an author or co-author in a pull request
+# that changes the core crates is outside and must have signed the agreement.
+# The list is kept here because the workflow's read-only token cannot see
+# private memberships of the organization.
+
+# Members
+@anssip
+@anssip-npd
+
+# Tools the members work with: they hold no copyright
+noreply@anthropic.com
+@claude
+@Copilot
+@copilot-swe-agent[bot]
+@dependabot[bot]
+@github-actions[bot]

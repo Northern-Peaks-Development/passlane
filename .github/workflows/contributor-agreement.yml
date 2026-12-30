@@ -1,0 +1,88 @@
+name: Contributor agreement
+
+# Flags a pull request with code from outside the organization (opened from
+# outside, or by a member with commits of an outside author) that changes
+# passlane-core, passlane-approval or passlane-ffi: the iOS app links those
+# crates and is proprietary, not under the GPL, so such a change needs a
+# signed contributor agreement before it can be merged (CONTRIBUTING.md,
+# passlane#204). A maintainer's `agreement-signed` label turns the check green
+# for the commits it was added on; after a push it has to be added again.
+#
+# pull_request_target, not pull_request: the workflow and the script then come
+# from the base branch, so a pull request cannot edit its own check away, and
+# the check runs without waiting for a maintainer to approve a first-time
+# contributor's run. That trigger is safe here only because of three things,
+# which must stay true:
+#   - nothing from the pull request is checked out or run: the checkout below
+#     is the base branch, and the pull request is read through the API as a
+#     list of paths;
+#   - the token can read and nothing else, and no secret is used;
+#   - values from the pull request reach the shell as environment variables,
+#     never as text inside the script.
+
+on:
+  pull_request_target:
+    # edited: the base branch may have changed, and with it the diff.
+    types: [opened, reopened, synchronize, edited, labeled, unlabeled]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: contributor-agreement-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Contributor agreement
+    runs-on: ubuntu-latest
+    steps:
+      # The base branch (the default for pull_request_target): this
+      # repository's own copy of the script, never the pull request's.
+      # Pinned to a commit, not a tag: this job runs for pull requests from
+      # anybody, and a tag can be moved. Update it on purpose.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Does this pull request need a signed agreement?
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_REPO: ${{ github.repository }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          AUTHOR_ASSOCIATION: ${{ github.event.pull_request.author_association }}
+          LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          FILE_COUNT: ${{ github.event.pull_request.changed_files }}
+          COMMIT_COUNT: ${{ github.event.pull_request.commits }}
+          EVENT_ACTION: ${{ github.event.action }}
+          EVENT_LABEL: ${{ github.event.label.name }}
+          EVENT_SENDER: ${{ github.event.sender.login }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Fail closed: a failed or cut-short API call must end the step, not
+          # hand the script a partial list.
+          set -euo pipefail
+          gh api --paginate "repos/$BASE_REPO/pulls/$PR_NUMBER/files?per_page=100" \
+            --jq '.[] | .filename, (.previous_filename // empty)' > "$RUNNER_TEMP/changed-paths"
+          # Everybody who wrote part of it, for the maintainer to compare with
+          # the recorded signatures: commit authors and Co-authored-by lines.
+          gh api --paginate "repos/$BASE_REPO/pulls/$PR_NUMBER/commits?per_page=100" \
+            --jq '.[] | [(.author.login // "-"), (.commit.author.email // "-"), .commit.author.name],
+              (.commit.message | split("\n")[] | select(test("^co-authored-by:"; "i")) | sub("^[^:]*: *"; "")
+                | ["-", ((capture("<(?<e>[^<>]+)>[^<>]*$").e) // "-"), sub(" *<[^<>]*>[^<>]*$"; "")])
+              | map(gsub("[\t\r\n]"; " ") | if . == "" then "-" else . end) | join("\t")' \
+            > "$RUNNER_TEMP/contributors"
+          # Both lists are of the current head. If that is no longer the commit
+          # this run is about, they say nothing about it: the push that moved
+          # it started a run of its own.
+          current=$(gh api "repos/$BASE_REPO/pulls/$PR_NUMBER" --jq .head.sha)
+          if [ "$current" != "$HEAD_SHA" ]; then
+            echo "The pull request moved from $HEAD_SHA to $current during this check: see the newer run."
+            exit 1
+          fi
+          export CONTRIBUTORS_FILE="$RUNNER_TEMP/contributors"
+          .github/scripts/contributor-agreement-check.sh < "$RUNNER_TEMP/changed-paths" | tee -a "$GITHUB_STEP_SUMMARY"
