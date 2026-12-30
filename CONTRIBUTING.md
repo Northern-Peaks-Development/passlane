@@ -54,9 +54,10 @@ The Passlane iOS app links three crates of this repository:
 
 This repository (the command line tool and its core) is published under the GPL. The iOS app, which
 contains the core, is proprietary: Northern Peaks Development Oy distributes it through the App Store
-under its own terms, not under the GPL. That is possible only because the code of these crates has one
-copyright holder, Northern Peaks Development Oy, which can also license it under other terms. Code that
-somebody else contributed under GPL-3.0-or-later alone could not be shipped in the app.
+under its own terms, not under the GPL. That is possible only while the rights to the code of these
+crates are in one hand, which can also license it under other terms (the project's owner, who wrote
+it, is preparing its written assignment to Northern Peaks Development Oy). Code that somebody else
+contributed under GPL-3.0-or-later alone could not be shipped in the app.
 
 So a pull request from outside the organization that changes a file under these three paths can be
 merged only after its author has signed the
@@ -68,9 +69,8 @@ your contribution and grant Northern Peaks Development Oy a licence that allows 
 generators (`crates/uniffi-bindgen*`), the approval page (`page/`), tests, documentation and CI. Those
 contributions stay GPL-3.0-or-later like the rest.
 
-> The agreement is a **draft** that Northern Peaks Development Oy has not adopted yet (see the notice at its top).
-> Until it is adopted, it cannot be signed, and outside changes to the three crates wait. If your
-> change can be made in the CLI alone, it does not have to wait.
+The agreement is for individuals. A company that contributes as a company needs a corporate agreement,
+which is not available yet.
 
 ### How to sign
 
@@ -84,8 +84,8 @@ in [docs/outside-contributions.md](docs/outside-contributions.md) and labels the
 `agreement-signed`.
 
 If you make the contribution as part of your job, or your employer has rights to what you write,
-read section 4 of the agreement first: you need your employer's permission, and the comment says you
-have it.
+read section 4 of the agreement first: you need your employer's permission. Add to the comment that
+you have it.
 
 ### The check
 

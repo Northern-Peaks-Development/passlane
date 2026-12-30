@@ -1,17 +1,12 @@
 # Passlane Contributor License Agreement
 
-> **DRAFT 0.1 — not adopted, cannot be signed yet.**
-> This text is a draft for the project owner to read and decide on. It was not written or reviewed
-> by a lawyer and is not legal advice. Open points for the owner are marked `[OWNER: …]`. When the
-> owner adopts it, this notice and the marks are removed and the version becomes 1.0.
-
-**Version:** draft 0.1 (to become 1.0)
+**Version:** 1.0, adopted 2026-12-30
 
 **Source of the template:** the Apache Software Foundation's
 [Individual Contributor License Agreement, version 2.2](https://www.apache.org/licenses/icla.pdf).
-Sections 1 to 8 follow it. The changes: the party is Northern Peaks Development Oy instead of the Foundation;
-section 2 says in words that the licence covers licensing under other terms and distribution through
-application stores; sections 9 to 12 are added (the owner's promise to keep the contribution free
+Sections 1 to 8 follow it. The changes: the party is Northern Peaks Development Oy instead of the
+Foundation; section 2 says in words that the licence covers licensing under other terms and
+distribution through application stores; sections 9 to 12 are added (the owner's promise to keep the contribution free
 software, moral rights, how the agreement is signed, the governing law).
 
 ---
@@ -22,9 +17,9 @@ Northern Peaks Development Oy, a Finnish limited company ("the Owner").
 The Project (the command line tool and its core) is published under the GNU General Public License.
 The Passlane iOS app, which contains the core, is proprietary: the Owner distributes it under its own
 terms, not under the GNU General Public License. For that the Owner needs, for every contribution to
-the code the app contains, a licence that allows it. This agreement gives that licence. It is for your protection as
-a contributor as well as the protection of the Owner and the Project's users; it does not change
-your rights to use your own contributions for any other purpose.
+the code the app contains, a licence that allows it. This agreement gives that licence. It is for your
+protection as a contributor as well as the protection of the Owner and the Project's users; it does
+not change your rights to use your own contributions for any other purpose.
 
 You accept and agree to the following terms and conditions for your present and future
 Contributions submitted to the Owner. Except for the licence granted herein to the Owner and
@@ -143,11 +138,10 @@ Contribution and Your later ones. The Owner keeps a record of the comment.
 
 ## 12. Governing Law
 
-`[OWNER: confirm Finnish law and the courts of Finland. The Apache agreement names no law and no
-venue.]`
-
 This agreement is governed by the laws of Finland, excluding its rules on the choice of law. Disputes
 that arise from it are settled by the courts of Finland.
 
-`[OWNER: this agreement is for individuals. A company that contributes as a company would need a
-corporate version (the Apache Corporate CLA is the matching template); none is drafted.]`
+---
+
+This agreement is for individuals. A company that contributes as a company needs a corporate
+agreement, which is not available yet.

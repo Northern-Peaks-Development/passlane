@@ -23,12 +23,12 @@ Both are licensed under GPL-3.0-or-later like the rest of the repository, and ne
 agreement. `passlane-agent` depends on `passlane-approval`, not the other way round, so nothing of
 `afeac93` is compiled into the three crates.
 
-Every commit that touches the three crates was authored by the project's maintainer. Some carry `Co-Authored-By` lines of the AI tools the
-maintainer worked with; no commit there has an outside author or co-author.
+Every commit that touches the three crates was authored by the project's maintainer. Some carry
+`Co-Authored-By` lines of the AI tools the maintainer worked with; no commit there has an outside
+author or co-author.
 
-`[OWNER: confirm. The commits are authored by a person; that the company is the copyright holder of
-that code rests on an arrangement between the two, which this repository cannot show. The owner is
-preparing a written assignment of the code to Northern Peaks Development Oy.]`
+Those commits are authored by a person. The project's owner is preparing a written assignment of the
+code to Northern Peaks Development Oy, the company that distributes the iOS app.
 
 ### How to check this again
 
@@ -49,7 +49,7 @@ grep -n 'path = ' crates/passlane-core/Cargo.toml crates/passlane-approval/Cargo
 
 ## Signed agreements
 
-Nobody has signed yet: the agreement is a draft.
+The agreement can be signed since version 1.0 (2026-12-30). Nobody has signed yet.
 
 | GitHub account | Full name | Agreement version | Signing comment | Date |
 | --- | --- | --- | --- | --- |
