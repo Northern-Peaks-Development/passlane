@@ -381,7 +381,8 @@ pub enum Body {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         response: Option<SecretHex>,
     },
-    /// Revoke a live session (sent by the phone or the CLI).
+    /// Revoke a live session. Defined for either side to send; nothing
+    /// sends or handles it yet (SPEC §8).
     SessionRevoke {
         /// The session to revoke.
         session_id: String,

@@ -34,7 +34,7 @@
 //! carried (passlane-approval SPEC §2), as the app's is.
 //!
 //! State (`--state`, default `.sim-app-state.json` in the cwd): the
-//! app's protocol identity (raw secrets, hex), the CLI it paired with,
+//! app's protocol identity (raw secrets, hex), the CLIs it paired with,
 //! and the phone-held key secrets it has created, by vault id. It is a
 //! scratch file for verification — delete it freely.
 
@@ -106,7 +106,7 @@ fn main() {
     }
 }
 
-/// The persisted app: its identity, the CLI it paired with, the
+/// The persisted app: its identity, the CLIs it paired with, the
 /// phone-held key secrets it created (by vault id), and the enrollment
 /// sheet it is currently showing (the secret it will hand the vault
 /// once the sheet's secret has been copied — the scan-back gate).
@@ -114,8 +114,8 @@ fn main() {
 struct State {
     enc_secret: Vec<u8>,
     sig_secret: Vec<u8>,
-    cli_enc: Vec<u8>,
-    cli_sig: Vec<u8>,
+    /// The paired computers: each one's encryption and signing key.
+    clis: Vec<(Vec<u8>, Vec<u8>)>,
     keys: HashMap<String, Vec<u8>>,
     /// The recovery sheet on the app's screen: the vault id and the
     /// secret printed on it, retained until `--scan-back`.
@@ -134,6 +134,21 @@ impl State {
                 .map(|h| passlane_approval::encoding::hex_decode(h).expect("hex in state"))
                 .unwrap_or_default()
         };
+        // A state file from before the list holds one computer.
+        let mut clis = vec![(hex_field("cli_enc"), hex_field("cli_sig"))];
+        clis.retain(|(enc, _)| !enc.is_empty());
+        for cli in doc
+            .get("clis")
+            .and_then(|c| c.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let key = |name: &str| {
+                let hex = cli.get(name).and_then(|v| v.as_str()).expect("key is hex");
+                passlane_approval::encoding::hex_decode(hex).expect("hex key")
+            };
+            clis.push((key("enc"), key("sig")));
+        }
         let keys = doc
             .get("keys")
             .and_then(|k| k.as_object())
@@ -163,8 +178,7 @@ impl State {
         Self {
             enc_secret: hex_field("enc_secret"),
             sig_secret: hex_field("sig_secret"),
-            cli_enc: hex_field("cli_enc"),
-            cli_sig: hex_field("cli_sig"),
+            clis,
             keys,
             pending,
         }
@@ -184,8 +198,10 @@ impl State {
         let doc = serde_json::json!({
             "enc_secret": passlane_approval::encoding::hex_encode(&self.enc_secret),
             "sig_secret": passlane_approval::encoding::hex_encode(&self.sig_secret),
-            "cli_enc": passlane_approval::encoding::hex_encode(&self.cli_enc),
-            "cli_sig": passlane_approval::encoding::hex_encode(&self.cli_sig),
+            "clis": self.clis.iter().map(|(enc, sig)| serde_json::json!({
+                "enc": passlane_approval::encoding::hex_encode(enc),
+                "sig": passlane_approval::encoding::hex_encode(sig),
+            })).collect::<Vec<_>>(),
             "keys": self
                 .keys
                 .iter()
@@ -240,13 +256,20 @@ impl State {
         IdentityKeys::from_bytes(&self.enc_secret, &self.sig_secret).expect("usable identity")
     }
 
-    fn cli_pin(&self) -> PeerPin {
-        PeerPin::new(
-            "cli",
-            PublicKey::from_bytes(&self.cli_enc).expect("CLI enc key"),
-            PublicKey::from_bytes(&self.cli_sig).expect("CLI sig key"),
-            0,
-        )
+    /// The pins of every paired computer; opening a request picks the
+    /// sender's.
+    fn cli_pins(&self) -> Vec<PeerPin> {
+        self.clis
+            .iter()
+            .map(|(enc, sig)| {
+                PeerPin::new(
+                    "cli",
+                    PublicKey::from_bytes(enc).expect("CLI enc key"),
+                    PublicKey::from_bytes(sig).expect("CLI sig key"),
+                    0,
+                )
+            })
+            .collect()
     }
 }
 
@@ -263,9 +286,6 @@ fn hmac_sha1(key: &[u8], message: &[u8]) -> [u8; 20] {
 /// The pairing ceremony's app side: scan the link, open the request,
 /// show both confirmation codes, hand back the sealed response.
 fn pair(link: &str, state: &mut State, state_path: &Path) -> Result<(), String> {
-    if !state.enc_secret.is_empty() {
-        return Err("this simulator is already paired; delete the state file to pair again".into());
-    }
     let fragment = link.split_once('#').ok_or("the link has no fragment")?.1;
     let (s, e) = fragment
         .split_once("&e=")
@@ -277,7 +297,14 @@ fn pair(link: &str, state: &mut State, state_path: &Path) -> Result<(), String> 
     .map_err(|e| e.to_string())?;
     let request = Envelope::from_base64url(e).map_err(|e| format!("bad request envelope: {e}"))?;
 
-    let app = IdentityKeys::generate(&mut OsRng).map_err(|e| format!("keygen: {e}"))?;
+    // One identity for every pairing, as the app: only the first pairing
+    // creates it. The vault keys stay too, so a phone that pairs again
+    // is still the holder of what it held.
+    let app = if state.enc_secret.is_empty() {
+        IdentityKeys::generate(&mut OsRng).map_err(|e| format!("keygen: {e}"))?
+    } else {
+        state.identity()
+    };
     let policy = Policy::default();
     let (_body, cli_pin) = open_pairing_request(
         &secret,
@@ -334,12 +361,17 @@ fn pair(link: &str, state: &mut State, state_path: &Path) -> Result<(), String> 
     let (enc_secret, sig_secret) = app.secret_bytes();
     state.enc_secret = enc_secret.to_vec();
     state.sig_secret = sig_secret.to_vec();
-    state.cli_enc = cli_pin
+    let cli_enc = cli_pin
         .enc_pub_bytes()
         .map_err(|e| format!("the CLI enc key is unusable: {e}"))?
         .to_vec();
-    state.cli_sig = passlane_approval::encoding::hex_decode(&cli_pin.sig_pub)
+    let cli_sig = passlane_approval::encoding::hex_decode(&cli_pin.sig_pub)
         .map_err(|e| format!("the CLI sig key is not hex: {e}"))?;
+    // The same computer paired again is one computer.
+    let cli = (cli_enc, cli_sig);
+    if !state.clis.contains(&cli) {
+        state.clis.push(cli);
+    }
     state.save(state_path);
     println!(
         "Paste this back at the terminal's prompt:\n{}",
@@ -369,11 +401,11 @@ fn answer(
     let request =
         Envelope::from_base64url(fragment).map_err(|e| format!("bad request envelope: {e}"))?;
     let app = state.identity();
-    let cli_pin = state.cli_pin();
+    let cli_pins = state.cli_pins();
     let policy = Policy::default();
     let body = passlane_approval::envelope::open(
         &app,
-        std::slice::from_ref(&cli_pin),
+        &cli_pins,
         &request,
         now_secs(),
         &policy,

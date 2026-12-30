@@ -1450,11 +1450,8 @@ pub(crate) fn holder_pin(dir: &Path, vault: &str, holder_kid: &str) -> Result<Pe
         );
         if peers.is_empty() {
             message.push_str(
-                " Recovering needs the recovery sheet: 'passlane hwkey remove --secret' \
-                     opens the vault without the holder and removes its key. Pairing again \
-                     creates a new device identity that does not hold this vault's key, so \
-                     after recovering, pair ('passlane approvals pair') and enroll the \
-                     key again ('passlane hwkey add --phone').",
+                " If Phone Key in that phone's app still lists this vault's key, pair \
+                     the phone again ('passlane approvals pair'): it is the holder again.",
             );
         } else {
             let pinned: Vec<String> = peers
@@ -1465,16 +1462,16 @@ pub(crate) fn holder_pin(dir: &Path, vault: &str, holder_kid: &str) -> Result<Pe
                 })
                 .collect();
             message.push_str(&format!(
-                " Pinned approvers: {}. Pairing again creates a new device identity \
-                     that does not hold this vault's key, so recovering needs the recovery \
-                     sheet: 'passlane hwkey remove --secret', then pair ('passlane approvals \
-                     pair') and enroll again ('passlane hwkey add --phone').",
+                " Pinned approvers: {}. If Phone Key in the holder's app still lists \
+                     this vault's key, pair that phone again ('passlane approvals pair'): it is \
+                     the holder again.",
                 pinned.join(", ")
             ));
         }
         message.push_str(
-            " If that device is lost, recover with the recovery sheet: 'passlane hwkey \
-                 remove --secret'.",
+            " If the phone is lost, erased or replaced, recover with the recovery \
+                 sheet: 'passlane hwkey remove --secret' opens the vault without the phone and \
+                 removes its key. Then pair and enroll again ('passlane hwkey add --phone').",
         );
         Error::new(&message)
     })
@@ -4765,5 +4762,14 @@ pub(crate) mod tests {
             err.message
         );
         assert!(!err.message.contains("Pinned approvers"), "{}", err.message);
+        // The app keeps one identity for every pairing, so the same phone
+        // paired again is the holder again.
+        assert!(
+            err.message.contains(
+                "still lists this vault's key, pair the phone again ('passlane approvals pair')"
+            ),
+            "{}",
+            err.message
+        );
     }
 }

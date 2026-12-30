@@ -827,7 +827,7 @@ pub fn verify_response(
         }
 
         // Full verification (the replay nonce is recorded in memory by
-        // open_reply() only once everything above it passed, and lives
+        // open_response() only once everything above it passed, and lives
         // until the redemption deadline). Pruning the replay store here —
         // under its own lock, before the rewrite — keeps
         // `.approval_nonces` bounded by the replay window.

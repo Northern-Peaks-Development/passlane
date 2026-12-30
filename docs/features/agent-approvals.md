@@ -332,7 +332,7 @@ is *not* a cryptographic boundary:
   pseudo-terminal (`script -q /dev/null passlane show …`) satisfies that
   check, reveals `never` entries, and can even answer an `ask` entry's
   approval prompt with a keystroke — including choosing *Approve for
-  this session*, which would then mint a 15-minute session in the agent
+  this session*, which would then mint a one-hour session in the agent
   (`passlane sessions revoke`/`lock` kills it, and every use is audited,
   but it is granted). There is no reliable way to
   distinguish such a pty from a real terminal, so the CLI does not pretend
