@@ -1,6 +1,7 @@
 name: Contributor agreement
 
-# Flags a pull request from outside the organization that changes
+# Flags a pull request with code from outside the organization (opened from
+# outside, or by a member with commits of an outside author) that changes
 # passlane-core, passlane-approval or passlane-ffi: the iOS app links those
 # crates and is proprietary, not under the GPL, so such a change needs a
 # signed contributor agreement before it can be merged (CONTRIBUTING.md,
@@ -68,7 +69,10 @@ jobs:
           # Everybody who wrote part of it, for the maintainer to compare with
           # the recorded signatures: commit authors and Co-authored-by lines.
           gh api --paginate "repos/$BASE_REPO/pulls/$PR_NUMBER/commits?per_page=100" \
-            --jq '.[] | "\(.commit.author.name) <\(.commit.author.email)>\(if .author then " @" + .author.login else "" end)", (.commit.message | split("\n")[] | select(test("^co-authored-by:"; "i")) | sub("^[^:]*: *"; ""))' \
+            --jq '.[] | [(.author.login // "-"), (.commit.author.email // "-"), .commit.author.name],
+              (.commit.message | split("\n")[] | select(test("^co-authored-by:"; "i")) | sub("^[^:]*: *"; "")
+                | ["-", ((capture("<(?<e>[^<>]+)>[^<>]*$").e) // "-"), sub(" *<[^<>]*>[^<>]*$"; "")])
+              | map(gsub("[\t\r\n]"; " ") | if . == "" then "-" else . end) | join("\t")' \
             > "$RUNNER_TEMP/contributors"
           # Both lists are of the current head. If that is no longer the commit
           # this run is about, they say nothing about it: the push that moved

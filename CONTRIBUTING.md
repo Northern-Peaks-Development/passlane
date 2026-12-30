@@ -91,16 +91,18 @@ you have it.
 
 ### The check
 
-The `Contributor agreement` workflow runs on every pull request. It fails when the pull request comes
-from a fork, its author is not a member of the organization, and it changes a file under the three
-paths; it passes again when a maintainer adds the `agreement-signed` label. A failed check is not a
-judgement of the change. It tells the maintainer and you that a signature is needed.
+The `Contributor agreement` workflow runs on every pull request. It fails when the pull request
+changes a file under the three paths and either comes from outside the organization or, whoever
+opened it, has a commit with an outside author or co-author. It passes when a maintainer adds the
+`agreement-signed` label. A failed check is not a judgement of the change. It tells the maintainer
+and you that a signature is needed.
 
 The check lists the authors and co-authors of the commits but cannot tell who of them has signed, so
 the maintainer compares the list with the recorded signatures before adding the label. The label
 counts only for the commits it was added on: after a push (or a change of another label) the check
-fails until the maintainer has looked again, removed the label and added it again. A label that the
-pull request's own author added does not count. The check also fails for
-more than 250 commits, because GitHub does not list the rest. It does not replace the maintainer's own look in
-other ways either: it does not see a change that reaches the three
-crates in another way (a file they include from elsewhere, code copied from a third party).
+fails until the maintainer has looked again, removed the label and added it again. On a pull request
+from outside, a label that its own author added does not count; on a member's, any member can add
+it, the author included, as a deliberate statement that the outside authors have signed. The check
+also fails for more than 250 commits, because GitHub does not list the rest. It does not replace the
+maintainer's own look in other ways either: it does not see a change that reaches the three crates
+in another way (a file they include from elsewhere, code copied from a third party).

@@ -20,11 +20,14 @@
 #   EVENT_SENDER        who did it
 #   PR_AUTHOR           who opened the pull request
 #   COMMIT_COUNT        optional: the number of commits GitHub reports
-#   CONTRIBUTORS_FILE   optional: a file with the commit authors and co-authors
-#                       of the pull request, one per line. Each of them must
-#                       have signed, not only the pull request's author. The
-#                       check cannot match them to signatures, so it lists
-#                       them for the maintainer who adds the label.
+#   CONTRIBUTORS_FILE   the commit authors and co-authors of the pull request,
+#                       one per line: login, e-mail address and name, with
+#                       tabs between them and "-" for what is not known (only
+#                       read when the core crates are touched)
+#
+# Whoever opens the pull request, outside code must not enter the core crates
+# without the agreement: one from inside needs the label too when its commits
+# name an author or co-author who is not in organization-identities.txt.
 #
 # Exit status: 0 no signature needed, or signed; 1 a signature is needed;
 # 2 the input is unusable.
@@ -33,6 +36,7 @@
 set -euo pipefail
 
 SIGNED_LABEL="agreement-signed"
+IDENTITIES="$(cd "$(dirname "$0")" && pwd)/organization-identities.txt"
 PROTECTED_PATHS=(
   "crates/passlane-core/"
   "crates/passlane-approval/"
@@ -103,24 +107,6 @@ case "$AUTHOR_ASSOCIATION" in
   OWNER | MEMBER) outside=no ;;
 esac
 
-list_contributors() {
-  [ -n "$CONTRIBUTORS_FILE" ] || return 0
-  echo
-  echo "Its commits name these authors and co-authors."
-  echo "Every person among them from outside the organization must have signed:"
-  LC_ALL=C tr -d '\000-\011\013-\037\177' < "$CONTRIBUTORS_FILE" | LC_ALL=C sort -u | sed 's/^/  - /'
-  echo
-}
-
-if [ "$outside" = no ]; then
-  echo "The pull request comes from inside the organization: this check does not hold it up."
-  # Not a failure: a member is who grants the label. The list is a reminder.
-  if [ "${#touched[@]}" -gt 0 ]; then
-    list_contributors
-  fi
-  exit 0
-fi
-
 # More files than the API lists: the ones under the three paths may be among
 # those that were not listed.
 truncated=no
@@ -129,21 +115,78 @@ if [ -n "$FILE_COUNT" ] && { [ "$FILE_COUNT" -gt "$API_FILE_LIMIT" ] || [ "$FILE
 fi
 
 if [ "${#touched[@]}" -eq 0 ] && [ "$truncated" = no ]; then
-  echo "An outside pull request that changes none of the core crates: no agreement needed."
+  echo "The pull request changes none of the core crates: no agreement needed."
   exit 0
 fi
 
-if [ "${#touched[@]}" -gt 0 ]; then
-  echo "This pull request comes from outside the organization and changes the core crates:"
-  printf '  %s\n' "${touched[@]}"
-else
-  echo "This pull request comes from outside the organization and changes $FILE_COUNT files,"
-  echo "of which only $listed could be listed: the core crates may be among the rest."
+if [ ! -r "$CONTRIBUTORS_FILE" ] || [ ! -r "$IDENTITIES" ]; then
+  echo "CONTRIBUTORS_FILE or $IDENTITIES cannot be read: cannot tell who wrote the change." >&2
+  exit 2
 fi
 
-list_contributors
+lower() { printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]'; }
 
+# is_member <@login or e-mail address>
+is_member() {
+  local wanted entry
+  wanted=$(lower "$1")
+  while IFS= read -r entry || [ -n "$entry" ]; do
+    case "$entry" in '' | '#'*) continue ;; esac
+    [ "$(lower "$entry")" = "$wanted" ] && return 0
+  done < "$IDENTITIES"
+  return 1
+}
+
+named=0
+outside_people=()
+while IFS=$'\t' read -r login email name || [ -n "$login" ]; do
+  [ -n "$login" ] || continue
+  named=$((named + 1))
+  # GitHub's own no-reply addresses carry the login.
+  if [ "$login" = "-" ] && [[ "$email" =~ ^([0-9]+\+)?(.+)@users\.noreply\.github\.com$ ]]; then
+    login="${BASH_REMATCH[2]}"
+  fi
+  if ! is_member "@$login" && ! is_member "$email"; then
+    person="$name <$email>"
+    [ "$login" = "-" ] || person="$person @$login"
+    outside_people+=("$person")
+  fi
+done < <(LC_ALL=C tr -d '\000-\010\013-\037\177' < "$CONTRIBUTORS_FILE" | LC_ALL=C sort -u)
+
+if [ "$named" -eq 0 ]; then
+  echo "CONTRIBUTORS_FILE names nobody: cannot tell who wrote the change." >&2
+  exit 2
+fi
+
+too_many_commits=no
 if [ -n "$COMMIT_COUNT" ] && [ "$COMMIT_COUNT" -gt "$API_COMMIT_LIMIT" ]; then
+  too_many_commits=yes
+fi
+
+if [ "$outside" = no ] && [ "${#outside_people[@]}" -eq 0 ] && [ "$too_many_commits" = no ]; then
+  echo "The pull request and all its authors come from inside the organization: no agreement needed."
+  exit 0
+fi
+
+if [ "$outside" = yes ]; then
+  echo "This pull request comes from outside the organization."
+else
+  echo "This pull request comes from inside the organization."
+fi
+if [ "${#touched[@]}" -gt 0 ]; then
+  echo "It changes the core crates:"
+  printf '  %s\n' "${touched[@]}"
+else
+  echo "It changes $FILE_COUNT files, of which only $listed could be listed: the core crates may be"
+  echo "among the rest."
+fi
+if [ "${#outside_people[@]}" -gt 0 ]; then
+  echo "These authors and co-authors are from outside, and each must have signed the agreement:"
+  printf '  - %s\n' "${outside_people[@]}"
+fi
+echo
+
+if [ "$too_many_commits" = yes ]; then
   echo "It has $COMMIT_COUNT commits, and GitHub lists only $API_COMMIT_LIMIT: not all of its authors can be"
   echo "listed, so the label does not count. Combine the commits, keeping the Co-authored-by lines."
   exit 1
@@ -160,19 +203,24 @@ if [ "$signed" = yes ] && { [ "$EVENT_ACTION" != labeled ] || [ "$EVENT_LABEL" !
   exit 1
 fi
 
-# Somebody with triage access can label their own pull request.
-if [ "$signed" = yes ] && { [ -z "$EVENT_SENDER" ] || [ "$EVENT_SENDER" = "$PR_AUTHOR" ]; }; then
-  echo "The '$SIGNED_LABEL' label was added by the pull request's own author: a maintainer must add it."
-  exit 1
-fi
-
+# The author of an outside pull request cannot confirm the signature. On one
+# from inside any member can, its author included: the label is a deliberate
+# statement that the outside authors have signed, not a second pair of eyes.
 if [ "$signed" = yes ]; then
-  echo "A maintainer labelled it '$SIGNED_LABEL': everybody who wrote it has signed the contributor agreement."
+  if [ "$outside" = yes ]; then
+    if [ -z "$EVENT_SENDER" ] || [ "$EVENT_SENDER" = "$PR_AUTHOR" ]; then
+      echo "The '$SIGNED_LABEL' label was added by the pull request's own author: a maintainer must add it."
+      exit 1
+    fi
+  elif ! is_member "@$EVENT_SENDER"; then
+    echo "The '$SIGNED_LABEL' label was not added by a member of the organization: a member must add it."
+    exit 1
+  fi
+  echo "It was labelled '$SIGNED_LABEL': everybody who wrote it has signed the contributor agreement."
   exit 0
 fi
 
 cat <<EOF
-
 The Passlane iOS app links these crates and is proprietary, not under the
 GPL, so this change can be merged only after everybody who wrote it has signed
 the contributor agreement. CONTRIBUTING.md says why and how:
