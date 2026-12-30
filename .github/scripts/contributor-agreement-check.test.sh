@@ -9,6 +9,7 @@ cases=0
 action=labeled
 label=agreement-signed
 commits=1
+attempt=1
 sender=anssip-npd
 author=someone
 people=$(mktemp)
@@ -24,7 +25,7 @@ expect() {
   local out got
   out=$(printf '%s\n' "$@" | HEAD_REPO="$head" BASE_REPO="npd/passlane" \
     AUTHOR_ASSOCIATION="$association" LABELS_JSON="$labels" FILE_COUNT="$count" \
-    EVENT_ACTION="$action" EVENT_LABEL="$label" EVENT_SENDER="$sender" PR_AUTHOR="$author" COMMIT_COUNT="$commits" \
+    EVENT_ACTION="$action" EVENT_LABEL="$label" EVENT_SENDER="$sender" PR_AUTHOR="$author" RUN_ATTEMPT="$attempt" COMMIT_COUNT="$commits" \
     CONTRIBUTORS_FILE="$people" \
     bash "$check" 2>&1)
   got=$?
@@ -116,6 +117,11 @@ expect 1 "signed, then a push" "someone/passlane" CONTRIBUTOR "$signed" 1 "$core
 expect 0 "signed, then a push, CLI only" "someone/passlane" CONTRIBUTOR "$signed" 1 "src/main.rs"
 action=reopened label=""
 expect 1 "signed, then reopened" "someone/passlane" CONTRIBUTOR "$signed" 1 "$core"
+action=edited label=""
+expect 1 "signed, then edited (its base may have changed)" "someone/passlane" CONTRIBUTOR "$signed" 1 "$core"
+action=labeled label=agreement-signed attempt=2
+expect 1 "signed, the labelled run repeated" "someone/passlane" CONTRIBUTOR "$signed" 1 "$core"
+attempt=1
 action=labeled label=bug
 expect 1 "signed, then another label" "someone/passlane" CONTRIBUTOR '["agreement-signed","bug"]' 1 "$core"
 action=unlabeled label=agreement-signed

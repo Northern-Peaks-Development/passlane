@@ -18,6 +18,7 @@
 #   EVENT_ACTION        what happened to the pull request (labeled, synchronize, ...)
 #   EVENT_LABEL         the label that was added or removed, if any
 #   EVENT_SENDER        who did it
+#   RUN_ATTEMPT         1, or more when the workflow run was run again
 #   PR_AUTHOR           who opened the pull request
 #   COMMIT_COUNT        optional: the number of commits GitHub reports
 #   CONTRIBUTORS_FILE   the commit authors and co-authors of the pull request,
@@ -57,6 +58,7 @@ EVENT_ACTION="${EVENT_ACTION:-}"
 EVENT_LABEL="${EVENT_LABEL:-}"
 EVENT_SENDER="${EVENT_SENDER:-}"
 PR_AUTHOR="${PR_AUTHOR:-}"
+RUN_ATTEMPT="${RUN_ATTEMPT:-}"
 COMMIT_COUNT="${COMMIT_COUNT:-}"
 
 if [ -z "$BASE_REPO" ] || [ -z "$AUTHOR_ASSOCIATION" ]; then
@@ -137,6 +139,9 @@ is_member() {
   return 1
 }
 
+# The names are what the commits say. Nothing here proves them: whoever writes
+# a commit can put any author in it. The list catches outside code that is
+# honestly attributed, not somebody who lies about who wrote it.
 named=0
 outside_people=()
 while IFS=$'\t' read -r login email name || [ -n "$login" ]; do
@@ -196,9 +201,10 @@ fi
 # the run its own adding started, whose result belongs to the commit that was
 # the head then. Every other event (a push above all) fails until it is added
 # again. That needs no write access to take a stale label away.
-if [ "$signed" = yes ] && { [ "$EVENT_ACTION" != labeled ] || [ "$EVENT_LABEL" != "$SIGNED_LABEL" ]; }; then
+# A run that is run again repeats its old event, so it does not count either.
+if [ "$signed" = yes ] && { [ "$EVENT_ACTION" != labeled ] || [ "$EVENT_LABEL" != "$SIGNED_LABEL" ] || [ "$RUN_ATTEMPT" != 1 ]; }; then
   echo "It has the '$SIGNED_LABEL' label, but the label was added before the latest change to the"
-  echo "pull request (a push, or another label). Maintainers: compare the list with the recorded"
+  echo "pull request (a push, an edit, another label), or this is a repeated run. Maintainers: compare the list with the recorded"
   echo "signatures again, then remove the label and add it again."
   exit 1
 fi

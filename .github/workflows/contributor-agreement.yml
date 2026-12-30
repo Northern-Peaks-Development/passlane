@@ -22,7 +22,8 @@ name: Contributor agreement
 
 on:
   pull_request_target:
-    types: [opened, reopened, synchronize, labeled, unlabeled]
+    # edited: the base branch may have changed, and with it the diff.
+    types: [opened, reopened, synchronize, edited, labeled, unlabeled]
 
 permissions:
   contents: read
@@ -58,6 +59,7 @@ jobs:
           EVENT_ACTION: ${{ github.event.action }}
           EVENT_LABEL: ${{ github.event.label.name }}
           EVENT_SENDER: ${{ github.event.sender.login }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
