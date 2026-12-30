@@ -178,6 +178,8 @@ pub(crate) fn dir_path() -> PathBuf {
 /// vault registry, the active-vault pointer, per-vault completion caches):
 /// other local users must not even see the filenames.
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    // Only the Unix mode below changes the builder.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -456,8 +458,6 @@ pub fn read_from_csv(file_path: &str) -> anyhow::Result<Vec<Credential>> {
     Ok(credentials)
 }
 
-const TOTP_ALGORITHMS: [&str; 3] = ["SHA1", "SHA256", "SHA512"];
-
 /// Read TOTP entries from a CSV file with the columns `label` and
 /// `secret`, and optionally `issuer`, `algorithm`, `period`, `digits` and
 /// `website` (`url` is accepted for it). Every row must give working
@@ -491,23 +491,18 @@ pub fn read_totp_from_csv(file_path: &str) -> anyhow::Result<Vec<Totp>> {
         if secret.is_empty() {
             return Err(fail("the secret is empty"));
         }
-        let algorithm = row
-            .algorithm
-            .as_deref()
-            .map(str::trim)
-            .filter(|algorithm| !algorithm.is_empty())
-            .unwrap_or("SHA1")
-            .to_uppercase();
-        if !TOTP_ALGORITHMS.contains(&algorithm.as_str()) {
-            return Err(fail(&format!(
-                "the algorithm '{algorithm}' is not one of SHA1, SHA256 and SHA512"
-            )));
-        }
-        let period = row.period.unwrap_or(30);
-        if period == 0 {
-            return Err(fail("the period is 0 seconds"));
-        }
-        let digits = row.digits.unwrap_or(6);
+        // The rule of the prompts of `add -o` and `edit -o`; a row without
+        // an algorithm has the usual one.
+        let algorithm = match row.algorithm.as_deref().map(str::trim) {
+            None | Some("") => "SHA1".to_string(),
+            Some(algorithm) => {
+                Totp::entered_algorithm(algorithm).map_err(|e| fail(&e.to_string()))?
+            }
+        };
+        let period =
+            Totp::checked_period(row.period.unwrap_or(30)).map_err(|e| fail(&e.to_string()))?;
+        let digits =
+            Totp::checked_digits(row.digits.unwrap_or(6)).map_err(|e| fail(&e.to_string()))?;
         let issuer = row.issuer.as_deref().unwrap_or("").trim();
         let totp = Totp::new(
             None,
@@ -1154,25 +1149,38 @@ mod tests {
     fn test_totp_csv_import_refuses_a_row_that_gives_no_codes() {
         for (rows, expected) in [
             (
-                "ok:a,JBSWY3DPEHPK3PXP,SHA1,30\nbad:b,,SHA1,30\n",
+                "ok:a,JBSWY3DPEHPK3PXP,SHA1,30,\nbad:b,,SHA1,30,\n",
                 "row 3 (label 'bad:b'): the secret is empty",
             ),
             (
-                ",JBSWY3DPEHPK3PXP,SHA1,30\n",
+                ",JBSWY3DPEHPK3PXP,SHA1,30,\n",
                 "row 2 (label ''): the label is empty",
             ),
             (
-                "bad:b,JBSWY3DPEHPK3PXP,MD5,30\n",
-                "the algorithm 'MD5' is not one of",
+                "bad:b,JBSWY3DPEHPK3PXP,MD5,30,\n",
+                "row 2 (label 'bad:b'): 'MD5' is not one of the algorithms SHA1, SHA256 and SHA512.",
             ),
-            ("bad:b,JBSWY3DPEHPK3PXP,SHA1,0\n", "the period is 0 seconds"),
             (
-                "bad:b,not-base32!,SHA1,30\n",
+                "bad:b,JBSWY3DPEHPK3PXP,SHA1,0,\n",
+                "row 2 (label 'bad:b'): A period of 0 seconds gives no code: the period is 1 \
+                 second or more. The usual period is 30.",
+            ),
+            (
+                "bad:b,JBSWY3DPEHPK3PXP,SHA1,30,0\n",
+                "row 2 (label 'bad:b'): A code cannot have 0 digits: it has 1 to 10. The usual \
+                 number is 6.",
+            ),
+            (
+                "bad:b,JBSWY3DPEHPK3PXP,SHA1,30,11\n",
+                "row 2 (label 'bad:b'): A code cannot have 11 digits: it has 1 to 10.",
+            ),
+            (
+                "bad:b,not-base32!,SHA1,30,\n",
                 "row 2 (label 'bad:b'): no code can be generated",
             ),
-            ("bad:b,JBSWY3DPEHPK3PXP,SHA1,soon\n", "row 2: "),
+            ("bad:b,JBSWY3DPEHPK3PXP,SHA1,soon,\n", "row 2: "),
         ] {
-            let tmp = csv_file(&format!("label,secret,algorithm,period\n{rows}"));
+            let tmp = csv_file(&format!("label,secret,algorithm,period,digits\n{rows}"));
             let error = match read_totp_from_csv(tmp.path().to_str().unwrap()) {
                 Ok(totps) => panic!("{rows:?} imported {} entries", totps.len()),
                 Err(e) => e.to_string(),

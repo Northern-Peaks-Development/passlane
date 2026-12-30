@@ -14,10 +14,18 @@
 //! secret inside a list or DTO. A password, a TOTP seed, a note body or a
 //! card field is fetched through [`PasslaneVault::secret`] — one field per
 //! call — as [`SecretBytes`], whose buffer is zeroized when the foreign
-//! side releases it. The master password and the challenge secret are
-//! zeroized at this boundary too, on every path including failure: core
-//! zeroizes its own copies on drop, and this crate scrubs the copies the
-//! foreign side handed over.
+//! side releases it. A search reads the listed fields from the stored
+//! entries (core's `KeepassVault::summaries`) and builds no entry with
+//! its secrets on the way.
+//!
+//! # The key is used for the open and not kept
+//!
+//! The vault is opened for reading (core's
+//! `KeepassVault::open_for_reading`): the phone never saves, so the open
+//! vault holds no master password, no keyfile content and no challenge
+//! secret. This crate scrubs the copies of the password and the secret
+//! that the foreign side handed over as soon as the open has used them,
+//! on every path including failure.
 //!
 //! # Known limitation: UniFFI's transport buffers are not wiped
 //!
@@ -29,10 +37,12 @@
 //! constructed from a string param would cross the very same buffer).
 //! Every copy this crate and core own *is* scrubbed: the decoded inputs,
 //! the fetch intermediates, the `SecretBytes` buffer, the worker's
-//! opening credentials. What remains is one unwiped transport copy per
-//! crossing, freed back to the allocator — the same residual exposure
+//! opening credentials. What remains is the unwiped transport copy of
+//! each crossing, freed back to the allocator — the same residual exposure
 //! UniFFI gives every secret-bearing consumer, accepted here explicitly
-//! rather than papered over.
+//! rather than papered over. A secret going out has a second one: the
+//! byte vector `as_bytes` returns, which the transport copy is written
+//! from (see [`SecretBytes::as_bytes`]).
 //!
 //! # Threading
 //!
@@ -61,8 +71,11 @@ use std::sync::{Arc, Mutex, mpsc};
 use passlane_core::challenge::ChallengeFactor as CoreChallengeFactor;
 use passlane_core::vault::entities;
 use passlane_core::vault::entities::SecretField as CoreSecretField;
+use passlane_core::vault::kdf_params::{
+    KdfLimitExceeded, KdfLimits, KdfParameter as CoreKdfParameter, OpenError,
+};
 use passlane_core::vault::keepass_vault::KeepassVault;
-use passlane_core::vault::vault_trait::{NoteVault, PasswordVault, PaymentVault, TotpVault};
+use passlane_core::vault::summary::EntryKind;
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -94,6 +107,17 @@ pub enum SecretField {
     CardCvv,
 }
 
+impl From<ItemType> for EntryKind {
+    fn from(item_type: ItemType) -> Self {
+        match item_type {
+            ItemType::Credential => EntryKind::Credential,
+            ItemType::Payment => EntryKind::Payment,
+            ItemType::Note => EntryKind::Note,
+            ItemType::Totp => EntryKind::Totp,
+        }
+    }
+}
+
 impl From<SecretField> for CoreSecretField {
     fn from(field: SecretField) -> Self {
         match field {
@@ -112,9 +136,15 @@ impl From<SecretField> for CoreSecretField {
 /// keys (convenience mode) and recovery secrets — the same key material.
 /// A hardware-key variant would need USB, which the phone does not have.
 ///
-/// The secret never appears in `Debug` output, and is scrubbed in place
-/// the moment the factor is converted to core's own
-/// [`CoreChallengeFactor`] — the only thing this crate ever does with it.
+/// The Rust value is scrubbed in place the moment the factor is converted
+/// to core's own [`CoreChallengeFactor`] — the only thing this crate ever
+/// does with it — and its Rust `Debug` output leaves the secret out.
+///
+/// Both are the Rust type's. The generated foreign type is a plain enum
+/// that holds the secret as a string: what it prints as is the
+/// consumer's to define (in Swift, a `CustomStringConvertible` and
+/// `CustomDebugStringConvertible` conformance), and the foreign copy of
+/// the string is the consumer's to drop.
 #[derive(uniffi::Enum)]
 pub enum ChallengeFactor {
     /// The HMAC-SHA1 secret as hex (40 characters for a 20-byte key;
@@ -200,15 +230,74 @@ pub struct TotpCode {
     pub seconds_remaining: u64,
 }
 
-/// The FFI image of core's `entities::Error`, which is a message and
-/// nothing else — core classifies nothing further, so neither does this
-/// surface. `Result<T, CoreError>` becomes `throws` in Swift.
+/// One key derivation setting of a vault file, as
+/// [`CoreError::KdfLimit`] names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum KdfParameter {
+    /// Argon2's memory; `asked` and `limit` are bytes.
+    Argon2Memory,
+    /// Argon2's passes ("iterations").
+    Argon2Passes,
+    /// Argon2's lanes ("parallelism").
+    Argon2Lanes,
+    /// The AES-KDF round count.
+    AesRounds,
+}
+
+impl From<CoreKdfParameter> for KdfParameter {
+    fn from(parameter: CoreKdfParameter) -> Self {
+        match parameter {
+            CoreKdfParameter::Argon2Memory => KdfParameter::Argon2Memory,
+            CoreKdfParameter::Argon2Passes => KdfParameter::Argon2Passes,
+            CoreKdfParameter::Argon2Lanes => KdfParameter::Argon2Lanes,
+            CoreKdfParameter::AesRounds => KdfParameter::AesRounds,
+        }
+    }
+}
+
+/// The FFI image of core's errors. Core's `entities::Error` is a message
+/// and nothing else, so most failures are [`CoreError::Vault`]; the one
+/// failure the app words itself has its own variant.
+/// `Result<T, CoreError>` becomes `throws` in Swift.
 #[derive(Debug, uniffi::Error)]
 pub enum CoreError {
     /// A vault operation failed; `message` is the user-presentable reason
     /// (core's messages are written for users already) and never contains
     /// secret material.
     Vault { message: String },
+    /// The vault was not opened because its file asks for a larger key
+    /// derivation than this open runs: `parameter` is the setting, `asked`
+    /// what the file's header states and `limit` the most this open
+    /// allows, in the same unit (bytes for the memory). Nothing was
+    /// derived and no key was tried, so this says nothing about the
+    /// password. `message` is core's sentence with the same numbers, for a
+    /// caller that has no wording of its own.
+    KdfLimit {
+        parameter: KdfParameter,
+        asked: u64,
+        limit: u64,
+        message: String,
+    },
+}
+
+impl From<KdfLimitExceeded> for CoreError {
+    fn from(exceeded: KdfLimitExceeded) -> Self {
+        CoreError::KdfLimit {
+            parameter: exceeded.parameter.into(),
+            asked: exceeded.asked,
+            limit: exceeded.limit,
+            message: exceeded.to_string(),
+        }
+    }
+}
+
+impl From<OpenError> for CoreError {
+    fn from(e: OpenError) -> Self {
+        match e {
+            OpenError::KdfLimit(exceeded) => exceeded.into(),
+            OpenError::Other(e) => e.into(),
+        }
+    }
 }
 
 impl From<entities::Error> for CoreError {
@@ -220,14 +309,16 @@ impl From<entities::Error> for CoreError {
 impl fmt::Display for CoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            CoreError::Vault { message } => write!(f, "{message}"),
+            CoreError::Vault { message } | CoreError::KdfLimit { message, .. } => {
+                write!(f, "{message}")
+            }
         }
     }
 }
 
 /// A secret fetched one field at a time. The buffer is zeroized when the
-/// object is released — the foreign side's own copies of the bytes are
-/// its business, and `as_bytes` says so.
+/// object is released — the copies `as_bytes` makes are not, and it says
+/// which they are.
 #[derive(uniffi::Object)]
 pub struct SecretBytes {
     bytes: Zeroizing<Vec<u8>>,
@@ -235,9 +326,18 @@ pub struct SecretBytes {
 
 #[uniffi::export]
 impl SecretBytes {
-    /// The secret as raw bytes. This is a copy: whatever the foreign side
-    /// builds from it (`String`, `Data`, …) outlives this object and is
-    /// *not* zeroized with it, so the caller should wipe it when done.
+    /// The secret as raw bytes. Each call makes copies that are *not*
+    /// zeroized with this object:
+    ///
+    /// - two on the Rust side, freed without a wipe once the call has
+    ///   returned: the byte vector this method returns, and the transport
+    ///   buffer UniFFI writes it into (which it grows as it writes, so an
+    ///   earlier, smaller block can hold a part of the secret too);
+    /// - whatever the foreign side builds from the bytes (`String`,
+    ///   `Data`, …), which outlives this object, so the caller should
+    ///   wipe it when done.
+    ///
+    /// So call it once per use and not in a loop.
     pub fn as_bytes(&self) -> Vec<u8> {
         self.bytes.to_vec()
     }
@@ -261,7 +361,8 @@ impl fmt::Debug for SecretBytes {
 
 /// An open, read-only view of one vault. Built by [`PasslaneVault::open`],
 /// which runs the key derivation and fails on a wrong password, a missing
-/// keyfile or a challenge factor that does not answer.
+/// keyfile or a challenge factor that does not answer. The open vault
+/// holds the decrypted entries and nothing of its key.
 ///
 /// The keepass-ng database behind it lives on a dedicated worker thread
 /// (see the module docs); each method call is served there in order.
@@ -290,6 +391,12 @@ enum Request {
         id: String,
         reply: Reply<TotpCode>,
     },
+    /// A request that panics while it is served, for the test of what the
+    /// worker does then.
+    #[cfg(test)]
+    Panic {
+        reply: Reply<()>,
+    },
 }
 
 type Reply<T> = mpsc::Sender<Result<T, CoreError>>;
@@ -299,69 +406,50 @@ impl PasslaneVault {
     /// Open the vault at `path` with its master password, an optional
     /// keyfile and an optional challenge-response factor. The password and
     /// the challenge secret are zeroized on this side once the open has
-    /// used them, whether it succeeded or failed.
-    #[uniffi::constructor]
+    /// used them, whether it succeeded or failed, and the open vault keeps
+    /// neither, nor the keyfile's content: it is opened for reading.
+    ///
+    /// `max_kdf_memory_bytes` is the most memory the vault's key
+    /// derivation may ask for, for a process with a small budget (the
+    /// AutoFill extension); `None` is core's default (`KdfLimits`). The
+    /// file's settings are read before anything is derived, and a vault
+    /// above the limits fails at once with [`CoreError::KdfLimit`].
+    #[uniffi::constructor(default(max_kdf_memory_bytes = None))]
     pub fn open(
         path: String,
         password: String,
         keyfile_path: Option<String>,
         challenge: Option<ChallengeFactor>,
+        max_kdf_memory_bytes: Option<u64>,
     ) -> Result<Self, CoreError> {
+        let limits = match max_kdf_memory_bytes {
+            Some(bytes) => KdfLimits::default().with_argon2_memory(bytes),
+            None => KdfLimits::default(),
+        };
         // Zeroizing from the moment it arrives: the param is the copy the
-        // foreign side handed over; core makes (and zeroizes on drop) its
-        // own copies.
+        // foreign side handed over, and core keeps none of its own.
         let password = Zeroizing::new(password);
         // Converted (and the FFI copy of the secret scrubbed) before the
         // thread exists, so a conversion error or a failed spawn leaves
         // nothing behind either.
         let challenge = challenge.map(ChallengeFactor::into_core).transpose()?;
-        let (requests_tx, requests_rx) = mpsc::channel();
-        let (opened_tx, opened_rx) = mpsc::channel();
-        // The vault is opened on the worker thread, not here: keepass-ng's
-        // `Rc`-based database must never cross a thread boundary, so it is
-        // created, served and dropped on one and the same thread.
-        std::thread::Builder::new()
-            .name("passlane-vault".to_string())
-            .spawn(move || {
-                let vault = KeepassVault::open_with_challenge_factor(
-                    &password,
-                    &path,
-                    keyfile_path,
-                    challenge.as_ref(),
-                );
-                // Core has copied both into the vault it returned, so the
-                // boundary copies have nothing left to protect — scrub
-                // them now (Zeroizing/ZeroizeOnDrop on drop) instead of
-                // holding them for the whole session the request loop
-                // runs.
-                drop(password);
-                drop(challenge);
-                match vault {
-                    Ok(vault) => {
-                        // Dropping `opened_tx` on the error paths below is
-                        // what tells the constructor the thread is gone.
-                        if opened_tx.send(Ok(())).is_err() {
-                            return;
-                        }
-                        serve_requests(vault, requests_rx);
-                    }
-                    Err(e) => {
-                        let _ = opened_tx.send(Err(e.into()));
-                    }
-                }
-            })
-            .map_err(|e| CoreError::Vault {
-                message: format!("Could not start the vault thread: {e}"),
-            })?;
-        match opened_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
-                requests: Mutex::new(requests_tx),
-            }),
-            Ok(Err(e)) => Err(e),
-            // Unreachable while the thread is alive: it sends exactly one
-            // result before touching the request channel.
-            Err(_) => Err(worker_gone()),
-        }
+        Self::open_on_worker(move || {
+            let vault = KeepassVault::open_for_reading(
+                &password,
+                &path,
+                keyfile_path,
+                challenge.as_ref(),
+                limits,
+            );
+            // The open has used both and the vault it returned keeps
+            // neither — scrub them now (Zeroizing/ZeroizeOnDrop on
+            // drop) instead of holding them for the whole session the
+            // request loop runs. A panic inside the open drops them as
+            // it unwinds.
+            drop(password);
+            drop(challenge);
+            vault.map_err(CoreError::from)
+        })
     }
 
     /// Search the vault, with the CLI's matching semantics: a
@@ -404,6 +492,50 @@ impl PasslaneVault {
 }
 
 impl PasslaneVault {
+    /// Start the worker thread, open the vault on it with `open`, and
+    /// serve its requests there.
+    ///
+    /// The vault is opened on the worker thread, not on the caller's:
+    /// keepass-ng's `Rc`-based database must never cross a thread
+    /// boundary, so it is created, served and dropped on one and the same
+    /// thread. The open runs under [`guard_panic`] like every request, so
+    /// a panic while a file is read is an error for the caller.
+    fn open_on_worker(
+        open: impl FnOnce() -> Result<KeepassVault, CoreError> + Send + 'static,
+    ) -> Result<Self, CoreError> {
+        let (requests_tx, requests_rx) = mpsc::channel();
+        let (opened_tx, opened_rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("passlane-vault".to_string())
+            .spawn(move || {
+                match guard_panic("open", AssertUnwindSafe(open)) {
+                    Ok(vault) => {
+                        // Dropping `opened_tx` here is what tells the
+                        // constructor the thread is gone.
+                        if opened_tx.send(Ok(())).is_err() {
+                            return;
+                        }
+                        serve_requests(vault, requests_rx);
+                    }
+                    Err(e) => {
+                        let _ = opened_tx.send(Err(e));
+                    }
+                }
+            })
+            .map_err(|e| CoreError::Vault {
+                message: format!("Could not start the vault thread: {e}"),
+            })?;
+        match opened_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                requests: Mutex::new(requests_tx),
+            }),
+            Ok(Err(e)) => Err(e),
+            // Unreachable while the thread is alive: it sends exactly one
+            // result before touching the request channel.
+            Err(_) => Err(worker_gone()),
+        }
+    }
+
     /// Queue one request to the worker and wait for its reply.
     fn call<T>(&self, build: impl FnOnce(Reply<T>) -> Request) -> Result<T, CoreError> {
         let (tx, rx) = mpsc::channel();
@@ -419,7 +551,7 @@ impl PasslaneVault {
 }
 
 /// Serve the vault's requests until the `PasslaneVault` side drops its
-/// sender — then drop the vault, zeroizing the master password core keeps.
+/// sender — then drop the vault.
 fn serve_requests(vault: KeepassVault, requests: mpsc::Receiver<Request>) {
     for request in requests {
         match request {
@@ -445,14 +577,25 @@ fn serve_requests(vault: KeepassVault, requests: mpsc::Receiver<Request>) {
                     AssertUnwindSafe(|| current_totp_code(&vault, &id)),
                 ));
             }
+            #[cfg(test)]
+            Request::Panic { reply } => {
+                let _ = reply.send(guard_panic(
+                    "panic",
+                    AssertUnwindSafe(|| panic!("a request that panics")),
+                ));
+            }
         }
     }
 }
 
-/// Run one request, turning a panic into an error instead of tearing the
-/// worker thread down with the channel still connected. The panic payload
-/// is dropped unread: it is not this surface's business to repeat what a
-/// panicked library chose to say.
+/// Run the open or one request, turning a panic into an error instead of
+/// tearing the worker thread down with the channel still connected. The
+/// panic payload is dropped unread: it is not this surface's business to
+/// repeat what a panicked library chose to say.
+///
+/// This needs panics to unwind. The workspace's release profile says so
+/// (`panic = "unwind"` in the root `Cargo.toml`); with `panic = "abort"`
+/// a panic would end the app's process instead.
 fn guard_panic<T, F>(what: &str, request: F) -> Result<T, CoreError>
 where
     F: FnOnce() -> Result<T, CoreError> + UnwindSafe,
@@ -470,87 +613,40 @@ fn worker_gone() -> CoreError {
     }
 }
 
-/// The metadata-only summaries one search returns. Core loads whole
-/// entities (the decrypted database is in memory anyway); the secrets in
-/// them stay on this side of the boundary and are dropped with the
-/// entities here.
+/// The metadata-only summaries one search returns: core's list read
+/// (`KeepassVault::summaries`), which takes the listed fields from the
+/// stored entries and copies no secret field. The matching is core's: the
+/// CLI's rule for credentials and TOTP entries, and for notes and cards
+/// (which the CLI lists whole) a case-insensitive substring match over
+/// the title or the name. An empty query matches everything.
 fn search_entries(
     vault: &KeepassVault,
     query: &str,
     item_type: ItemType,
 ) -> Result<Vec<EntrySummary>, CoreError> {
-    let summaries = match item_type {
-        ItemType::Credential => vault
-            .grep(Some(query))
-            .into_iter()
-            .map(|c| EntrySummary {
-                id: c.uuid().to_string(),
-                title: c.title().to_string(),
-                username: summary_username(c.username()),
-                url: c.url().map(str::to_string),
-                item_type,
-                website: None,
-            })
-            .collect(),
-        ItemType::Payment => vault
-            .find_payments()
-            .into_iter()
-            .filter(|p| matches_query(query, &[p.name()]))
-            .map(|p| EntrySummary {
-                id: p.id().to_string(),
-                title: p.name().to_string(),
-                username: None,
-                url: None,
-                item_type,
-                website: None,
-            })
-            .collect(),
-        ItemType::Note => vault
-            .find_notes()
-            .into_iter()
-            .filter(|n| matches_query(query, &[n.title()]))
-            .map(|n| EntrySummary {
-                id: n.id().to_string(),
-                title: n.title().to_string(),
-                username: None,
-                url: None,
-                item_type,
-                website: None,
-            })
-            .collect(),
-        ItemType::Totp => vault
-            .find_totp(Some(query))
-            .into_iter()
-            .map(|t| EntrySummary {
-                id: t.id().to_string(),
-                title: t.label().to_string(),
-                username: None,
-                url: None,
-                item_type,
-                website: t.website(),
-            })
-            .collect(),
-    };
+    let summaries = vault
+        .summaries(item_type.into(), Some(query))
+        .into_iter()
+        .map(|summary| EntrySummary {
+            id: summary.id.to_string(),
+            title: summary.title,
+            username: summary.username.as_deref().and_then(summary_username),
+            url: summary.url,
+            item_type,
+            website: summary.website,
+        })
+        .collect();
     Ok(summaries)
 }
 
-/// The CLI's matching rule for the kinds core takes no query for (the CLI
-/// simply lists all notes and cards): a case-insensitive substring match
-/// over the fields a list row shows. An empty query matches everything.
-fn matches_query(query: &str, fields: &[&str]) -> bool {
-    let needle = query.to_lowercase();
-    query.is_empty() || fields.iter().any(|f| f.to_lowercase().contains(&needle))
-}
-
-/// The username of an [`EntrySummary`]: `None` when absent. Core's loader
-/// fills a missing `UserName` field with its `"(no username)"` display
-/// placeholder, which is not account metadata — AutoFill matches on this
-/// value — so the placeholder maps to `None`. That costs a corner: a user
-/// who literally stores `"(no username)"` as their username is
-/// indistinguishable at this boundary, because the entity has already
-/// lost the field's absence. Preserving it would mean changing core's
-/// entity semantics for every CLI display; the mapping keeps the loss
-/// here, documented, instead.
+/// The username of an [`EntrySummary`]: `None` when absent. Core's
+/// entity loader fills a missing `UserName` field with its
+/// `"(no username)"` display placeholder, which is not account metadata —
+/// AutoFill matches on this value — so the placeholder maps to `None`.
+/// Core's summaries say `None` for a missing field themselves; the
+/// mapping stays so that a search answers as it did when it was built
+/// from the entities, which costs a corner: a user who literally stores
+/// `"(no username)"` as their username has none here.
 fn summary_username(value: &str) -> Option<String> {
     match value {
         "" | "(no username)" => None,
@@ -599,6 +695,58 @@ fn parse_id(id: &str) -> Result<Uuid, CoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use passlane_core::vault::vault_trait::PasswordVault;
+
+    /// A new one-credential vault in `dir`, opened through the surface.
+    fn open_new_vault(dir: &std::path::Path) -> PasslaneVault {
+        let path = dir.join("vault.kdbx").to_str().unwrap().to_string();
+        let mut vault = KeepassVault::new_with_challenge_factor(&path, "pw", None, None).unwrap();
+        vault
+            .save_one_credential(entities::Credential::new(
+                None,
+                "secret",
+                "example.com",
+                "user",
+                None,
+                None,
+            ))
+            .unwrap();
+        drop(vault);
+        PasslaneVault::open(path, "pw".to_string(), None, None, None).unwrap()
+    }
+
+    #[test]
+    fn a_request_that_panics_is_an_error_and_the_vault_still_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = open_new_vault(dir.path());
+
+        let panicked = vault.call(|reply| Request::Panic { reply });
+        assert_eq!(
+            panicked.unwrap_err().to_string(),
+            "The vault operation 'panic' failed unexpectedly."
+        );
+
+        // The worker thread is still there, with the vault.
+        let found = vault.search(String::new(), ItemType::Credential).unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(vault.call(|reply| Request::Panic { reply }).is_err());
+        assert_eq!(
+            vault
+                .search(String::new(), ItemType::Credential)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn an_open_that_panics_is_an_error() {
+        let opened = PasslaneVault::open_on_worker(|| panic!("an open that panics"));
+        assert_eq!(
+            opened.err().expect("no vault").to_string(),
+            "The vault operation 'open' failed unexpectedly."
+        );
+    }
 
     #[test]
     fn summary_username_treats_the_display_placeholder_as_absent() {

@@ -406,10 +406,7 @@ impl Totp {
     /// Set the website the codes are for: the entry's URL field. An empty
     /// or all-whitespace value is no website.
     pub fn with_website(mut self, website: Option<&str>) -> Self {
-        self.website = website
-            .map(sanitize)
-            .map(|website| website.trim().to_string())
-            .filter(|website| !website.is_empty());
+        self.website = stored_website_of(website);
         self
     }
 
@@ -450,14 +447,7 @@ impl Totp {
     /// address (`alice@gmail.com`) is not the site the code is for: neither
     /// gives a website.
     pub fn website(&self) -> Option<String> {
-        if let Some(website) = &self.website {
-            return Some(website.clone());
-        }
-        host_name(&self.issuer).or_else(|| {
-            self.label
-                .split_once(':')
-                .and_then(|(issuer, _account)| host_name(issuer))
-        })
+        website_of(self.website.as_deref(), &self.issuer, &self.label)
     }
 
     pub fn label(&self) -> &str {
@@ -487,6 +477,28 @@ impl Totp {
     pub fn last_modified(&self) -> &DateTime<Utc> {
         &self.last_modified
     }
+}
+
+/// [`Totp::website`] from the parts it is made of: the stored website,
+/// the issuer and the label, as a `Totp` holds them.
+pub(crate) fn website_of(stored: Option<&str>, issuer: &str, label: &str) -> Option<String> {
+    if let Some(website) = stored {
+        return Some(website.to_string());
+    }
+    host_name(issuer).or_else(|| {
+        label
+            .split_once(':')
+            .and_then(|(issuer, _account)| host_name(issuer))
+    })
+}
+
+/// The website as a `Totp` stores it ([`Totp::with_website`]): an empty or
+/// all-whitespace value is none.
+pub(crate) fn stored_website_of(website: Option<&str>) -> Option<String> {
+    website
+        .map(sanitize)
+        .map(|website| website.trim().to_string())
+        .filter(|website| !website.is_empty())
 }
 
 /// `value` in lower case when it is a host name and nothing else: two or
@@ -582,7 +594,7 @@ impl Totp {
         let totp = parse_otp_url(&self.url)
             .map_err(|e| Error::new(&format!("Failed to parse totp url: {:?}", e)))?;
         debug!("Getting code for totp: {}", totp.label);
-        Ok(codes_at(&totp, now_secs))
+        codes_at(&totp, now_secs)
     }
 }
 
@@ -591,13 +603,179 @@ impl Totp {
 /// read (`KeepassVault::get_totp_code`, passlane#44), so both compute the
 /// pair the same way. `valid_for` is the distance to the next window
 /// boundary, so evaluating there yields the next window's code.
-pub(crate) fn codes_at(totp: &TOTP, now_secs: u64) -> TotpCode {
+///
+/// An `otpauth://` URL can carry a period and a digit count that give no
+/// code: the time is divided by the period, and a code is the last digits
+/// of a 31-bit number, so it has at most ten. Those are errors that name
+/// the value. They are checked here, where a code is computed, and not
+/// where the URL is parsed: the parse also decides whether an entry is a
+/// one-time-password entry at all, and such an entry stays one, so that
+/// it is listed and can be corrected.
+pub(crate) fn codes_at(totp: &TOTP, now_secs: u64) -> Result<TotpCode, Error> {
+    if !period_gives_codes(totp.period) {
+        return Err(Error::new(
+            "This entry's otpauth URL has a period of 0 seconds, and no code can be computed \
+             for that. The usual period is 30 seconds.",
+        ));
+    }
+    if !digits_give_codes(totp.digits) {
+        return Err(Error::new(&format!(
+            "This entry's otpauth URL asks for codes of {} digits, and a code has \
+             {MIN_CODE_DIGITS} to {MAX_CODE_DIGITS}. The usual number is 6.",
+            totp.digits
+        )));
+    }
     let current = totp.value_at(now_secs);
-    let next = totp.value_at(now_secs + current.valid_for.as_secs());
-    TotpCode {
+    // A period this long has no next window within the range of the clock.
+    let next_at = now_secs.saturating_add(current.valid_for.as_secs());
+    let next = totp.value_at(next_at);
+    Ok(TotpCode {
         value: current.code,
         next_value: next.code,
         valid_for_seconds: current.valid_for.as_secs(),
+    })
+}
+
+/// The digit counts a code can have. The algorithm takes the last digits
+/// of a 31-bit number (RFC 4226, section 5.3), which has ten.
+const MIN_CODE_DIGITS: u32 = 1;
+const MAX_CODE_DIGITS: u32 = 10;
+
+/// The one rule for a period: the time is divided by it, so it is not 0.
+fn period_gives_codes(period: u64) -> bool {
+    period > 0
+}
+
+/// The one rule for a digit count.
+fn digits_give_codes(digits: u32) -> bool {
+    (MIN_CODE_DIGITS..=MAX_CODE_DIGITS).contains(&digits)
+}
+
+/// Why a period or a digit count that somebody enters for a
+/// one-time-password entry is refused. The messages name the value and
+/// what is allowed; they are the lines the prompts of `add -o` and
+/// `edit -o` show under a refused answer, and the reason the CSV import
+/// gives for a refused row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TotpEntryError {
+    /// The period is no whole number of seconds; the answer as entered.
+    PeriodFormat(String),
+    /// A period of 0 seconds.
+    PeriodZero,
+    /// The digit count is no whole number; the answer as entered.
+    DigitsFormat(String),
+    /// A digit count outside the range a code can have.
+    DigitsRange(u32),
+    /// The algorithm is none of [`Totp::ALGORITHMS`]; the answer as entered.
+    Algorithm(String),
+}
+
+impl fmt::Display for TotpEntryError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            TotpEntryError::PeriodFormat(answer) => write!(
+                f,
+                "'{answer}' is not a period: it is a whole number of seconds, 1 or more. \
+                 The usual period is 30."
+            ),
+            TotpEntryError::PeriodZero => f.write_str(
+                "A period of 0 seconds gives no code: the period is 1 second or more. \
+                 The usual period is 30.",
+            ),
+            TotpEntryError::DigitsFormat(answer) => write!(
+                f,
+                "'{answer}' is not a number of digits: a code has {MIN_CODE_DIGITS} to \
+                 {MAX_CODE_DIGITS} digits. The usual number is 6."
+            ),
+            TotpEntryError::Algorithm(answer) => write!(
+                f,
+                "'{answer}' is not one of the algorithms SHA1, SHA256 and SHA512. \
+                 The usual one is SHA1."
+            ),
+            TotpEntryError::DigitsRange(digits) => write!(
+                f,
+                "A code cannot have {digits} digits: it has {MIN_CODE_DIGITS} to \
+                 {MAX_CODE_DIGITS}. The usual number is 6."
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TotpEntryError {}
+
+impl Totp {
+    /// The format of a period, as the help line of a prompt.
+    pub const PERIOD_FORMAT: &'static str = "Seconds, 1 or more. The usual period is 30";
+    /// The format of a digit count, as the help line of a prompt.
+    pub const DIGITS_FORMAT: &'static str = "A number from 1 to 10. The usual number is 6";
+
+    /// The format of an algorithm, as the help line of a prompt.
+    pub const ALGORITHM_FORMAT: &'static str = "SHA1, SHA256 or SHA512. The usual one is SHA1";
+    /// The algorithms a code can be computed with, as an `otpauth://` URL
+    /// names them.
+    pub const ALGORITHMS: [&'static str; 3] = ["SHA1", "SHA256", "SHA512"];
+
+    /// The algorithm of a new or edited entry: one of
+    /// [`Self::ALGORITHMS`], in either case, returned as the URL names it
+    /// (`sha256` is `SHA256`). Spaces around the answer are ignored. This
+    /// is the one rule for an algorithm that is being entered, by the
+    /// prompts of `add -o` and `edit -o` and by the rows of a CSV import.
+    pub fn entered_algorithm(answer: &str) -> Result<String, TotpEntryError> {
+        let answer = answer.trim();
+        let algorithm = answer.to_ascii_uppercase();
+        if Self::ALGORITHMS.contains(&algorithm.as_str()) {
+            Ok(algorithm)
+        } else {
+            Err(TotpEntryError::Algorithm(answer.to_string()))
+        }
+    }
+
+    /// The period of a new or edited entry: 1 second or more. This is the
+    /// one rule for a period that is being entered, by the prompts of
+    /// `add -o` and `edit -o` (through [`Self::entered_period`]) and by
+    /// the rows of a CSV import. It is the rule of the code computation:
+    /// a period it takes gives codes.
+    pub fn checked_period(period: u64) -> Result<u64, TotpEntryError> {
+        if period_gives_codes(period) {
+            Ok(period)
+        } else {
+            Err(TotpEntryError::PeriodZero)
+        }
+    }
+
+    /// The digit count of a new or edited entry: 1 to 10. The one rule
+    /// for a digit count that is being entered, as
+    /// [`Self::checked_period`] is for a period.
+    pub fn checked_digits(digits: u32) -> Result<u32, TotpEntryError> {
+        if digits_give_codes(digits) {
+            Ok(digits)
+        } else {
+            Err(TotpEntryError::DigitsRange(digits))
+        }
+    }
+
+    /// A period as it is typed at a prompt: ASCII digits that give a
+    /// number [`Self::checked_period`] takes. Spaces around the answer
+    /// are ignored.
+    pub fn entered_period(answer: &str) -> Result<u64, TotpEntryError> {
+        let answer = answer.trim();
+        let format = || TotpEntryError::PeriodFormat(answer.to_string());
+        if answer.is_empty() || !answer.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format());
+        }
+        Self::checked_period(answer.parse::<u64>().map_err(|_| format())?)
+    }
+
+    /// A digit count as it is typed at a prompt: ASCII digits that give
+    /// a number [`Self::checked_digits`] takes. Spaces around the answer
+    /// are ignored.
+    pub fn entered_digits(answer: &str) -> Result<u32, TotpEntryError> {
+        let answer = answer.trim();
+        let format = || TotpEntryError::DigitsFormat(answer.to_string());
+        if answer.is_empty() || !answer.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format());
+        }
+        Self::checked_digits(answer.parse::<u32>().map_err(|_| format())?)
     }
 }
 
@@ -816,7 +994,8 @@ pub struct Note {
     agent_policy: AgentPolicy,
 }
 
-fn sanitize(value: &str) -> String {
+/// The text of a field as every entity carries it.
+pub(crate) fn sanitize(value: &str) -> String {
     value
         .chars()
         .filter(|c| c.is_alphanumeric() || c.is_whitespace() || SPECIAL.contains(*c))
@@ -1405,5 +1584,161 @@ mod tests {
         assert_eq!(parsed.expires(), cred.expires());
         assert_eq!(parsed.expiry_time(), cred.expiry_time());
         assert_eq!(parsed.custom_attributes(), cred.custom_attributes());
+    }
+
+    #[test]
+    fn an_entered_period_is_one_second_or_more() {
+        for (answer, period) in [("1", 1), ("30", 30), (" 60 ", 60), ("030", 30)] {
+            assert_eq!(Totp::entered_period(answer), Ok(period), "{answer:?}");
+        }
+        assert_eq!(Totp::entered_period("18446744073709551615"), Ok(u64::MAX));
+        assert_eq!(Totp::entered_period("0"), Err(TotpEntryError::PeriodZero));
+        assert_eq!(Totp::entered_period("00"), Err(TotpEntryError::PeriodZero));
+        // No number, a sign, a fraction, more than the type holds.
+        for answer in [
+            "",
+            " ",
+            "soon",
+            "+30",
+            "-30",
+            "30.5",
+            "30s",
+            "18446744073709551616",
+        ] {
+            assert_eq!(
+                Totp::entered_period(answer),
+                Err(TotpEntryError::PeriodFormat(answer.trim().to_string())),
+                "{answer:?}"
+            );
+        }
+        assert_eq!(Totp::checked_period(30), Ok(30));
+        assert_eq!(Totp::checked_period(0), Err(TotpEntryError::PeriodZero));
+    }
+
+    #[test]
+    fn an_entered_digit_count_is_from_1_to_10() {
+        for digits in 1..=10u32 {
+            assert_eq!(Totp::entered_digits(&digits.to_string()), Ok(digits));
+            assert_eq!(Totp::checked_digits(digits), Ok(digits));
+        }
+        assert_eq!(Totp::entered_digits(" 08 "), Ok(8));
+        for digits in [0u32, 11, 12, u32::MAX] {
+            assert_eq!(
+                Totp::entered_digits(&digits.to_string()),
+                Err(TotpEntryError::DigitsRange(digits))
+            );
+            assert_eq!(
+                Totp::checked_digits(digits),
+                Err(TotpEntryError::DigitsRange(digits))
+            );
+        }
+        for answer in ["", "six", "+6", "-6", "6.0", "4294967296"] {
+            assert_eq!(
+                Totp::entered_digits(answer),
+                Err(TotpEntryError::DigitsFormat(answer.to_string())),
+                "{answer:?}"
+            );
+        }
+    }
+
+    /// The messages name the value and what is allowed.
+    #[test]
+    fn a_refused_period_or_digit_count_names_the_value_and_the_range() {
+        assert_eq!(
+            Totp::entered_period("0").unwrap_err().to_string(),
+            "A period of 0 seconds gives no code: the period is 1 second or more. \
+             The usual period is 30."
+        );
+        assert_eq!(
+            Totp::entered_period("soon").unwrap_err().to_string(),
+            "'soon' is not a period: it is a whole number of seconds, 1 or more. \
+             The usual period is 30."
+        );
+        assert_eq!(
+            Totp::entered_digits("12").unwrap_err().to_string(),
+            "A code cannot have 12 digits: it has 1 to 10. The usual number is 6."
+        );
+        assert_eq!(
+            Totp::entered_digits("six").unwrap_err().to_string(),
+            "'six' is not a number of digits: a code has 1 to 10 digits. The usual number is 6."
+        );
+    }
+
+    #[test]
+    fn an_entered_algorithm_is_one_of_the_three_in_either_case() {
+        for (answer, algorithm) in [
+            ("SHA1", "SHA1"),
+            ("sha256", "SHA256"),
+            (" Sha512 ", "SHA512"),
+        ] {
+            assert_eq!(
+                Totp::entered_algorithm(answer).as_deref(),
+                Ok(algorithm),
+                "{answer:?}"
+            );
+        }
+        for answer in ["", "MD5", "SHA", "SHA-256", "SHA384", "SHA1 SHA256", "ſha1"] {
+            assert_eq!(
+                Totp::entered_algorithm(answer),
+                Err(TotpEntryError::Algorithm(answer.to_string())),
+                "{answer:?}"
+            );
+        }
+        assert_eq!(
+            Totp::entered_algorithm(" md5 ").unwrap_err().to_string(),
+            "'md5' is not one of the algorithms SHA1, SHA256 and SHA512. The usual one is SHA1."
+        );
+    }
+
+    /// Every algorithm the entry rule takes parses in an otpauth URL and
+    /// gives codes.
+    #[test]
+    fn every_algorithm_the_entry_rule_takes_gives_codes() {
+        for algorithm in Totp::ALGORITHMS {
+            let totp = Totp::new(
+                None,
+                &format!("otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&algorithm={algorithm}"),
+                "x",
+                "",
+                "JBSWY3DPEHPK3PXP",
+                algorithm,
+                30,
+                6,
+                None,
+            );
+            assert_eq!(totp.get_code_at(59).unwrap().value.len(), 6, "{algorithm}");
+        }
+    }
+
+    /// The entry rule is the rule of the code computation: what it takes
+    /// gives codes, and what it refuses gives the computation's error.
+    #[test]
+    fn what_the_entry_rule_takes_gives_codes_and_what_it_refuses_gives_none() {
+        let entry = |period: u64, digits: u32| {
+            Totp::new(
+                None,
+                &format!(
+                    "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&period={period}&digits={digits}"
+                ),
+                "x",
+                "",
+                "JBSWY3DPEHPK3PXP",
+                "SHA1",
+                period,
+                digits,
+                None,
+            )
+        };
+        for period in [0u64, 1, 30, u64::MAX] {
+            for digits in [0u32, 1, 6, 10, 11] {
+                let taken =
+                    Totp::checked_period(period).is_ok() && Totp::checked_digits(digits).is_ok();
+                let code = entry(period, digits).get_code_at(59);
+                assert_eq!(code.is_ok(), taken, "period {period}, digits {digits}");
+                if let Ok(code) = code {
+                    assert_eq!(code.value.len(), digits as usize);
+                }
+            }
+        }
     }
 }

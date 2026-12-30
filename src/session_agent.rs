@@ -822,7 +822,7 @@ fn try_challenge_response_current(
             // consumed by this very fetch, so nothing live remains to
             // watch — claiming backing would fail the view's liveness
             // check before any code is shown.
-            if (expiry.is_some()) {
+            if expiry.is_some() {
                 note_phone_answer_backing();
             }
             let bytes = passlane_approval::encoding::hex_decode(&response).map_err(|e| {
@@ -898,7 +898,7 @@ pub fn try_challenge_response(
             // consumed by this very fetch, so nothing live remains to
             // watch — claiming backing would fail the view's liveness
             // check before any code is shown.
-            if (expiry.is_some()) {
+            if expiry.is_some() {
                 note_phone_answer_backing();
             }
             let bytes = match passlane_approval::encoding::hex_decode(&response) {
@@ -1443,6 +1443,8 @@ pub fn now_secs() -> u64 {
 mod tests {
     use super::*;
     /// Forget the process-global current vault when the test ends.
+    // Used by tests that talk to an agent, which are Unix-only.
+    #[cfg_attr(not(unix), allow(dead_code))]
     struct ResetCurrentVault;
 
     impl Drop for ResetCurrentVault {
@@ -2146,6 +2148,8 @@ mod tests {
     /// cleared too — a developer exporting `PASSLANE_AGENT_AUTOSTART=0`
     /// in their shell must not change what these tests assert. Hold
     /// `ENV_MUTEX` for as long as it lives.
+    // Used by tests that start or reach an agent, which are Unix-only.
+    #[cfg_attr(not(unix), allow(dead_code))]
     struct DefaultSocketDir {
         dir: tempfile::TempDir,
         _sock: EnvVar,
@@ -2154,6 +2158,7 @@ mod tests {
         _autostart: EnvVar,
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     impl DefaultSocketDir {
         fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();

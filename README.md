@@ -666,6 +666,12 @@ Website column, `list -o` a `Website:` line (`website` in the JSON), and both co
 entry by its website. An entry without a stored website still shows one when its issuer, or the part
 of its label before the `:`, is a host name such as `github.com`.
 
+Answer `n` at the defaults question to give the number of digits, the period and the algorithm
+yourself. The period is 1 second or more and a code has 1 to 10 digits: `add -o` and `edit -o` keep
+another answer at its prompt with the reason under it (`A code cannot have 12 digits: it has 1 to
+10. The usual number is 6.`), and `csv -o` refuses such a row with the same sentence.
+The algorithm is SHA1, SHA256 or SHA512, in either case, and is checked the same way in all three.
+
 Use -o to show the one time passwords. Following lists all OTP entries in the active vault:
 
 ```bash
@@ -848,7 +854,9 @@ passlane list -o --code --json       # JSON envelope: type "totp_codes"
 passlane list -v
 ```
 
-`list -o --code` outputs the *generated* code for each matching authorizer instead of the stored secret. The JSON form uses the envelope `{ "type": "totp_codes", "count": <n>, "entries": [{ "label", "issuer", "code", "valid_for_seconds" }] }`. The stored secret is never included in code output, and codes are valid only for `valid_for_seconds`, so fetch them right before use.
+`list -o --code` outputs the *generated* code for each matching authorizer instead of the stored secret. The JSON form uses the envelope `{ "type": "totp_codes", "count": <n>, "entries": [{ "label", "issuer", "code", "valid_for_seconds", "agent" }] }`. The stored secret is never included in code output, and codes are valid only for `valid_for_seconds`, so fetch them right before use.
+
+`code` is `null` in two cases, and the list goes on to the entries after such a row. The entry's `agent` policy withholds the code: `agent` says which policy. Or no code can be computed for the entry (its `otpauth://` URL has a period of 0, or a digit count outside 1 to 10): the row then has an `error` member with the reason, which other rows do not have. In plain text the two read `Code: [withheld: agent=never]` and `Code: [no code: …]`.
 
 #### Scripting Examples
 

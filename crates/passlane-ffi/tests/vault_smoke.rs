@@ -12,7 +12,8 @@ use passlane_core::vault::entities::{Credential, Expiry, Note, PaymentCard, Totp
 use passlane_core::vault::keepass_vault::KeepassVault;
 use passlane_core::vault::vault_trait::{NoteVault, PasswordVault, PaymentVault, TotpVault};
 use passlane_ffi::{
-    ChallengeFactor, CoreError, EntrySummary, ItemType, PasslaneVault, SecretField, TotpCode,
+    ChallengeFactor, CoreError, EntrySummary, ItemType, KdfParameter, PasslaneVault, SecretField,
+    TotpCode,
 };
 
 const PASSWORD: &str = "ffi-test-master-password";
@@ -137,6 +138,7 @@ impl Fixture {
             self.challenge.is_some().then(|| ChallengeFactor::Virtual {
                 secret_hex: SLOT_SECRET.to_string(),
             }),
+            None,
         )
         .expect("the fixture vault opens")
     }
@@ -146,7 +148,7 @@ impl Fixture {
 fn err_message(result: Result<(), CoreError>) -> String {
     match result {
         Ok(()) => panic!("expected an error"),
-        Err(CoreError::Vault { message }) => message,
+        Err(CoreError::Vault { message } | CoreError::KdfLimit { message, .. }) => message,
     }
 }
 
@@ -235,8 +237,13 @@ fn a_keyfile_vault_needs_its_keyfile() {
     );
 
     // The same password without the keyfile must not open it.
-    let without_keyfile =
-        PasslaneVault::open(fixture.vault_path.clone(), PASSWORD.to_string(), None, None);
+    let without_keyfile = PasslaneVault::open(
+        fixture.vault_path.clone(),
+        PASSWORD.to_string(),
+        None,
+        None,
+        None,
+    );
     assert!(!err_message(without_keyfile.map(|_| ())).is_empty());
 }
 
@@ -260,11 +267,63 @@ fn a_virtual_challenge_vault_opens_with_the_secret() {
         Some(ChallengeFactor::Virtual {
             secret_hex: "ffffffffffffffffffffffffffffffffffffffff".to_string(),
         }),
+        None,
     );
     assert!(!err_message(wrong_secret.map(|_| ())).is_empty());
     // ...nor the right password without the factor.
-    let bare = PasslaneVault::open(fixture.vault_path.clone(), PASSWORD.to_string(), None, None);
+    let bare = PasslaneVault::open(
+        fixture.vault_path.clone(),
+        PASSWORD.to_string(),
+        None,
+        None,
+        None,
+    );
     assert!(!err_message(bare.map(|_| ())).is_empty());
+}
+
+/// The caller's memory ceiling is checked against the file's header
+/// before anything is derived, and the error carries both numbers.
+#[test]
+fn a_vault_above_the_callers_memory_ceiling_is_a_kdf_limit_error() {
+    // A new vault's key derivation uses 1 MiB.
+    const MIB: u64 = 1024 * 1024;
+    let fixture = Fixture::plain("memory-ceiling");
+    let open = |password: &str, ceiling| {
+        PasslaneVault::open(
+            fixture.vault_path.clone(),
+            password.to_string(),
+            None,
+            None,
+            ceiling,
+        )
+    };
+
+    assert!(open(PASSWORD, Some(MIB)).is_ok());
+    assert!(open(PASSWORD, None).is_ok());
+
+    // Below the vault's setting, with the right password and a wrong one
+    // alike: the key is never tried.
+    for password in [PASSWORD, "not-the-password"] {
+        match open(password, Some(MIB / 2)) {
+            Err(CoreError::KdfLimit {
+                parameter,
+                asked,
+                limit,
+                message,
+            }) => {
+                assert_eq!(parameter, KdfParameter::Argon2Memory);
+                assert_eq!((asked, limit), (MIB, MIB / 2));
+                assert_eq!(
+                    message,
+                    "This vault's key derivation asks for 1 MiB of memory, and at most 512 KiB \
+                     can be used here. Lower it in the vault's key derivation settings with a \
+                     KeePass app, then open the vault again."
+                );
+            }
+            Err(other) => panic!("{other}"),
+            Ok(_) => panic!("a vault above the ceiling opened"),
+        }
+    }
 }
 
 #[test]
@@ -273,6 +332,7 @@ fn a_wrong_password_is_an_error() {
     let result = PasslaneVault::open(
         fixture.vault_path.clone(),
         "not-the-password".to_string(),
+        None,
         None,
         None,
     );
@@ -421,7 +481,7 @@ fn a_totp_summary_carries_its_website() {
         .unwrap();
     drop(vault);
 
-    let vault = PasslaneVault::open(vault_path, PASSWORD.to_string(), None, None).unwrap();
+    let vault = PasslaneVault::open(vault_path, PASSWORD.to_string(), None, None, None).unwrap();
     let website_of = |query: &str| {
         let found = vault.search(query.to_string(), ItemType::Totp).unwrap();
         assert_eq!(found.len(), 1, "one TOTP entry matches {query:?}");
@@ -461,5 +521,111 @@ fn a_totp_summary_carries_its_website() {
         for summary in other.search(String::new(), kind).unwrap() {
             assert_eq!(summary.website, None);
         }
+    }
+}
+
+/// A search answers with the entries of core's entity lists, in their
+/// order and with their texts, for every kind and query.
+#[test]
+fn a_search_lists_what_the_entity_lists_hold() {
+    let fixture = Fixture::plain("lists");
+    let vault = fixture.open();
+    let entities = KeepassVault::open(PASSWORD, &fixture.vault_path, None, None).unwrap();
+    let summary = |id: String, title: &str, item_type| EntrySummary {
+        id,
+        title: title.to_string(),
+        username: None,
+        url: None,
+        item_type,
+        website: None,
+    };
+    for query in [
+        "", "git", "GITHUB", "user", "wifi", "person", "example", "zzz",
+    ] {
+        let contains = |text: &str| text.to_lowercase().contains(&query.to_lowercase());
+        let credentials: Vec<EntrySummary> = entities
+            .grep(Some(query))
+            .iter()
+            .map(|c| EntrySummary {
+                username: Some(c.username().to_string()),
+                url: c.url().map(str::to_string),
+                ..summary(c.uuid().to_string(), c.title(), ItemType::Credential)
+            })
+            .collect();
+        let payments: Vec<EntrySummary> = entities
+            .find_payments()
+            .iter()
+            .filter(|p| contains(p.name()))
+            .map(|p| summary(p.id().to_string(), p.name(), ItemType::Payment))
+            .collect();
+        let notes: Vec<EntrySummary> = entities
+            .find_notes()
+            .iter()
+            .filter(|n| contains(n.title()))
+            .map(|n| summary(n.id().to_string(), n.title(), ItemType::Note))
+            .collect();
+        let totps: Vec<EntrySummary> = entities
+            .find_totp(Some(query))
+            .iter()
+            .map(|t| EntrySummary {
+                website: t.website(),
+                ..summary(t.id().to_string(), t.label(), ItemType::Totp)
+            })
+            .collect();
+        for (item_type, expected) in [
+            (ItemType::Credential, credentials),
+            (ItemType::Payment, payments),
+            (ItemType::Note, notes),
+            (ItemType::Totp, totps),
+        ] {
+            assert_eq!(
+                vault.search(query.to_string(), item_type).unwrap(),
+                expected,
+                "{item_type:?} {query:?}"
+            );
+        }
+    }
+    // Every kind had something to compare.
+    for item_type in [
+        ItemType::Credential,
+        ItemType::Payment,
+        ItemType::Note,
+        ItemType::Totp,
+    ] {
+        assert!(!vault.search(String::new(), item_type).unwrap().is_empty());
+    }
+}
+
+/// The vault behind the surface is opened for reading: opening it leaves
+/// the file and its folder as they were, with a keyfile and a challenge
+/// secret as with a password alone.
+#[test]
+fn an_open_vault_leaves_its_file_and_folder_as_they_were() {
+    for fixture in [
+        Fixture::plain("untouched"),
+        Fixture::with_keyfile("untouched-keyfile"),
+        Fixture::with_challenge("untouched-challenge"),
+    ] {
+        let folder = || {
+            let mut names: Vec<_> =
+                std::fs::read_dir(std::path::Path::new(&fixture.vault_path).parent().unwrap())
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+            names.sort();
+            names
+        };
+        let (bytes, names) = (std::fs::read(&fixture.vault_path).unwrap(), folder());
+        let vault = fixture.open();
+        assert_eq!(
+            vault
+                .search(String::new(), ItemType::Credential)
+                .unwrap()
+                .len(),
+            1
+        );
+        drop(vault);
+        assert_eq!(std::fs::read(&fixture.vault_path).unwrap(), bytes);
+        assert_eq!(folder(), names);
     }
 }

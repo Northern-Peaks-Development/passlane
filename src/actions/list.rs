@@ -2,7 +2,9 @@ use crate::actions::{ItemType, UnlockingAction};
 use crate::agent::{self, RevealContext, RevealDecision, decide};
 use chrono::{DateTime, Utc};
 use clap::ArgMatches;
-use passlane_core::vault::entities::{AgentPolicy, Credential, Error, Note, PaymentCard, Totp};
+use passlane_core::vault::entities::{
+    AgentPolicy, Credential, Error, Note, PaymentCard, Totp, TotpCode,
+};
 use passlane_core::vault::vault_trait::Vault;
 use serde::Serialize;
 
@@ -280,7 +282,9 @@ impl<T: Serialize> ListOutput<T> {
 }
 
 /// A generated TOTP code entry. Deliberately excludes the stored secret.
-/// `code` is `null` when the agent policy withheld it.
+/// `code` is `null` when the agent policy withheld it, and when no code
+/// can be computed for the entry: `error` then says why, and is left out
+/// otherwise.
 #[derive(Serialize)]
 pub struct TotpCodeEntry {
     pub label: String,
@@ -288,6 +292,29 @@ pub struct TotpCodeEntry {
     pub code: Option<String>,
     pub valid_for_seconds: u64,
     pub agent: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl TotpCodeEntry {
+    /// The row of an entry whose code the policy releases: the code, or
+    /// why the entry gives none (a period of 0 in its URL). An entry
+    /// without a code is a row like the others, so the list goes on to
+    /// the entries after it.
+    fn computed(entry: &Totp, code: Result<TotpCode, Error>) -> Self {
+        let (code, valid_for_seconds, error) = match code {
+            Ok(code) => (Some(code.value), code.valid_for_seconds, None),
+            Err(e) => (None, 0, Some(e.message)),
+        };
+        TotpCodeEntry {
+            label: entry.label().to_string(),
+            issuer: entry.issuer().to_string(),
+            code,
+            valid_for_seconds,
+            agent: entry.agent_policy().as_str().to_string(),
+            error,
+        }
+    }
 }
 
 pub struct ListAction {
@@ -611,22 +638,14 @@ impl ListAction {
             } else {
                 withheld_reason(entry.agent_policy())
             } {
-                None => {
-                    let code = entry.get_code()?;
-                    codes.push(TotpCodeEntry {
-                        label: entry.label().to_string(),
-                        issuer: entry.issuer().to_string(),
-                        code: Some(code.value),
-                        valid_for_seconds: code.valid_for_seconds,
-                        agent: entry.agent_policy().as_str().to_string(),
-                    });
-                }
+                None => codes.push(TotpCodeEntry::computed(entry, entry.get_code())),
                 Some(_) => codes.push(TotpCodeEntry {
                     label: entry.label().to_string(),
                     issuer: entry.issuer().to_string(),
                     code: None,
                     valid_for_seconds: 0,
                     agent: entry.agent_policy().as_str().to_string(),
+                    error: None,
                 }),
             }
         }
@@ -654,7 +673,10 @@ impl ListAction {
                     lines.push(format!("Code: {}", code));
                     lines.push(format!("Valid for: {} seconds", entry.valid_for_seconds));
                 }
-                None => lines.push(format!("Code: [withheld: agent={}]", entry.agent)),
+                None => match &entry.error {
+                    Some(error) => lines.push(format!("Code: [no code: {error}]")),
+                    None => lines.push(format!("Code: [withheld: agent={}]", entry.agent)),
+                },
             }
         }
         lines.join("\n")
@@ -1241,6 +1263,54 @@ mod tests {
         assert_eq!(result, "Found 0 TOTP entries.");
     }
 
+    /// An entry that gives no code is a row that says why, in the plain
+    /// text and in the JSON, and the entries around it keep their codes.
+    #[test]
+    fn an_entry_without_a_code_does_not_end_the_code_list() {
+        let totp = |label: &str, parameters: &str| {
+            Totp::new(
+                None,
+                &format!("otpauth://totp/{label}?secret=JBSWY3DPEHPK3PXP&{parameters}"),
+                label,
+                "Example",
+                "JBSWY3DPEHPK3PXP",
+                "SHA1",
+                30,
+                6,
+                None,
+            )
+        };
+        let entries = [
+            totp("first", "period=30&digits=6"),
+            totp("zero", "period=0&digits=6"),
+            totp("last", "period=30&digits=6"),
+        ];
+        let rows: Vec<TotpCodeEntry> = entries
+            .iter()
+            .map(|entry| TotpCodeEntry::computed(entry, entry.get_code()))
+            .collect();
+
+        assert_eq!(rows[0].code.as_ref().unwrap().len(), 6);
+        assert!(rows[0].error.is_none());
+        assert_eq!(rows[1].code, None);
+        assert_eq!(rows[1].valid_for_seconds, 0);
+        let error = rows[1].error.as_deref().unwrap();
+        assert!(error.contains("has a period of 0 seconds"), "{error}");
+        assert_eq!(rows[2].code.as_ref().unwrap().len(), 6);
+
+        let plain = ListAction::format_totp_codes_plain(&rows);
+        assert!(plain.starts_with("Found 3 TOTP entries:"));
+        assert!(plain.contains(&format!(
+            "Label: zero\nIssuer: Example\nCode: [no code: {error}]"
+        )));
+        assert_eq!(plain.matches("Valid for: ").count(), 2);
+
+        let json = serde_json::to_value(&rows).unwrap();
+        assert!(json[0].get("error").is_none());
+        assert!(json[1]["code"].is_null());
+        assert_eq!(json[1]["error"], error);
+    }
+
     #[test]
     fn test_format_totp_codes_plain() {
         let entries = vec![
@@ -1250,6 +1320,7 @@ mod tests {
                 code: Some("123456".to_string()),
                 valid_for_seconds: 17,
                 agent: "allow".to_string(),
+                error: None,
             },
             TotpCodeEntry {
                 label: "admin@root".to_string(),
@@ -1257,6 +1328,7 @@ mod tests {
                 code: None,
                 valid_for_seconds: 0,
                 agent: "never".to_string(),
+                error: None,
             },
         ];
         let result = ListAction::format_totp_codes_plain(&entries);
@@ -1286,6 +1358,7 @@ mod tests {
                 code: Some("111111".to_string()),
                 valid_for_seconds: 30,
                 agent: "allow".to_string(),
+                error: None,
             },
             TotpCodeEntry {
                 label: "b@test.com".to_string(),
@@ -1293,6 +1366,7 @@ mod tests {
                 code: Some("222222".to_string()),
                 valid_for_seconds: 12,
                 agent: "allow".to_string(),
+                error: None,
             },
         ];
         let output = ListOutput::new("totp_codes", entries);
@@ -1441,7 +1515,7 @@ mod tests {
     #[test]
     fn metadata_withheld_entries_cover_notes_and_custom_attributes() {
         let entry = |note: Option<&str>, agent: Option<&str>, attrs: &[(&str, &str)]| {
-            let mut cred = Credential::new(None, "pw", "t", "u", note, None);
+            let cred = Credential::new(None, "pw", "t", "u", note, None);
             let mut all: Vec<(String, String)> = attrs
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))

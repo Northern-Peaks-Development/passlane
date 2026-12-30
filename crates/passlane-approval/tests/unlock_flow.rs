@@ -69,7 +69,7 @@ fn phone_held_key_unlock_flow() {
         &request,
         DeviceInfo {
             kind: "phone".into(),
-            name: "anssi-iphone".into(),
+            name: "my-iphone".into(),
             version: "test".into(),
         },
         now,

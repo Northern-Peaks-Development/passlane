@@ -22,9 +22,11 @@
 //!   [`approval_pairing_confirmation_code`] /
 //!   [`approval_pairing_mutual_confirmation_code`] across the two
 //!   displays, then [`approval_seal_pairing_response`] back. The
-//!   CLI-side halves ([`approval_seal_pairing_request`],
-//!   [`approval_open_pairing_response`]) are exposed for symmetry and
-//!   the round-trip tests.
+//!   computer's halves (`approval_seal_pairing_request`,
+//!   `approval_open_pairing_response`) exist only with the
+//!   `computer-side` cargo feature, for round-trip tests: the library
+//!   the app ships is built without it (see "The `computer-side`
+//!   feature" below).
 //! - **Approving**: [`approval_open_request`] verifies and decrypts a
 //!   request envelope (peer-pin check, freshness, signature, replay) and
 //!   returns [`OpenedApprovalRequest`] for the approval screen; Face ID
@@ -33,13 +35,24 @@
 //!   20-byte answer; [`approval_seal_decision`] signs and seals the
 //!   decision, echoing the request id, as the base64url blob the CLI
 //!   redeems.
-//! - **Enrollment** (the sheet scan-back check): the
-//!   [`approval_enrollment_challenge`] /
-//!   [`approval_enrollment_confirmation_code`] /
-//!   [`approval_verify_webauthn_assertion`] trio from the protocol
-//!   crate's Phase 0 ceremony, plus
+//! - **Enrollment** (the sheet scan-back check):
 //!   [`approval_generate_phone_key_secret`] for the key the recovery
 //!   sheet carries.
+//!
+//! # The `computer-side` feature
+//!
+//! Seven exports are the computer's part of the protocol, and the app
+//! calls none of them: `approval_ceremony_policy`, `approval_kid`,
+//! `approval_seal_pairing_request`, `approval_open_pairing_response`,
+//! and the approval page's enrollment checks
+//! (`approval_enrollment_challenge`,
+//! `approval_enrollment_confirmation_code`,
+//! `approval_verify_webauthn_assertion`). They are compiled only with
+//! the `computer-side` cargo feature, which is off by default, so the
+//! library the app ships (`make ios-framework`) has neither their code
+//! nor their symbols, and its build checks that. Tests that play the
+//! computer build with the feature: this crate's own, and the app's
+//! unit tests through `make ios-framework-tests`.
 //!
 //! # The agent-answer path (the recorded decision)
 //!
@@ -75,18 +88,19 @@ use std::sync::{Arc, Mutex};
 
 use passlane_approval::keys::{IdentityKeys, PeerPin, PublicKey};
 use passlane_approval::message::{self, Body, Decision, DeviceInfo, Operation, Scope, SecretHex};
-use passlane_approval::pairing::{
-    PairingSecret, open_pairing_request, open_pairing_response, seal_pairing_request,
-    seal_pairing_response,
-};
+use passlane_approval::pairing::{PairingSecret, open_pairing_request, seal_pairing_response};
 use passlane_approval::policy::Policy;
 use passlane_approval::replay::{FileNonceStore, NonceStore};
-use passlane_approval::webauthn;
 use passlane_approval::{envelope, error};
 use rand::rngs::OsRng;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::SecretBytes;
+
+#[cfg(feature = "computer-side")]
+mod computer_side;
+#[cfg(feature = "computer-side")]
+pub use computer_side::*;
 
 // -- errors ------------------------------------------------------------------
 
@@ -122,6 +136,11 @@ pub enum ApprovalError {
     Webauthn { message: String },
     /// An I/O error (the nonce store's file).
     Io { message: String },
+    /// The nonce store's file is there and does not parse, so no message
+    /// can be checked for replay. The message that was being opened is not
+    /// at fault. Moving the file aside starts a new store; a message still
+    /// inside its validity window could then be accepted once more.
+    ReplayStore { message: String },
     /// The message speaks protocol version `got`; this build speaks
     /// `supported`. Nothing of it was verified, opened or answered: the
     /// older side has to be updated (the computer's passlane when `got`
@@ -172,6 +191,9 @@ impl From<error::Error> for ApprovalError {
             error::Error::Io(e) => Self::Io {
                 message: e.to_string(),
             },
+            error::Error::ReplayStore { .. } => Self::ReplayStore {
+                message: e.to_string(),
+            },
         }
     }
 }
@@ -206,7 +228,8 @@ impl std::fmt::Display for ApprovalError {
             | Self::Key { message }
             | Self::Pairing { message }
             | Self::Webauthn { message }
-            | Self::Io { message } => write!(f, "{message}"),
+            | Self::Io { message }
+            | Self::ReplayStore { message } => write!(f, "{message}"),
             Self::UnsupportedOperation { kind } => write!(
                 f,
                 "This request asks for something this version of the app does not know \
@@ -236,7 +259,7 @@ impl std::fmt::Display for ApprovalError {
 pub struct ApprovalDeviceInfo {
     /// One of `cli`, `phone`, `page`.
     pub kind: String,
-    /// Free-form name, e.g. `macbook-pro` or `anssi-iphone`.
+    /// Free-form name, e.g. `macbook-pro` or `my-iphone`.
     pub name: String,
     /// Software version of the sender.
     pub version: String,
@@ -278,7 +301,7 @@ pub struct ApprovalWebauthnPin {
 /// persist the record's fields as-is in its Keychain.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ApprovalPeerPin {
-    /// Human-facing label, e.g. `anssi-iphone` or `macbook-pro`.
+    /// Human-facing label, e.g. `my-iphone` or `macbook-pro`.
     pub label: String,
     /// The pinned HPKE (encryption) public key: 65-byte uncompressed
     /// SEC1, hex (130 characters).
@@ -329,9 +352,10 @@ impl From<PeerPin> for ApprovalPeerPin {
 }
 
 /// The freshness and session limits applied to every opened envelope.
-/// Built with [`approval_default_policy`] (or
-/// [`approval_ceremony_policy`] for the single-shot human ceremonies);
-/// one struct so the CLI, the agent and the app agree on the numbers.
+/// Built with [`approval_default_policy`] (or, with the `computer-side`
+/// feature, `approval_ceremony_policy` for the single-shot human
+/// ceremonies); one struct so the CLI, the agent and the app agree on
+/// the numbers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
 pub struct ApprovalPolicy {
     /// How long a sealed message stays valid.
@@ -787,14 +811,6 @@ pub fn approval_default_policy() -> ApprovalPolicy {
     Policy::default().into()
 }
 
-/// The ceremony policy: the default numbers with the longer single-shot
-/// TTL for `enroll_key` and `save` requests, whose relay round trip
-/// includes printing a recovery sheet and finding a terminal.
-#[uniffi::export]
-pub fn approval_ceremony_policy() -> ApprovalPolicy {
-    Policy::default().for_ceremony().into()
-}
-
 /// Build a pin from public keys: `enc_pub`/`sig_pub` are 65-byte
 /// uncompressed SEC1 keys, validated to be on the curve before the pin
 /// is built. The pin is what the app persists after the pairing
@@ -816,19 +832,6 @@ pub fn approval_new_pin(
 #[uniffi::export]
 pub fn approval_pin_enc_kid(pin: ApprovalPeerPin) -> Result<String, ApprovalError> {
     Ok(pin.to_protocol()?.enc_kid()?)
-}
-
-/// Compute a key id the way the protocol routes and pins: the first 8
-/// bytes of `SHA-256(purpose ‖ public_key)` as hex (16 characters).
-/// `purpose` is `"enc"` for encryption keys and `"sig"` for signing
-/// keys; `public_key` is the 65-byte SEC1 key.
-#[uniffi::export]
-pub fn approval_kid(purpose: String, public_key: Vec<u8>) -> Result<String, ApprovalError> {
-    PublicKey::from_bytes(&public_key)?;
-    Ok(passlane_approval::keys::kid(
-        purpose.as_bytes(),
-        &public_key,
-    ))
 }
 
 /// The twelve-digit pairing confirmation code bound to the CLI identity
@@ -871,29 +874,6 @@ pub fn approval_pairing_mutual_confirmation_code(
         &responder.enc_pub,
         &responder.sig_pub,
     ))
-}
-
-/// Seal a pairing request under the pairing secret, signed by `identity`
-/// (the CLI role of the ceremony; the app side opens it with
-/// [`approval_open_pairing_request`]). Returns the base64url envelope.
-#[uniffi::export]
-pub fn approval_seal_pairing_request(
-    identity: Arc<ApprovalIdentity>,
-    secret: Vec<u8>,
-    device: ApprovalDeviceInfo,
-    now: u64,
-    policy: ApprovalPolicy,
-) -> Result<String, ApprovalError> {
-    let secret = pairing_secret(secret)?;
-    let envelope = seal_pairing_request(
-        &mut OsRng,
-        &secret,
-        &identity.keys,
-        device.into(),
-        now,
-        &policy.to_protocol(),
-    )?;
-    Ok(envelope.to_base64url())
 }
 
 /// Open a pairing request with the secret scanned from the QR (the app
@@ -966,48 +946,6 @@ pub fn approval_seal_pairing_response(
         &policy.to_protocol(),
     )?;
     Ok(envelope.to_base64url())
-}
-
-/// Open a pairing response (the CLI role; exposed for symmetry and the
-/// round-trip tests — the app never receives one). Verification is by
-/// the pairing channel: HPKE to our key, the signature of the key the
-/// body declares, and the HMAC binding proof under the QR-borne secret.
-#[uniffi::export]
-pub fn approval_open_pairing_response(
-    identity: Arc<ApprovalIdentity>,
-    secret: Vec<u8>,
-    envelope: String,
-    now: u64,
-    policy: ApprovalPolicy,
-    nonces: Arc<ApprovalNonceStore>,
-) -> Result<ApprovalPairingHandshake, ApprovalError> {
-    let secret = pairing_secret(secret)?;
-    let envelope = parse_envelope(&envelope)?;
-    nonces.with_inner(|store| {
-        let (body, pin) = open_pairing_response(
-            &identity.keys,
-            &secret,
-            &envelope,
-            now,
-            &policy.to_protocol(),
-            store,
-        )?;
-        // Unreachable in practice: open_pairing_response validates the
-        // body's message type — but this boundary never coerces.
-        let device = match &*body {
-            Body::PairingResponse { device, .. } => ApprovalDeviceInfo::from(device),
-            _ => {
-                return Err(ApprovalError::Malformed {
-                    message: "the envelope does not carry a pairing response".to_string(),
-                });
-            }
-        };
-        store.save()?;
-        Ok(ApprovalPairingHandshake {
-            device,
-            sender: pin.into(),
-        })
-    })
 }
 
 /// Open and verify an approval request (the app side). `envelope` is the
@@ -1173,79 +1111,6 @@ pub fn approval_seal_decision(
     Ok(envelope.to_base64url())
 }
 
-/// The Phase 0 enrollment challenge: base64url of the SHA-256 of the
-/// label `passlane-enrollment-challenge/v2`, `enrollment_nonce`,
-/// `ecdh_public_key`, `cli_enc_pub` and `cli_sig_pub`, each preceded by
-/// its length (SPEC §6) — the value the binding passkey assertion signs,
-/// and the relay-swap defense (every key is covered). All parameters are
-/// raw bytes; `ecdh_public_key` is the enrolling approver's HPKE key.
-#[uniffi::export]
-pub fn approval_enrollment_challenge(
-    enrollment_nonce: Vec<u8>,
-    ecdh_public_key: Vec<u8>,
-    cli_enc_pub: Vec<u8>,
-    cli_sig_pub: Vec<u8>,
-) -> String {
-    webauthn::enrollment_challenge(
-        &enrollment_nonce,
-        &ecdh_public_key,
-        &cli_enc_pub,
-        &cli_sig_pub,
-    )
-}
-
-/// The Phase 0 enrollment confirmation code: twelve digits in two
-/// six-digit groups, derived from the enrollment nonce of this run and
-/// **both** parties' public keys. The terminal derives it from its own
-/// nonce and identity plus the pasted enrollment blob's keys; the
-/// approver derives it from the link's nonce and CLI keys plus its own.
-/// The human compares the two displays before anything is pinned — a
-/// substituted responder produces a different code.
-#[uniffi::export]
-pub fn approval_enrollment_confirmation_code(
-    enrollment_nonce: Vec<u8>,
-    cli_enc_pub: Vec<u8>,
-    cli_sig_pub: Vec<u8>,
-    responder_enc_pub: Vec<u8>,
-    responder_sig_pub: Vec<u8>,
-) -> String {
-    webauthn::enrollment_confirmation_code(
-        &enrollment_nonce,
-        &cli_enc_pub,
-        &cli_sig_pub,
-        &responder_enc_pub,
-        &responder_sig_pub,
-    )
-}
-
-/// Verify a WebAuthn assertion (the Phase 0 page's approvers): the
-/// client data's type, challenge and origin, the RP-id hash and
-/// user-present flag in the authenticator data, and the credential-key
-/// signature. `passkey_public` is the pinned 65-byte SEC1 key;
-/// `authenticator_data` / `client_data_json` / `signature_der` are the
-/// assertion's raw outputs; `expected_challenge` is the base64url
-/// challenge the relying party issued (for envelopes: the transcript
-/// challenge the protocol crate derives).
-#[uniffi::export]
-pub fn approval_verify_webauthn_assertion(
-    passkey_public: Vec<u8>,
-    rp_id: String,
-    origin: String,
-    authenticator_data: Vec<u8>,
-    client_data_json: Vec<u8>,
-    signature_der: Vec<u8>,
-    expected_challenge: String,
-) -> Result<(), ApprovalError> {
-    let passkey = PublicKey::from_bytes(&passkey_public)?.verifying_key()?;
-    let assertion = webauthn::WebauthnAssertion::from_raw(
-        &authenticator_data,
-        &client_data_json,
-        &signature_der,
-    );
-    webauthn::verify_assertion(&passkey, &rp_id, &origin, &assertion, &expected_challenge)?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1303,6 +1168,34 @@ mod tests {
         assert!(said.contains("'rotate_key'"), "{said}");
         assert!(said.contains("update this app"), "{said}");
         assert!(said.contains("Nothing was answered"), "{said}");
+    }
+
+    /// A nonce store file that does not parse is the store's own error,
+    /// not a malformed message, and a new store starts once the file has
+    /// been moved aside.
+    #[test]
+    fn a_nonce_store_file_that_does_not_parse_is_a_replay_store_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("approval_nonces");
+        std::fs::write(&path, b"{\"kid:nonce\": ").unwrap();
+        let path_text = path.to_str().unwrap().to_string();
+
+        let Err(error) = ApprovalNonceStore::load(path_text.clone()) else {
+            panic!("a file that does not parse loaded");
+        };
+        let ApprovalError::ReplayStore { message } = &error else {
+            panic!("{error:?}");
+        };
+        assert!(
+            message.starts_with(&format!(
+                "the replay store file '{path_text}' cannot be read as a replay store ("
+            )),
+            "{message}"
+        );
+        assert_eq!(&error.to_string(), message);
+
+        std::fs::rename(&path, dir.path().join("approval_nonces.damaged")).unwrap();
+        assert!(ApprovalNonceStore::load(path_text).is_ok());
     }
 
     #[test]

@@ -103,6 +103,20 @@ pub enum Error {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
+    /// The file of a [`FileNonceStore`](crate::replay::FileNonceStore)
+    /// is there and is not a nonce store: it does not parse. Nothing is
+    /// wrong with the message that was being opened, and no message can
+    /// be checked until the file is replaced. Moving it aside starts a new
+    /// store, which has forgotten the messages it had seen: one that is
+    /// still inside its validity window would be accepted once more.
+    #[error("the replay store file '{path}' cannot be read as a replay store ({reason})")]
+    ReplayStore {
+        /// The store's file.
+        path: String,
+        /// What the parser said.
+        reason: String,
+    },
+
     /// An approval request asks for an operation this build does not
     /// know: it comes from a newer build of the requester. Nothing of
     /// it is answered; the side that read it is the one to update.

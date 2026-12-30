@@ -47,7 +47,7 @@ cargo fmt --all
 CI fails on unformatted code (`cargo fmt --all -- --check`). The style is rustfmt's defaults — there is no `rustfmt.toml`; the edition (2024) comes from each crate's `Cargo.toml`, so format through `cargo fmt`, not bare `rustfmt`.
 
 ### Mobile (no-USB) build check
-`passlane-core` without its `usb` feature is what the iOS app consumes: libusb does not exist there, so virtual challenge-response keys are in and the USB backend is out. Check that configuration with (needs Xcode; install the targets once with `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`):
+`passlane-core` without its `usb` feature is what the iOS app consumes: libusb does not exist there, so virtual challenge-response keys are in and the USB backend is out. Check that configuration with (needs Xcode; the targets are named in `rust-toolchain.toml`, so rustup installs them with the compiler):
 ```bash
 cargo build -p passlane-core --no-default-features --target aarch64-apple-ios
 cargo build -p passlane-core --no-default-features --target aarch64-apple-ios-sim
@@ -67,7 +67,19 @@ The artifact the iOS app links — `PasslaneCore.xcframework` + the generated `P
 ```bash
 make ios-framework
 ```
-Consumer wiring and prerequisites: `docs/features/ios-framework.md`.
+That is the library the app ships. Its build maps the build machine's paths away and fails if a slice still carries one, or if it holds one of the exports behind `passlane-ffi`'s `computer-side` feature: the computer's part of the approval protocol, which the app does not call. An export that only the computer's side or a test uses goes into `crates/passlane-ffi/src/approval/computer_side.rs` and into `GATED_EXPORTS` of `build-ios.sh`. The app's unit tests link a second library that has them, `make ios-framework-tests` (output in `target/ios-tests/`). Consumer wiring and prerequisites: `docs/features/ios-framework.md`.
+
+### Warnings
+CI fails on a warning in one of the workspace's own crates, a compiler warning or one of cargo's about a manifest (`CARGO_BUILD_WARNINGS=deny` in `ci.yml`; warnings inside dependencies do not count). The same locally:
+```bash
+CARGO_BUILD_WARNINGS=deny cargo build --workspace --all-targets
+```
+
+### Toolchain and lock file
+`rust-toolchain.toml` names the one compiler every build uses (release builds, CI, the iOS framework); rustup installs it on the first cargo call. CI names no channel: its jobs run `rustup toolchain install`. To move the compiler, change that file and run the gate. `Cargo.lock` may hold no version that crates.io has yanked; CI's `yanked` job checks it, and so does:
+```bash
+make yanked-check
+```
 
 ## Development Workflow
 
@@ -94,6 +106,8 @@ crates/passlane-core/    # Platform-independent core (lib crate), consumed by th
 ├── src/vault/           # Vault abstraction layer
 │   ├── vault_trait.rs   # Traits: Vault, PasswordVault, PaymentVault, NoteVault, TotpVault
 │   ├── keepass_vault.rs # Keepass implementation (only implementation currently)
+│   ├── kdf_params.rs    # A file's key derivation settings, read from its header and held to KdfLimits before anything is derived
+│   ├── summary.rs       # EntryKind, EntrySummary: what a list shows of an entry, with none of its secret fields
 │   └── entities.rs      # Data models: Credential, PaymentCard, Note, Totp, Error
 ├── src/generator.rs     # Password generation/validation
 ├── src/challenge.rs     # ChallengeFactor: virtual keys (everywhere) and YubiKey (usb feature)
@@ -167,6 +181,21 @@ A save replaces the whole vault file, so `KeepassVault` (passlane#190) replaces 
 - The keyfile is read once, at the open or the creation, and kept as bytes: no save reads its path again, so only `change_master_password` and `update_challenge_factor` change the composite key. A test that needs a failing save uses an `External` factor that can be switched off, not a keyfile that is moved away.
 - A failed save leaves the vault in memory as its file is (`save_*` take the new entries out again, `update_*` put the entry back, `delete_*` and `delete_entries` put the whole database back as it was copied before the first removal: passlane#195), so the call can be repeated.
 - In the CLI, `actions/saving.rs` (`save_with`) is the save of a command that asked for something first: it retries a failed save (`Try to save again?`) and, on a changed vault, calls `Vault::reload` and makes the change to what the file holds now. `add`, `edit` and `delete` use it (`delete` deletes from the reopened vault only while every listed entry is still what was listed); every other command ends with core's message.
+
+### Key Derivation Limits
+
+A vault file states its own key derivation settings in its header, and an open runs them before the key can be checked. `passlane_core::vault::kdf_params` reads them first (KDBX 4, KDBX 3 and KDB), and every open and `reload` holds them to `KdfLimits`: the defaults for the CLI and the app (`open`, `open_with_challenge_factor`), or the caller's own with `KeepassVault::open_with_limits`, which the FFI's `maxKdfMemoryBytes` uses for a process with a small memory budget. A vault above a limit is an `OpenError::KdfLimit` with the setting, what the file asks for and the limit; no factor is challenged for it. Any new path that parses a vault file goes through this check.
+
+The FFI turns a panic on the vault's worker thread into an error (`guard_panic`: the open and every request), which needs panics to unwind; the workspace's profiles say `panic = "unwind"`, and that line stays.
+
+### Lists and Read-Only Opens
+
+Two reads exist for a caller that lists entries and fetches one secret field later (`get_secret_field`, `get_totp_code`), which is what the FFI does:
+
+- `KeepassVault::summaries(kind, query)` gives `EntrySummary` values (`vault::summary`) read from the stored entries. It builds no entity and copies no secret field (the kind rules look at the stored fields in place: whether a password is empty, a card's note lines); its entries, order and texts are those of `grep`, `find_totp`, `find_payments` and `find_notes`, and a test holds it to that. A change to what an entity list shows or matches is made in the summary too.
+- `KeepassVault::open_for_reading` opens a vault that keeps no master password, keyfile content or challenge-response factor. Its saves and `reload` fail with a message; every new write path calls `refuse_if_opened_for_reading` (`write_atomically` does).
+
+Whether an entry is a one-time-password entry is decided by `entry_otp_metadata`, once per entry per question, through `otp_url::parse_otp_url_metadata`: it parses the `otpauth://` URL with a stand-in for the seed and checks the seed in place, and is `Ok` exactly when `parse_otp_url` is. Use `parse_otp_url` itself only where the seed is needed (a code, the seed field, an entity). `crates/passlane-ffi/tests/freed_memory.rs` runs the FFI's searches under an allocator that looks into every freed block for the fixture's secret fields; a list that starts building entities fails it.
 
 ### Configuration Files
 

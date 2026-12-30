@@ -248,7 +248,7 @@ pub struct WebauthnPin {
 /// for Phase 0 passkeys — by an explicit enrollment ceremony.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PeerPin {
-    /// Human-facing label, e.g. `anssi-iphone` or `macbook-pro`.
+    /// Human-facing label, e.g. `my-iphone` or `macbook-pro`.
     pub label: String,
     /// Pinned HPKE (encryption) public key, hex SEC1.
     pub enc_pub: String,
