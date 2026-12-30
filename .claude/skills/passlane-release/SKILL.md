@@ -1,170 +1,204 @@
 ---
 name: passlane-release
-description: Publish a new version of passlane — determine the next semantic version, update CHANGELOG.md and Cargo.toml, commit, create the git tag (vX.Y.Z) that triggers the GitHub release build, and publish to crates.io once the build succeeds. Use when the user wants to release, publish, ship, cut, or tag a new version of passlane, or bump its version.
-allowed-tools: Bash(git:*), Bash(cargo:*), Bash(gh:*), Read, Edit
+description: Publish a new version of passlane — determine the next semantic version, update CHANGELOG.md, the README and the crate versions, dry-run the publish of the workspace's four crates, commit, create the git tag (vX.Y.Z) that triggers the GitHub release build, and publish the crates to crates.io in dependency order once the build succeeds. Use when the user wants to release, publish, ship, cut, or tag a new version of passlane, or bump its version.
+allowed-tools: Bash(git:*), Bash(cargo:*), Bash(gh:*), Bash(.claude/skills/passlane-release/check-crates.sh:*), Read, Edit
 ---
 
 # passlane-release
 
-Cut and publish a new passlane release. Releases are driven entirely by git tags: pushing a tag
-matching `v[0-9]+.*` triggers `.github/workflows/release.yml`, which creates a GitHub Release (with
-notes parsed from `CHANGELOG.md`) and builds + uploads binaries for macOS, Windows, and Linux.
+Cut and publish a new passlane release. A pushed tag that matches `v[0-9]+.*` starts
+`.github/workflows/release.yml`: it creates a GitHub Release with the notes of that version from
+`CHANGELOG.md`, and builds and uploads one archive per system. crates.io is a separate step, by hand.
 
-So a release is: pick the next version → update `CHANGELOG.md` and `Cargo.toml` → commit → tag
-`vX.Y.Z` → push the tag → CI builds the GitHub Release → publish to crates.io.
+The order: preflight → version → changelog, README, manifests → package check and dry run → commit
+and push → CI green → tag → archives checked → crates.io → after the release.
 
-Work through the steps below in order. **Pushing the tag publishes a public release and starts
-binary builds — confirm with the user before that step.**
+**Three steps cannot be taken back, and each needs the user's go-ahead at that moment: the push of
+the release commit, the push of the tag, and the publish to crates.io** (a version there can be
+yanked, never replaced). Preparing a release is not a go-ahead for any of them.
+
+## What is released
+
+| Crate | Where | Version | On crates.io |
+| ----- | ----- | ------- | ------------ |
+| `passlane-core` | `crates/passlane-core` | the release's | 1st |
+| `passlane-approval` | `crates/passlane-approval` | its own | 1st |
+| `passlane-agent` | `crates/passlane-agent` | its own | after `passlane-approval` |
+| `passlane` | the repository root | the release's | last: it depends on the other three |
+| `passlane-ffi` | `crates/passlane-ffi` | the release's | no (`publish = false`) |
+| `uniffi-bindgen`, `uniffi-bindgen-swift` | `crates/` | UniFFI's | no (`publish = false`) |
+
+The manifests decide, not this table. `.claude/skills/passlane-release/check-crates.sh --names`
+prints the crates that would be published; if it prints others than these four, find out why first.
+
+The archives: `passlane` and `passlane-agent` for macOS and Linux, `passlane` alone for Windows,
+where the agent does not run.
 
 ## 1. Preflight
 
 ```bash
-git rev-parse --abbrev-ref HEAD     # expect: master
-git status --short                  # expect: clean (or only intended release changes)
-git fetch --tags
+git fetch origin --tags
+git rev-parse --abbrev-ref HEAD               # master
+git status --short                            # nothing
+git log --oneline HEAD..origin/master         # nothing
+gh run list --workflow=ci.yml --branch master -L 1   # success, on this commit
+gh pr list                                    # anything held for the release day lands first
+make yanked-check
 ```
 
-If the branch isn't `master` or the tree has unrelated changes, stop and surface it — don't release
-from a dirty or unexpected state.
+If the branch is not `master` or the tree has other changes, stop and say so.
 
-## 2. Find the current version and the changes since it
+## 2. The changes since the last release
 
 ```bash
-LATEST=$(git tag --sort=-v:refname | head -1)   # e.g. v3.0.2
-git log "$LATEST"..HEAD --oneline               # commits to be released
+LATEST=$(git tag --sort=-v:refname | head -1)
+git log "$LATEST"..HEAD --oneline
+grep '^version' Cargo.toml                    # $LATEST without the v
 ```
 
-Cross-check that `Cargo.toml`'s `version` matches `$LATEST` without the `v` (it should — the repo
-keeps them in lockstep). The tag is the source of truth for "latest released version".
+## 3. The versions
 
-## 3. Determine the next version
+**The release** (`vMAJOR.MINOR.PATCH`; `passlane`, `passlane-core`, `passlane-ffi`):
 
-Tags are `vMAJOR.MINOR.PATCH`. Decide the bump from the commits since `$LATEST`:
+- **patch**: only fixes and internal changes.
+- **minor**: new features, and nothing a user has to change.
+- **major**: something a user has to change: the CLI, its output that scripts read, the vault format.
+  An "Upgrading" list in the changelog with work for the reader means major.
 
-- **patch** (`v3.0.2` → `v3.0.3`) — only bug fixes / internal changes.
-- **minor** (`v3.0.2` → `v3.1.0`) — new user-facing features, backward-compatible.
-- **major** (`v3.0.2` → `v4.0.0`) — breaking changes to the CLI, vault format, or behavior.
+Use the version or level the user named; otherwise propose one and **confirm it before changing files**.
 
-If the user named a bump level or explicit version, use it. Otherwise propose one based on the
-commit log and **confirm the target version with the user** before changing files.
+**`passlane-approval` and `passlane-agent`** have versions of their own (0.x). For each:
 
-## 4. Update CHANGELOG.md
+- Not on crates.io yet (`cargo info <crate> --registry crates-io` finds nothing): publish the version
+  it has.
+- Changed since the last release (`git diff --stat "$LATEST" -- crates/<crate>`), or its dependency's
+  requirement changed: raise it. In 0.x a breaking change raises the middle number, anything else the
+  last one.
+- Unchanged: leave it, and leave it out of the publish.
 
-Insert a new section at the **top of the list**, immediately after the `# Changelog` heading and
-above the previous latest section. Match the existing format exactly — `## [X.Y.Z]` (no `v` prefix,
-square brackets), a blank line, then terse bullet points:
+## 4. CHANGELOG.md
+
+The entries are written with each change, under `## [Unreleased]`. Rename that heading to
+`## [X.Y.Z]` (square brackets, no `v`): the release workflow looks the notes up by the version of the
+tag, and fails without the heading. Then read the entry as a user of the last release would:
+
+- What they have to do is first, under `### Upgrading from A.B.C`.
+- Entries say what changed since the **last release**. A fix to something that was never released is
+  part of that feature's entry.
+- Commits a user does not notice have no entry.
+
+## 5. README.md
+
+`## Latest release` is a short text, **not a copy of the changelog**. Put the version heading under it:
 
 ```markdown
-# Changelog
-
-## [3.1.0]
-
-- Add scriptable TOTP code retrieval (`list --code`, `show -o --once`)
-- Add a Claude agent skill for using passlane in automations
-- Fix: <user-facing description>
-
-## [3.0.2]
-...
+### [X.Y.Z](https://github.com/Northern-Peaks-Development/passlane/releases/tag/vX.Y.Z)
 ```
 
-Guidelines for the bullets:
-- Rewrite commit subjects into **user-facing** entries — describe what changed for users, not the
-  internal mechanics. Group related commits.
-- Keep the project's voice: imperative bullets, `Add ...` for features, `Fix: ...` / `Fix to ...`
-  for fixes, backtick-quote commands and flags.
-- **Skip non-user-facing commits** — internal docs, refactors with no behavior change, change
-  proposals, CI tweaks. (e.g. a "change proposal" commit does not belong in the changelog.)
-- The release workflow parses this section by version, so the `## [X.Y.Z]` heading must contain the
-  exact version that the tag refers to.
+Below it, at most about five one-line bullets with what matters most to a user, one sentence on
+upgrading if the changelog has an upgrade list, and the link to the full changelog. When the section
+was already written for this release, add the heading and keep the text. When it still describes the
+last release, replace it.
 
-## 5. Bump Cargo.toml (and Cargo.lock)
+Read the installation section against what this release holds: the archives' programs per system, and
+the crates `cargo install` finds.
 
-Edit the `version = "X.Y.Z"` line in `Cargo.toml` to the new version. The workspace has two
-publishable packages that stay in lockstep: also bump `version` in `crates/passlane-core/Cargo.toml`
-and the `passlane-core = { path = ..., version = "X.Y.Z" }` dependency in the root `Cargo.toml`
-(`cargo publish` rewrites that path dependency to the registry version). Then refresh the lockfile so
-its entries match (avoids a dirty lockfile on the next build):
+## 6. The manifests and the lock file
+
+- `version` in `Cargo.toml`, `crates/passlane-core/Cargo.toml` and `crates/passlane-ffi/Cargo.toml`.
+- The requirement on `passlane-core` in `Cargo.toml` and in `crates/passlane-ffi/Cargo.toml`.
+- If `passlane-approval` or `passlane-agent` got a new version: its `version`, and the requirement on
+  it in every manifest that has one (`grep -n 'passlane-approval = \|passlane-agent = ' Cargo.toml crates/*/Cargo.toml`).
+
+`cargo publish` replaces each `path` with the requirement next to it, so a requirement that was
+forgotten is one that crates.io cannot satisfy, or one that takes an older crate.
 
 ```bash
-cargo update -p passlane --precise X.Y.Z 2>/dev/null || cargo build
+cargo update --workspace                      # writes the new versions into Cargo.lock, moves nothing else
+git diff --stat Cargo.lock
 ```
 
-## 6. Update the README "Latest release" section
+## 7. Check the packages, and publish nothing
 
-`README.md` has a `## Latest release` section just below the intro (before `## Features`) that
-highlights what's in the newest version. Replace its contents with the new version: a
-`### [X.Y.Z](https://github.com/Northern-Peaks-Development/passlane/releases/tag/vX.Y.Z)` heading followed by the same
-bullets as the changelog section from step 4. Keep the closing
-`See the [full changelog](CHANGELOG.md) for earlier releases.` line.
-
-## 7. Commit
-
-Stage the release files and commit:
+What each crate would hold:
 
 ```bash
-git add README.md CHANGELOG.md Cargo.toml Cargo.lock crates/passlane-core/Cargo.toml
+.claude/skills/passlane-release/check-crates.sh
+```
+
+It fails on a file that does not belong in a crate: only sources, tests and documents do. Fix the
+manifest's `include`; do not widen the script to make it pass. Look at the full list too
+(`cargo package --list -p <crate>`) for anything that should not be public.
+
+Then the dry run, which packs every crate and builds it from its package:
+
+```bash
+cargo publish --dry-run --locked --allow-dirty \
+  -p passlane-core -p passlane-approval -p passlane-agent -p passlane
+```
+
+All in **one** command: `passlane-agent` and `passlane` need crates that are not on crates.io yet,
+and cargo finds them only among the packages of the same call. Leave out a crate whose version is
+already published. `--allow-dirty` is for this dry run before the commit, never for the publish.
+
+Then the gate of `AGENTS.md`: `cargo fmt --all -- --check`, the build with warnings denied, and
+`cargo test --locked --workspace`.
+
+## 8. Commit and push — ask first
+
+```bash
+git add README.md CHANGELOG.md Cargo.toml Cargo.lock crates/*/Cargo.toml
+git status --short                            # nothing else
 git commit -m "Release vX.Y.Z"
+git push origin master
+gh run watch                                  # the CI run of this commit: wait until it is green
 ```
 
-## 8. Tag
+## 9. Tag — ask first
 
-Existing tags are lightweight and point straight at the release commit. Match that:
+The push of the tag makes the release public. Tags are lightweight and point at the release commit:
 
 ```bash
 git tag vX.Y.Z
-```
-
-## 9. Push (publishes the release — confirm first)
-
-Pushing the tag triggers the GitHub Actions release build and a public GitHub Release. Confirm with
-the user, then push the commit and the tag together:
-
-```bash
-git push origin master
 git push origin vX.Y.Z
 ```
 
-## 10. Verify
-
-The `Release` workflow now runs. Watch it and confirm the release and binaries land:
+## 10. Check the release
 
 ```bash
-gh run watch          # or: gh run list --workflow=release.yml
+gh run list --workflow=release.yml -L 1       # then: gh run watch <id>
 gh release view vX.Y.Z
 ```
 
-If the workflow fails, report what failed — the tag is already public, so fixes go in a follow-up
-patch release rather than by re-tagging.
+The workflow opens each archive and starts its programs. Three archives have to be there:
+`passlane-aarch64-apple-darwin.tar.gz`, `passlane-x86_64-unknown-linux-gnu.tar.gz` and
+`passlane-x86_64-pc-windows-msvc.zip`.
 
-## 11. Publish to crates.io
+If a job failed for a reason outside the repository, run it again (`gh run rerun <id> --failed`). If
+the repository has to change, the fix is a patch release: the tag is public and does not move.
 
-**Only after the GitHub release workflow has completed successfully** (step 9) — if the build
-failed, the fix lands in a follow-up patch release, and publishing the broken version to crates.io
-would just spread it (crates.io versions cannot be replaced, only yanked).
+If the user has a text to put above the changelog entry, add it with `gh release edit vX.Y.Z --notes-file <file>`.
 
-The workspace has two publishable packages; publish in dependency order, from the repo root:
+## 11. Publish to crates.io — ask first
+
+**Only after step 10 is complete.** From the release commit, with a clean tree:
 
 ```bash
-cargo publish -p passlane-core   # first: the core lib the CLI depends on
-cargo publish                    # then: the CLI (its path dep on passlane-core is rewritten to the registry)
+git status --short                            # nothing
+git describe --tags --exact-match             # vX.Y.Z
+cargo publish --locked \
+  -p passlane-core -p passlane-approval -p passlane-agent -p passlane
 ```
 
-`cargo publish` re-verifies the package by building it before uploading, so this also serves as a
-final sanity check. If it fails on authentication, the user needs to run `cargo login` themselves —
-don't ask for the token.
+cargo sorts the crates by dependency and waits until each is available before the next. Leave out a
+crate whose version is already published. If the command stops halfway, run it again with the crates
+that are missing, in this order: `passlane-core`, `passlane-approval`, `passlane-agent`, `passlane`.
 
-Note: while the interim `[patch.crates-io]` keepass-ng git pin is in place (passlane#47), publishing
-fails because the fork's `challenge_response_usb` feature is not on crates.io yet. That is expected;
-publishing becomes possible once keepass-ng releases the feature split upstream and the pin is
-dropped.
+If it fails on authentication, the user runs `cargo login` themselves. Do not ask for the token.
 
-## Quick reference
+## 12. After the release
 
-| Step | Command |
-| ---- | ------- |
-| Latest released version | `git tag --sort=-v:refname \| head -1` |
-| Changes since release | `git log "$(git tag --sort=-v:refname \| head -1)"..HEAD --oneline` |
-| Tag | `git tag vX.Y.Z` |
-| Publish | `git push origin master && git push origin vX.Y.Z` |
-| Watch build | `gh run watch` |
-| Publish to crates.io (after CI succeeds) | `cargo publish` |
+- `cargo info <crate> --registry crates-io` shows the new version of each published crate.
+- The documentation website describes released features only, so what this release added can go there
+  now (`AGENTS.md` says where it lives).
+- Tell the user what was published, with the links, and what was not checked.

@@ -4,10 +4,24 @@ on:
   push:
     tags:
       - v[0-9]+.*
+  # A pull request that changes how the archives are made builds them on
+  # every system and checks what they hold. It creates no release and
+  # uploads nothing.
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/scripts/release-archive-check.sh
+      - rust-toolchain.toml
+
+permissions:
+  contents: read
 
 jobs:
   create-release:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: taiki-e/create-gh-release-action@v1
@@ -20,20 +34,38 @@ jobs:
 
   upload-assets:
     strategy:
+      # One system that fails must not cancel the archives of the others.
+      fail-fast: false
       matrix:
-        os:
-          - macos-latest
-          - windows-latest
+        # passlane-agent listens on a Unix domain socket and does not run
+        # on Windows, so the Windows archive holds passlane alone.
+        include:
+          - os: macos-latest
+            programs: passlane passlane-agent
+          - os: ubuntu-latest
+            programs: passlane passlane-agent
+          - os: windows-latest
+            programs: passlane
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       # The compiler rust-toolchain.toml names (passlane#212), not
       # whatever stable is on the day of the tag.
       - run: rustup toolchain install
+      - if: runner.os == 'Linux'
+        run: sudo apt-get install -y libxcb-shape0-dev libxcb-xfixes0-dev
       - uses: taiki-e/upload-rust-binary-action@v1
+        id: archive
         with:
-          # (required)
-          bin: passlane
+          # (required) Each program is in the package of the same name.
+          bin: ${{ matrix.programs }}
+          package: ${{ matrix.programs }}
+          # With two programs the action has no default name. This is the
+          # name the archives have always had.
+          archive: passlane-$target
+          locked: true
           # (optional) On which platform to distribute the `.tar.gz` file.
           # [default value: unix]
           # [possible values: all, unix, windows, none]
@@ -42,34 +74,14 @@ jobs:
           # [default value: windows]
           # [possible values: all, unix, windows, none]
           zip: windows
+          dry-run: ${{ github.event_name != 'push' }}
+          dry-run-intended: ${{ github.event_name != 'push' }}
         env:
           # (required)
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-  upload-assets-ubuntu:
-    strategy:
-      matrix:
-        os:
-          - ubuntu-latest
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      # The compiler rust-toolchain.toml names (passlane#212), not
-      # whatever stable is on the day of the tag.
-      - run: rustup toolchain install
-      - run: sudo apt-get install -y libxcb-shape0-dev
-      - run: sudo apt-get install -y libxcb-xfixes0-dev
-      - uses: taiki-e/upload-rust-binary-action@v1
-        with:
-          # (required)
-          bin: passlane
-          # (optional) On which platform to distribute the `.tar.gz` file.
-          # [default value: unix]
-          # [possible values: all, unix, windows, none]
-          tar: unix
-          # (optional) On which platform to distribute the `.zip` file.
-          # [default value: windows]
-          # [possible values: all, unix, windows, none]
-          zip: windows
+      - name: The archive holds the programs, and they start
+        shell: bash
         env:
-          # (required)
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARCHIVE: ${{ steps.archive.outputs.tar || steps.archive.outputs.zip }}
+          PROGRAMS: ${{ matrix.programs }}
+        run: .github/scripts/release-archive-check.sh "$ARCHIVE" $PROGRAMS

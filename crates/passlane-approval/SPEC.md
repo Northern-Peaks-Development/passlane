@@ -13,10 +13,10 @@ see "Versions" in §3.
 
 Two features share one protocol:
 
-- **Phone-as-key** (passlane-ios PLAN §3.1): the vault's HMAC-SHA1
+- **Phone-as-key**: the vault's HMAC-SHA1
   challenge-response secret lives only on the iPhone; the CLI asks, the owner
   approves with Face ID, the CLI gets its 20-byte answer.
-- **Agent approvals** (PLAN §3.3): an agent wanting a secret marked
+- **Agent approvals**: an agent wanting a secret marked
   `agent = ask` triggers the same human approval.
 
 The transport is never trusted. v1 carries envelopes in a terminal QR code /
@@ -605,7 +605,7 @@ wire format is unchanged by this: it is a rule about who answers.
 | Stolen Mac, locked vault | full disk + memory of a dead process | no factors; unlock requires the phone's approval |
 | The computer's stored keys and files, at any later time | the identity keys, the pending store, any envelope that was ever relayed | approval responses do not open: each was sealed to a one-time key that was erased at redemption or at its deadline, and the ones that carry a challenge response never had their key in a file (§2) |
 | Compromised Mac (live) | anything | **out of scope** — the CLI holds decrypted vault data by design; approvals defend entry *access*, not a rooted host |
-| Phone thief | the device and its biometrics | `biometryCurrentSet` invalidation + recovery sheet re-import (PLAN §9) |
+| Phone thief | the device and its biometrics | `biometryCurrentSet` invalidation + recovery sheet re-import |
 | QR swap at enrollment | attacker's QR in place of the CLI's | confirmation-code mismatch — pairing aborts |
 | Approval-fatigue flood | many requests | display rate limiting (§4); `request_id` dedupe |
 
