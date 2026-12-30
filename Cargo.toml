@@ -26,17 +26,35 @@ edition = "2024"
 rust-version = "1.89"
 authors = ["Anssi Piirainen <anssip@email.com>"]
 license = "GPL-3.0-or-later"
-description = "A password manager and authenticator for the command line"
+description = "A KeePass password manager and authenticator for the command line, with your iPhone or a YubiKey as a second factor"
 readme = "README.md"
+homepage = "https://northernpeaks.dev/passlane/"
+documentation = "https://northernpeaks.dev/passlane/docs/"
 repository = "https://github.com/Northern-Peaks-Development/passlane"
 keywords = [
     "keepass",
     "password-manager",
-    "password-generator",
     "totp",
-    "authenticator",
+    "yubikey",
+    "cli",
 ]
-categories = ["command-line-utilities"]
+categories = ["command-line-utilities", "authentication"]
+# What the crate on crates.io holds: the program, its tests and its
+# documents. A leading slash is the repository root.
+include = [
+    "/src/**",
+    "/tests/**",
+    "/examples/**",
+    "/docs/**",
+    # Read by the tests.
+    "/page/tests/fixtures/**",
+    "/CHANGELOG.md",
+    "/CONTRIBUTING.md",
+    "/FAQ.md",
+    "/LICENSE",
+    "/README.md",
+    "/SECURITY.md",
+]
 
 [dependencies]
 arboard = { version = "3.4", default-features = false }

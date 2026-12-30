@@ -6,6 +6,7 @@ rust-version = "1.89"
 authors = ["Anssi Piirainen <anssip@email.com>"]
 license = "GPL-3.0-or-later"
 description = "ssh-agent-style session agent for passlane: holds vault unlock approvals in memory only"
+homepage = "https://northernpeaks.dev/passlane/"
 repository = "https://github.com/Northern-Peaks-Development/passlane"
 
 [dependencies]
