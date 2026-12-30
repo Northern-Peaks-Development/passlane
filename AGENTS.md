@@ -69,6 +69,12 @@ make ios-framework
 ```
 That is the library the app ships. Its build maps the build machine's paths away and fails if a slice still carries one, or if it holds one of the exports behind `passlane-ffi`'s `computer-side` feature: the computer's part of the approval protocol, which the app does not call. An export that only the computer's side or a test uses goes into `crates/passlane-ffi/src/approval/computer_side.rs` and into `GATED_EXPORTS` of `build-ios.sh`. The app's unit tests link a second library that has them, `make ios-framework-tests` (output in `target/ios-tests/`). Consumer wiring and prerequisites: `docs/features/ios-framework.md`.
 
+### Warnings
+CI fails on a warning in one of the workspace's own crates, a compiler warning or one of cargo's about a manifest (`CARGO_BUILD_WARNINGS=deny` in `ci.yml`; warnings inside dependencies do not count). The same locally:
+```bash
+CARGO_BUILD_WARNINGS=deny cargo build --workspace --all-targets
+```
+
 ### Toolchain and lock file
 `rust-toolchain.toml` names the one compiler every build uses (release builds, CI, the iOS framework); rustup installs it on the first cargo call. CI names no channel: its jobs run `rustup toolchain install`. To move the compiler, change that file and run the gate. `Cargo.lock` may hold no version that crates.io has yanked; CI's `yanked` job checks it, and so does:
 ```bash

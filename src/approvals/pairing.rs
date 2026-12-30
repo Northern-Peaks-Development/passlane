@@ -764,7 +764,7 @@ pub(crate) mod tests {
     #[test]
     fn the_pairing_roundtrip_pins_the_app_and_later_approvals_seal_to_it() {
         let dir = tempfile::tempdir().unwrap();
-        let app = Rc::new(MockApp::new("anssi-iphone"));
+        let app = Rc::new(MockApp::new("my-iphone"));
         let codes = Rc::new(RefCell::new(None));
         let ui = pairing_terminal(&app, true, &codes);
 
@@ -773,12 +773,12 @@ pub(crate) mod tests {
         // The phone is pinned under its own label, with no WebAuthn data
         // (the app signs directly; only the Phase 0 page carries a
         // passkey).
-        assert_eq!(pin.label, "anssi-iphone");
+        assert_eq!(pin.label, "my-iphone");
         assert_eq!(pin.enc_pub, hex_encode(&app.keys.encryption_public()));
         assert!(pin.webauthn.is_none());
         let peers = load_peers(dir.path()).unwrap();
         assert_eq!(peers.len(), 1);
-        assert_eq!(peers[0].label, "anssi-iphone");
+        assert_eq!(peers[0].label, "my-iphone");
 
         // The CLI-side code the app echoed matches the terminal's (the
         // first human check), and the mutual code was asked (the second).
@@ -881,7 +881,7 @@ pub(crate) mod tests {
                     &request,
                     DeviceInfo {
                         kind: "phone".into(),
-                        name: "anssi-iphone".into(),
+                        name: "my-iphone".into(),
                         version: "1".into(),
                     },
                     stale_decision,
@@ -905,7 +905,7 @@ pub(crate) mod tests {
     #[test]
     fn a_declined_mutual_code_pins_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let app = Rc::new(MockApp::new("anssi-iphone"));
+        let app = Rc::new(MockApp::new("my-iphone"));
         let codes = Rc::new(RefCell::new(None));
         // The paste verified, the response was genuine — but the human
         // said the codes do not match, so nothing may be pinned.
@@ -1128,7 +1128,7 @@ pub(crate) mod tests {
     #[test]
     fn re_pairing_the_same_device_replaces_its_own_pin() {
         let dir = tempfile::tempdir().unwrap();
-        let app = Rc::new(MockApp::new("anssi-iphone"));
+        let app = Rc::new(MockApp::new("my-iphone"));
         let codes = Rc::new(RefCell::new(None));
         pair_app(
             dir.path(),
@@ -1184,7 +1184,7 @@ pub(crate) mod tests {
             &Policy::default().for_ceremony(),
         )
         .unwrap();
-        let app = MockApp::new("anssi-iphone");
+        let app = MockApp::new("my-iphone");
         let other_response = seal_pairing_response(
             &mut OsRng,
             &other_secret,
@@ -1193,7 +1193,7 @@ pub(crate) mod tests {
             &other_request,
             DeviceInfo {
                 kind: "phone".into(),
-                name: "anssi-iphone".into(),
+                name: "my-iphone".into(),
                 version: "1".into(),
             },
             now_secs(),

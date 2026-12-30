@@ -1515,7 +1515,7 @@ mod tests {
     #[test]
     fn metadata_withheld_entries_cover_notes_and_custom_attributes() {
         let entry = |note: Option<&str>, agent: Option<&str>, attrs: &[(&str, &str)]| {
-            let mut cred = Credential::new(None, "pw", "t", "u", note, None);
+            let cred = Credential::new(None, "pw", "t", "u", note, None);
             let mut all: Vec<(String, String)> = attrs
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))

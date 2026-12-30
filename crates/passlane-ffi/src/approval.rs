@@ -259,7 +259,7 @@ impl std::fmt::Display for ApprovalError {
 pub struct ApprovalDeviceInfo {
     /// One of `cli`, `phone`, `page`.
     pub kind: String,
-    /// Free-form name, e.g. `macbook-pro` or `anssi-iphone`.
+    /// Free-form name, e.g. `macbook-pro` or `my-iphone`.
     pub name: String,
     /// Software version of the sender.
     pub version: String,
@@ -301,7 +301,7 @@ pub struct ApprovalWebauthnPin {
 /// persist the record's fields as-is in its Keychain.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ApprovalPeerPin {
-    /// Human-facing label, e.g. `anssi-iphone` or `macbook-pro`.
+    /// Human-facing label, e.g. `my-iphone` or `macbook-pro`.
     pub label: String,
     /// The pinned HPKE (encryption) public key: 65-byte uncompressed
     /// SEC1, hex (130 characters).

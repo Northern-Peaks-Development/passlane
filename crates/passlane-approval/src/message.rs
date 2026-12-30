@@ -92,7 +92,7 @@ impl Header {
 pub struct DeviceInfo {
     /// One of `cli`, `phone`, `page`.
     pub kind: String,
-    /// Free-form name, e.g. `macbook-pro` or `anssi-iphone`.
+    /// Free-form name, e.g. `macbook-pro` or `my-iphone`.
     pub name: String,
     /// Software version of the sender.
     pub version: String,

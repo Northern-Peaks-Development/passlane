@@ -5070,7 +5070,7 @@ mod tests {
     }
 
     fn payment_entry_node(title: &str, notes: &str) -> NodePtr {
-        let mut db = Database::new(DatabaseConfig::default());
+        let db = Database::new(DatabaseConfig::default());
         let root_uuid = db.root.borrow().get_uuid();
         let node = db.create_new_entry(root_uuid, 0).unwrap();
         {

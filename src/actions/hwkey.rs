@@ -1897,8 +1897,8 @@ mod tests {
 
     #[test]
     fn a_registered_vault_uses_the_only_pinned_holder() {
-        let holder = choose_registered_holder(vec![pin("anssi-iphone")]).unwrap();
-        assert_eq!(holder.label, "anssi-iphone");
+        let holder = choose_registered_holder(vec![pin("my-iphone")]).unwrap();
+        assert_eq!(holder.label, "my-iphone");
         // Its kid is usable: the registry entry is built from it.
         assert!(holder.enc_kid().is_ok());
     }

@@ -112,7 +112,7 @@ fn paired(now: u64) -> Paired {
         secret.as_bytes().to_vec(),
         handshake.sender.clone(),
         request.to_base64url(),
-        device("phone", "anssi-iphone"),
+        device("phone", "my-iphone"),
         now + 2,
         policy,
     )
@@ -247,7 +247,7 @@ fn a_pairing_round_trips_through_the_ffi() {
     // keys + response keys) equals the phone's view (CLI keys + its own
     // keys) for the genuine pairing.
     let phone_pin = approval_new_pin(
-        "anssi-iphone".into(),
+        "my-iphone".into(),
         paired.phone.encryption_public(),
         paired.phone.verifying_public(),
         0,

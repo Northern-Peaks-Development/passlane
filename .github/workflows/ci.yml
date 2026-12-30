@@ -10,6 +10,13 @@ on:
 permissions:
   contents: read
 
+# A warning in one of the workspace's own crates fails the build
+# (passlane#214): compiler warnings and cargo's warnings about a manifest
+# alike. Cargo applies this to the packages of the workspace only, so a
+# warning inside a dependency changes nothing.
+env:
+  CARGO_BUILD_WARNINGS: deny
+
 # The compiler of every job is the one rust-toolchain.toml names
 # (passlane#212): `rustup toolchain install` with no argument installs
 # that release with the components and targets the file lists, and every

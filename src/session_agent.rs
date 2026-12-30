@@ -822,7 +822,7 @@ fn try_challenge_response_current(
             // consumed by this very fetch, so nothing live remains to
             // watch — claiming backing would fail the view's liveness
             // check before any code is shown.
-            if (expiry.is_some()) {
+            if expiry.is_some() {
                 note_phone_answer_backing();
             }
             let bytes = passlane_approval::encoding::hex_decode(&response).map_err(|e| {
@@ -898,7 +898,7 @@ pub fn try_challenge_response(
             // consumed by this very fetch, so nothing live remains to
             // watch — claiming backing would fail the view's liveness
             // check before any code is shown.
-            if (expiry.is_some()) {
+            if expiry.is_some() {
                 note_phone_answer_backing();
             }
             let bytes = match passlane_approval::encoding::hex_decode(&response) {
