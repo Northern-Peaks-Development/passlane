@@ -17,6 +17,8 @@
 #   FILE_COUNT          optional: the number of changed files GitHub reports
 #   EVENT_ACTION        what happened to the pull request (labeled, synchronize, ...)
 #   EVENT_LABEL         the label that was added or removed, if any
+#   EVENT_SENDER        who did it
+#   PR_AUTHOR           who opened the pull request
 #   COMMIT_COUNT        optional: the number of commits GitHub reports
 #   CONTRIBUTORS_FILE   optional: a file with the commit authors and co-authors
 #                       of the pull request, one per line. Each of them must
@@ -49,6 +51,8 @@ FILE_COUNT="${FILE_COUNT:-}"
 CONTRIBUTORS_FILE="${CONTRIBUTORS_FILE:-}"
 EVENT_ACTION="${EVENT_ACTION:-}"
 EVENT_LABEL="${EVENT_LABEL:-}"
+EVENT_SENDER="${EVENT_SENDER:-}"
+PR_AUTHOR="${PR_AUTHOR:-}"
 COMMIT_COUNT="${COMMIT_COUNT:-}"
 
 if [ -z "$BASE_REPO" ] || [ -z "$AUTHOR_ASSOCIATION" ]; then
@@ -99,8 +103,21 @@ case "$AUTHOR_ASSOCIATION" in
   OWNER | MEMBER) outside=no ;;
 esac
 
+list_contributors() {
+  [ -n "$CONTRIBUTORS_FILE" ] || return 0
+  echo
+  echo "Its commits name these authors and co-authors."
+  echo "Every person among them from outside the organization must have signed:"
+  LC_ALL=C tr -d '\000-\011\013-\037\177' < "$CONTRIBUTORS_FILE" | LC_ALL=C sort -u | sed 's/^/  - /'
+  echo
+}
+
 if [ "$outside" = no ]; then
-  echo "The pull request comes from inside the organization: no agreement needed."
+  echo "The pull request comes from inside the organization: this check does not hold it up."
+  # Not a failure: a member is who grants the label. The list is a reminder.
+  if [ "${#touched[@]}" -gt 0 ]; then
+    list_contributors
+  fi
   exit 0
 fi
 
@@ -124,13 +141,7 @@ else
   echo "of which only $listed could be listed: the core crates may be among the rest."
 fi
 
-if [ -n "$CONTRIBUTORS_FILE" ]; then
-  echo
-  echo "Its commits name these authors and co-authors."
-  echo "Every person among them from outside the organization must have signed:"
-  LC_ALL=C tr -d '\000-\011\013-\037\177' < "$CONTRIBUTORS_FILE" | LC_ALL=C sort -u | sed 's/^/  - /'
-  echo
-fi
+list_contributors
 
 if [ -n "$COMMIT_COUNT" ] && [ "$COMMIT_COUNT" -gt "$API_COMMIT_LIMIT" ]; then
   echo "It has $COMMIT_COUNT commits, and GitHub lists only $API_COMMIT_LIMIT: not all of its authors can be"
@@ -146,6 +157,12 @@ if [ "$signed" = yes ] && { [ "$EVENT_ACTION" != labeled ] || [ "$EVENT_LABEL" !
   echo "It has the '$SIGNED_LABEL' label, but the label was added before the latest change to the"
   echo "pull request (a push, or another label). Maintainers: compare the list with the recorded"
   echo "signatures again, then remove the label and add it again."
+  exit 1
+fi
+
+# Somebody with triage access can label their own pull request.
+if [ "$signed" = yes ] && { [ -z "$EVENT_SENDER" ] || [ "$EVENT_SENDER" = "$PR_AUTHOR" ]; }; then
+  echo "The '$SIGNED_LABEL' label was added by the pull request's own author: a maintainer must add it."
   exit 1
 fi
 

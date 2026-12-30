@@ -9,6 +9,7 @@ cases=0
 action=labeled
 label=agreement-signed
 commits=1
+sender=maintainer
 
 # expect <status> <name> <head repo> <association> <labels json> <file count> <paths...>
 expect() {
@@ -17,7 +18,7 @@ expect() {
   local out got
   out=$(printf '%s\n' "$@" | HEAD_REPO="$head" BASE_REPO="npd/passlane" \
     AUTHOR_ASSOCIATION="$association" LABELS_JSON="$labels" FILE_COUNT="$count" \
-    EVENT_ACTION="$action" EVENT_LABEL="$label" COMMIT_COUNT="$commits" \
+    EVENT_ACTION="$action" EVENT_LABEL="$label" EVENT_SENDER="$sender" PR_AUTHOR=someone COMMIT_COUNT="$commits" \
     bash "$check" 2>&1)
   got=$?
   cases=$((cases + 1))
@@ -81,6 +82,13 @@ action=unlabeled label=agreement-signed
 expect 1 "the label was removed" "someone/passlane" CONTRIBUTOR '[]' 1 "$core"
 action=labeled label=agreement-signed
 
+# Not by the pull request's own author.
+sender=someone
+expect 1 "signed, labelled by the author" "someone/passlane" CONTRIBUTOR "$signed" 1 "$core"
+sender=""
+expect 1 "signed, labelled by nobody known" "someone/passlane" CONTRIBUTOR "$signed" 1 "$core"
+sender=maintainer
+
 # More commits than GitHub lists: not everybody can be listed.
 commits=250
 expect 0 "signed, 250 commits" "someone/passlane" CONTRIBUTOR "$signed" 1 "$core"
@@ -95,19 +103,21 @@ commits=1
 people=$(mktemp)
 trap 'rm -f "$people"' EXIT
 printf '%s\n' "Ann <ann@example.com>" "Bob <bob@example.com>" "Ann <ann@example.com>" > "$people"
+for head in someone/passlane npd/passlane; do
 for labels in '[]' '["agreement-signed"]'; do
   cases=$((cases + 1))
-  listed=$(printf '%s\n' "$core" | HEAD_REPO="someone/passlane" BASE_REPO="npd/passlane" \
+  listed=$(printf '%s\n' "$core" | HEAD_REPO="$head" BASE_REPO="npd/passlane" \
     AUTHOR_ASSOCIATION=CONTRIBUTOR LABELS_JSON="$labels" CONTRIBUTORS_FILE="$people" \
-    EVENT_ACTION="$action" EVENT_LABEL="$label" \
+    EVENT_ACTION="$action" EVENT_LABEL="$label" EVENT_SENDER="$sender" PR_AUTHOR=someone \
     bash "$check" 2>&1 | grep '^  - ')
   if [ "$listed" = "  - Ann <ann@example.com>
   - Bob <bob@example.com>" ]; then
-    echo "ok: authors and co-authors listed, labels $labels"
+    echo "ok: authors and co-authors listed, $head, labels $labels"
   else
     failures=$((failures + 1))
-    echo "FAIL: authors and co-authors listed, labels $labels: got '$listed'"
+    echo "FAIL: authors and co-authors listed, $head, labels $labels: got '$listed'"
   fi
+done
 done
 
 # Unusable input.

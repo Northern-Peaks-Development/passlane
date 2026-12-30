@@ -56,6 +56,9 @@ jobs:
           COMMIT_COUNT: ${{ github.event.pull_request.commits }}
           EVENT_ACTION: ${{ github.event.action }}
           EVENT_LABEL: ${{ github.event.label.name }}
+          EVENT_SENDER: ${{ github.event.sender.login }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           # Fail closed: a failed or cut-short API call must end the step, not
           # hand the script a partial list.
@@ -67,5 +70,13 @@ jobs:
           gh api --paginate "repos/$BASE_REPO/pulls/$PR_NUMBER/commits?per_page=100" \
             --jq '.[] | "\(.commit.author.name) <\(.commit.author.email)>\(if .author then " @" + .author.login else "" end)", (.commit.message | split("\n")[] | select(test("^co-authored-by:"; "i")) | sub("^[^:]*: *"; ""))' \
             > "$RUNNER_TEMP/contributors"
+          # Both lists are of the current head. If that is no longer the commit
+          # this run is about, they say nothing about it: the push that moved
+          # it started a run of its own.
+          current=$(gh api "repos/$BASE_REPO/pulls/$PR_NUMBER" --jq .head.sha)
+          if [ "$current" != "$HEAD_SHA" ]; then
+            echo "The pull request moved from $HEAD_SHA to $current during this check: see the newer run."
+            exit 1
+          fi
           export CONTRIBUTORS_FILE="$RUNNER_TEMP/contributors"
           .github/scripts/contributor-agreement-check.sh < "$RUNNER_TEMP/changed-paths" | tee -a "$GITHUB_STEP_SUMMARY"

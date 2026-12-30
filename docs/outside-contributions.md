@@ -58,4 +58,4 @@ The agreement can be signed since version 1.0 (2026-12-30). Nobody has signed ye
 A maintainer adds a row when a contributor signs (the link goes to the comment itself). A pull
 request is labelled `agreement-signed` only when every person from outside the organization among
 the authors and co-authors of its commits has a row here; the `Contributor agreement` check lists them. A maintainer who brings outside code into the
-three crates on a branch of this repository applies the same rule: the check does not flag those.
+three crates on a branch of this repository applies the same rule: the check lists the authors but does not fail.
