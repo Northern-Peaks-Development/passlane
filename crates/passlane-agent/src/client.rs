@@ -18,9 +18,12 @@ use passlane_approval::message::Scope;
 use zeroize::Zeroizing;
 
 use crate::error::AgentError;
+use crate::protocol::{ChallengeResponseMaterial, Event, GrantSpec, SessionInfo};
+// The wire: only the Unix client speaks it. Without Unix sockets every
+// call of the client below ends in an error that says so.
+#[cfg(unix)]
 use crate::protocol::{
-    ChallengeResponseMaterial, Event, GrantSpec, MAX_FRAME_LEN, PROTOCOL_VERSION, Request,
-    Response, SessionInfo, decode, read_frame, write_frame,
+    MAX_FRAME_LEN, PROTOCOL_VERSION, Request, Response, decode, read_frame, write_frame,
 };
 
 /// How long a client waits for the agent's answer to one request. The
@@ -30,6 +33,7 @@ use crate::protocol::{
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long establishing a connection to the agent may take.
+#[cfg(unix)]
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A connection to a running agent.
@@ -511,6 +515,7 @@ impl EventStream {
 /// `None` when it has not answered by then (the thread is left to finish
 /// or linger on its own). Used to bound things std offers no timeout for,
 /// like connecting to a socket whose peer stopped accepting.
+#[cfg(unix)]
 fn answer_within<T: Send + 'static>(
     bound: Duration,
     work: impl FnOnce() -> T + Send + 'static,

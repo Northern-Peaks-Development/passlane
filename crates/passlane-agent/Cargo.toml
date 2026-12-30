@@ -19,16 +19,19 @@ zeroize = "1.8"
 thiserror = "2"
 uuid = { version = "1.8.0", features = ["v4", "serde"] }
 log = "0.4.16"
-clap = { version = "4.5.4", features = ["env"] }
 # `flock` on the socket's directory: serializes concurrent auto-starts'
 # look-then-publish sequence without creating a lock file (passlane#77).
 libc = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+# The agent's binary runs on Unix only (it listens on a Unix domain
+# socket); elsewhere its `main` says so and ends, and uses none of
+# these three.
+clap = { version = "4.5.4", features = ["env"] }
 # "termination" so SIGTERM (launchd/systemd stops) runs the graceful
 # shutdown too, not just Ctrl+C.
 ctrlc = { version = "3.4", features = ["termination"] }
 env_logger = "0.10.0"
-
-[target.'cfg(unix)'.dependencies]
 # `mlock`/`munlock` for session secrets (best-effort; see src/locked.rs).
 memsec = { version = "0.7", default-features = false, features = ["use_os"] }
 
