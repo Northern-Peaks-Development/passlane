@@ -51,7 +51,6 @@ include = [
     "/.claude/skills/passlane/**",
     # Read by the tests.
     "/page/tests/fixtures/**",
-    "/AGENTS.md",
     "/CHANGELOG.md",
     "/CONTRIBUTING.md",
     "/FAQ.md",

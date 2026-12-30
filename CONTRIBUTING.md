@@ -31,7 +31,7 @@ What happens next: a maintainer reads the change before CI runs on a pull reques
 Copilot reviews every pull request, and review comments are settled before the merge. Pull requests
 are squash-merged; your commit keeps you as its author.
 
-[AGENTS.md](AGENTS.md) describes the architecture and the conventions of the code and of the CLI's
+[AGENTS.md](https://github.com/Northern-Peaks-Development/passlane/blob/master/AGENTS.md) describes the architecture and the conventions of the code and of the CLI's
 texts.
 
 ## Licence of your contribution
