@@ -79,9 +79,11 @@ Signing is one comment on your pull request, from the GitHub account that author
 > I have read the Passlane Contributor License Agreement, version 1.0, and I agree to it for this
 > and my future contributions to Passlane. My full name is ______________.
 
-You sign once; the agreement covers your later contributions too. A maintainer records the signature
-in [docs/outside-contributions.md](docs/outside-contributions.md) and labels the pull request
-`agreement-signed`.
+You sign once; the agreement covers your later contributions too. If several people wrote the change,
+each of them signs with a comment of their own: the authors of all commits and everybody named in a
+`Co-authored-by` line. A maintainer records the signatures in
+[docs/outside-contributions.md](docs/outside-contributions.md) and labels the pull request
+`agreement-signed` when nobody is missing.
 
 If you make the contribution as part of your job, or your employer has rights to what you write,
 read section 4 of the agreement first: you need your employer's permission. Add to the comment that
@@ -94,5 +96,8 @@ from a fork, its author is not a member of the organization, and it changes a fi
 paths; it passes again when a maintainer adds the `agreement-signed` label. A failed check is not a
 judgement of the change. It tells the maintainer and you that a signature is needed.
 
-The check does not replace the maintainer's own look: it does not see a change that reaches the three
+The check lists the authors and co-authors of the commits but cannot tell who of them has signed, so
+the maintainer compares the list with the recorded signatures before adding the label, and again
+before the merge if commits were pushed after it. It does not replace the maintainer's own look in
+other ways either: it does not see a change that reaches the three
 crates in another way (a file they include from elsewhere, code copied from a third party).

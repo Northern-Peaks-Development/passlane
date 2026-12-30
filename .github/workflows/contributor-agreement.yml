@@ -58,4 +58,10 @@ jobs:
           set -euo pipefail
           gh api --paginate "repos/$BASE_REPO/pulls/$PR_NUMBER/files?per_page=100" \
             --jq '.[] | .filename, (.previous_filename // empty)' > "$RUNNER_TEMP/changed-paths"
+          # Everybody who wrote part of it, for the maintainer to compare with
+          # the recorded signatures: commit authors and Co-authored-by lines.
+          gh api --paginate "repos/$BASE_REPO/pulls/$PR_NUMBER/commits?per_page=100" \
+            --jq '.[] | "\(.commit.author.name) <\(.commit.author.email)>\(if .author then " @" + .author.login else "" end)", (.commit.message | split("\n")[] | select(test("^co-authored-by:"; "i")) | sub("^[^:]*: *"; ""))' \
+            > "$RUNNER_TEMP/contributors"
+          export CONTRIBUTORS_FILE="$RUNNER_TEMP/contributors"
           .github/scripts/contributor-agreement-check.sh < "$RUNNER_TEMP/changed-paths" | tee -a "$GITHUB_STEP_SUMMARY"

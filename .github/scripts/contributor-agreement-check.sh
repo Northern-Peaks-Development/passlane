@@ -15,6 +15,11 @@
 #   AUTHOR_ASSOCIATION  the author's association, as GitHub reports it
 #   LABELS_JSON         the pull request's label names, a JSON array
 #   FILE_COUNT          optional: the number of changed files GitHub reports
+#   CONTRIBUTORS_FILE   optional: a file with the commit authors and co-authors
+#                       of the pull request, one per line. Each of them must
+#                       have signed, not only the pull request's author. The
+#                       check cannot match them to signatures, so it lists
+#                       them for the maintainer who adds the label.
 #
 # Exit status: 0 no signature needed, or signed; 1 a signature is needed;
 # 2 the input is unusable.
@@ -36,6 +41,7 @@ AUTHOR_ASSOCIATION="${AUTHOR_ASSOCIATION:-}"
 HEAD_REPO="${HEAD_REPO:-}"
 LABELS_JSON="${LABELS_JSON:-[]}"
 FILE_COUNT="${FILE_COUNT:-}"
+CONTRIBUTORS_FILE="${CONTRIBUTORS_FILE:-}"
 
 if [ -z "$BASE_REPO" ] || [ -z "$AUTHOR_ASSOCIATION" ]; then
   echo "BASE_REPO and AUTHOR_ASSOCIATION must be set." >&2
@@ -104,19 +110,27 @@ else
   echo "of which only $listed could be listed: the core crates may be among the rest."
 fi
 
+if [ -n "$CONTRIBUTORS_FILE" ]; then
+  echo
+  echo "Its commits name these authors and co-authors (at most 250 commits are read)."
+  echo "Every person among them from outside the organization must have signed:"
+  LC_ALL=C tr -d '\000-\011\013-\037\177' < "$CONTRIBUTORS_FILE" | LC_ALL=C sort -u | sed 's/^/  - /'
+  echo
+fi
+
 if [ "$signed" = yes ]; then
-  echo "A maintainer labelled it '$SIGNED_LABEL': the author has signed the contributor agreement."
+  echo "A maintainer labelled it '$SIGNED_LABEL': everybody who wrote it has signed the contributor agreement."
   exit 0
 fi
 
 cat <<EOF
 
 The Passlane iOS app links these crates and is proprietary, not under the
-GPL, so this change can be merged only after its author has signed the
-contributor agreement. CONTRIBUTING.md says why and how:
+GPL, so this change can be merged only after everybody who wrote it has signed
+the contributor agreement. CONTRIBUTING.md says why and how:
   https://github.com/$BASE_REPO/blob/master/CONTRIBUTING.md#the-contributor-agreement-for-the-core-crates
 
-Maintainers: when the signature is recorded in docs/outside-contributions.md,
+Maintainers: when every signature is recorded in docs/outside-contributions.md,
 add the '$SIGNED_LABEL' label and this check passes.
 EOF
 exit 1

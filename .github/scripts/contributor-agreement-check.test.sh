@@ -62,6 +62,24 @@ expect 1 "fork, file list cut short" "someone/passlane" CONTRIBUTOR '[]' 3500 "R
 expect 0 "fork, file list cut short, signed" "someone/passlane" CONTRIBUTOR '["agreement-signed"]' 3500 "README.md"
 expect 0 "branch in this repository, file list cut short" "npd/passlane" CONTRIBUTOR '[]' 3500 "README.md"
 
+# The authors and co-authors are listed, once each, signed or not.
+people=$(mktemp)
+trap 'rm -f "$people"' EXIT
+printf '%s\n' "Ann <ann@example.com>" "Bob <bob@example.com>" "Ann <ann@example.com>" > "$people"
+for labels in '[]' '["agreement-signed"]'; do
+  cases=$((cases + 1))
+  listed=$(printf '%s\n' "$core" | HEAD_REPO="someone/passlane" BASE_REPO="npd/passlane" \
+    AUTHOR_ASSOCIATION=CONTRIBUTOR LABELS_JSON="$labels" CONTRIBUTORS_FILE="$people" \
+    bash "$check" 2>&1 | grep '^  - ')
+  if [ "$listed" = "  - Ann <ann@example.com>
+  - Bob <bob@example.com>" ]; then
+    echo "ok: authors and co-authors listed, labels $labels"
+  else
+    failures=$((failures + 1))
+    echo "FAIL: authors and co-authors listed, labels $labels: got '$listed'"
+  fi
+done
+
 # Unusable input.
 expect 2 "labels are not JSON" "someone/passlane" CONTRIBUTOR 'nonsense' 1 "$core"
 expect 2 "labels are not an array" "someone/passlane" CONTRIBUTOR '"agreement-signed"' 1 "$core"
