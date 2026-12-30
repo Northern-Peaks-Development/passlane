@@ -19,9 +19,10 @@ software, moral rights, how the agreement is signed, the governing law).
 Thank you for your interest in Passlane ("the Project"), which is maintained by
 Northern Peaks Development Oy, a Finnish limited company ("the Owner").
 
-The Passlane iOS app is distributed under terms other than the GNU General Public License that the
-Project is published under. For that the Owner needs, for every contribution to the code the app
-contains, a licence that allows it. This agreement gives that licence. It is for your protection as
+The Project (the command line tool and its core) is published under the GNU General Public License.
+The Passlane iOS app, which contains the core, is proprietary: the Owner distributes it under its own
+terms, not under the GNU General Public License. For that the Owner needs, for every contribution to
+the code the app contains, a licence that allows it. This agreement gives that licence. It is for your protection as
 a contributor as well as the protection of the Owner and the Project's users; it does not change
 your rights to use your own contributions for any other purpose.
 

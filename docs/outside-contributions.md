@@ -2,7 +2,9 @@
 
 The record behind the [contributor agreement](contributor-agreement.md): which merged changes came
 from outside the organization, whether any of them is in the code the iOS app links, and who has
-signed the agreement. [CONTRIBUTING.md](../CONTRIBUTING.md) says why this matters.
+signed the agreement. This repository is published under the GPL; the iOS app, which contains its
+core, is proprietary and not under the GPL. [CONTRIBUTING.md](../CONTRIBUTING.md) says why this
+matters.
 
 The three crates the app links are `crates/passlane-core`, `crates/passlane-approval` and
 `crates/passlane-ffi`. They depend on each other and on no other crate of this workspace, and they
@@ -21,13 +23,12 @@ Both are licensed under GPL-3.0-or-later like the rest of the repository, and ne
 agreement. `passlane-agent` depends on `passlane-approval`, not the other way round, so nothing of
 `afeac93` is compiled into the three crates.
 
-Every commit that touches the three crates was authored by the project's maintainer, for Northern
-Peaks Development Oy, the copyright holder. Some carry `Co-Authored-By` lines of the AI tools the
+Every commit that touches the three crates was authored by the project's maintainer. Some carry `Co-Authored-By` lines of the AI tools the
 maintainer worked with; no commit there has an outside author or co-author.
 
 `[OWNER: confirm. The commits are authored by a person; that the company is the copyright holder of
-that code rests on an arrangement between the two (employment or an assignment), which this
-repository cannot show.]`
+that code rests on an arrangement between the two, which this repository cannot show. The owner is
+preparing a written assignment of the code to Northern Peaks Development Oy.]`
 
 ### How to check this again
 

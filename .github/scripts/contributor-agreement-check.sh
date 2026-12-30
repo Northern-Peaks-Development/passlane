@@ -3,7 +3,7 @@
 # (CONTRIBUTING.md, passlane#204).
 #
 # The iOS app links passlane-core, passlane-approval and passlane-ffi and is
-# distributed under its own licence, so an outside change to those crates can
+# proprietary, not under the GPL, so an outside change to those crates can
 # be merged only after its author signed the agreement.
 #
 # Input:
@@ -111,8 +111,8 @@ fi
 
 cat <<EOF
 
-The Passlane iOS app links these crates and is distributed under its own
-licence, so this change can be merged only after its author has signed the
+The Passlane iOS app links these crates and is proprietary, not under the
+GPL, so this change can be merged only after its author has signed the
 contributor agreement. CONTRIBUTING.md says why and how:
   https://github.com/$BASE_REPO/blob/master/CONTRIBUTING.md#the-contributor-agreement-for-the-core-crates
 

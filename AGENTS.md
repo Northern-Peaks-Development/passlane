@@ -75,7 +75,7 @@ Consumer wiring and prerequisites: `docs/features/ios-framework.md`.
 - CoPilot reviews every PR. Use the `copilot-review-loop` skill to drive the review loop and address all review comments until the PR is approved.
 - Verification must include exercising the CLI itself with all affected options and commands — building and running the real flows, not just `cargo test` — in addition to unit tests.
 - Unit tests are added for every new feature as part of the change, not as a follow-up.
-- A pull request from outside the organization that changes `crates/passlane-core`, `crates/passlane-approval` or `crates/passlane-ffi` needs its author's signed contributor agreement before the merge: the iOS app links those crates and ships under its own licence (`CONTRIBUTING.md`). The `Contributor agreement` workflow flags such a pull request; the signature is recorded in `docs/outside-contributions.md` before the `agreement-signed` label is added. Never move outside-contributed code into those three crates.
+- A pull request from outside the organization that changes `crates/passlane-core`, `crates/passlane-approval` or `crates/passlane-ffi` needs its author's signed contributor agreement before the merge: the iOS app links those crates and is proprietary, not under the GPL (`CONTRIBUTING.md`). The `Contributor agreement` workflow flags such a pull request; the signature is recorded in `docs/outside-contributions.md` before the `agreement-signed` label is added. Never move outside-contributed code into those three crates.
 
 ## Architecture
 

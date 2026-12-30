@@ -52,10 +52,11 @@ The Passlane iOS app links three crates of this repository:
 | `passlane-approval` | `crates/passlane-approval/` |
 | `passlane-ffi` | `crates/passlane-ffi/` |
 
-The app is distributed through the App Store under its own licence. That is possible only because
-the code of these crates has one copyright holder, Northern Peaks Development Oy, which can license it
-under terms other than the GPL.
-Code that somebody else contributed under GPL-3.0-or-later alone could not be shipped in the app.
+This repository (the command line tool and its core) is published under the GPL. The iOS app, which
+contains the core, is proprietary: Northern Peaks Development Oy distributes it through the App Store
+under its own terms, not under the GPL. That is possible only because the code of these crates has one
+copyright holder, Northern Peaks Development Oy, which can also license it under other terms. Code that
+somebody else contributed under GPL-3.0-or-later alone could not be shipped in the app.
 
 So a pull request from outside the organization that changes a file under these three paths can be
 merged only after its author has signed the
