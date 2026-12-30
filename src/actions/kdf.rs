@@ -3,7 +3,7 @@
 //! line, and an unlock at a terminal says when they are below the default.
 
 use std::fs;
-use std::io::{ErrorKind, IsTerminal};
+use std::io::{ErrorKind, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -68,12 +68,28 @@ impl FileKdf {
     }
 }
 
+/// How much of a vault file is read for its header, which is a few hundred
+/// bytes: the attachments behind it are not worth reading.
+const HEADER_READ: u64 = 64 * 1024;
+
 /// The settings in the header of the vault file at `path`, which takes no
 /// password and no second factor.
 fn read_file_kdf(path: &str) -> Result<FileKdf, Error> {
-    let bytes = fs::read(path)
-        .map_err(|e| Error::new(&format!("The vault file {path} cannot be read: {e}.")))?;
-    let params = read_kdf_params(&bytes)?.ok_or_else(|| {
+    let unreadable =
+        |e: std::io::Error| Error::new(&format!("The vault file {path} cannot be read: {e}."));
+    let mut file = fs::File::open(path).map_err(unreadable)?;
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(HEADER_READ)
+        .read_to_end(&mut bytes)
+        .map_err(unreadable)?;
+    let mut params = read_kdf_params(&bytes)?;
+    // A header may hold custom data of any size before the settings.
+    if params.is_none() && bytes.len() as u64 == HEADER_READ {
+        file.read_to_end(&mut bytes).map_err(unreadable)?;
+        params = read_kdf_params(&bytes)?;
+    }
+    let params = params.ok_or_else(|| {
         Error::new(&format!(
             "The file {path} has no key derivation settings that passlane can read. Is it a \
              KeePass vault?"
@@ -208,29 +224,37 @@ fn hint(name: &str, active: bool) -> String {
 }
 
 /// Whether the hint may be shown now; if so, that is recorded in `mark`.
-/// A mark that cannot be written means no hint: it would come back at
-/// every command.
+/// Of commands that run at the same time one gets `true`. A mark that
+/// cannot be written means no hint: it would come back at every command.
 fn hint_is_due(mark: &Path) -> bool {
-    match fs::metadata(mark).and_then(|meta| meta.modified()) {
-        Ok(shown) => {
-            // A mark from the future (the clock was set back) is not a
-            // reason to stay silent until then.
-            let age = SystemTime::now().duration_since(shown);
-            if age.is_ok_and(|age| age < HINT_INTERVAL) {
-                return false;
-            }
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => {
-            debug!("Cannot read {}: {}", mark.display(), e);
-            return false;
-        }
+    claim_hint(mark).unwrap_or_else(|e| {
+        debug!("Cannot use {}: {}", mark.display(), e);
+        false
+    })
+}
+
+fn claim_hint(mark: &Path) -> std::io::Result<bool> {
+    // One command creates the file; its modification time is now.
+    match fs::File::create_new(mark) {
+        Ok(_) => return Ok(true),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
     }
-    let written = fs::File::create(mark).and_then(|file| file.set_modified(SystemTime::now()));
-    if let Err(e) = &written {
-        debug!("Cannot write {}: {}", mark.display(), e);
+    let file = fs::File::options().write(true).open(mark)?;
+    match file.try_lock() {
+        Ok(()) => {}
+        // Another command is claiming it right now.
+        Err(fs::TryLockError::WouldBlock) => return Ok(false),
+        Err(fs::TryLockError::Error(e)) => return Err(e),
     }
-    written.is_ok()
+    // Read with the lock held. A mark from the future (the clock was set
+    // back) is not a reason to stay silent until then.
+    let age = SystemTime::now().duration_since(file.metadata()?.modified()?);
+    if age.is_ok_and(|age| age < HINT_INTERVAL) {
+        return Ok(false);
+    }
+    file.set_modified(SystemTime::now())?;
+    Ok(true)
 }
 
 /// A removed vault leaves no mark behind.
@@ -375,6 +399,26 @@ mod tests {
         assert!(describe_file(path).contains("Is it a KeePass vault?"));
     }
 
+    /// A header longer than the first read, as another client's custom
+    /// data can make it.
+    #[test]
+    fn settings_behind_a_long_header_field_are_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = vault_at(dir.path(), None);
+        let mut bytes = fs::read(&config.path).unwrap();
+        // A comment field (id 1) right after the signature and version.
+        let comment = vec![b'x'; HEADER_READ as usize];
+        let mut field = vec![1];
+        field.extend((comment.len() as u32).to_le_bytes());
+        field.extend(comment);
+        bytes.splice(12..12, field);
+        fs::write(&config.path, bytes).unwrap();
+        assert_eq!(
+            read_file_kdf(&config.path).unwrap().params,
+            KdfParams::from(NEW_VAULT_KDF)
+        );
+    }
+
     #[test]
     fn nothing_is_asked_for_when_nothing_is_changed() {
         let dir = tempfile::tempdir().unwrap();
@@ -462,6 +506,38 @@ mod tests {
 
         // Where nothing can be recorded, nothing is said.
         assert!(!hint_is_due(&dir.path().join("missing").join("mark")));
+    }
+
+    #[test]
+    fn one_of_several_commands_shows_the_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = hint_mark_in(dir.path(), "work");
+        let shown = || {
+            let start = std::sync::Barrier::new(8);
+            std::thread::scope(|scope| {
+                let commands: Vec<_> = (0..8)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            hint_is_due(&mark)
+                        })
+                    })
+                    .collect();
+                commands
+                    .into_iter()
+                    .map(|command| command.join().unwrap())
+                    .filter(|due| *due)
+                    .count()
+            })
+        };
+        assert_eq!(shown(), 1);
+        fs::File::options()
+            .write(true)
+            .open(&mark)
+            .unwrap()
+            .set_modified(SystemTime::now() - HINT_INTERVAL)
+            .unwrap();
+        assert_eq!(shown(), 1);
     }
 
     #[test]

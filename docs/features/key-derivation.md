@@ -68,8 +68,8 @@ that makes up for less memory with more passes.
 
 ## The hint
 
-When a command opens a vault below the default, it says so in one line on
-stderr:
+`unlock`, and every command that reads or changes entries, says so in one line
+on stderr when the vault it opened is below the default:
 
 ```
 Tip: the key derivation settings of vault 'work' are below the current default. 'passlane vault kdf --upgrade' raises them.
@@ -79,4 +79,6 @@ It is shown at most once in 24 hours for each vault, and only when both stdin
 and stderr are a terminal, so scripts and agents never see it. The time it was
 last shown is the modification time of the empty file
 `~/.passlane/.kdf_hint.<vault>`. A vault that is not a KDBX 4 file gets no
-hint.
+hint. The commands that change how a vault is protected (`vault kdf --upgrade`,
+`hwkey`, `passwd`) and `vault add` do not show it: they have their own prompts
+and messages.
