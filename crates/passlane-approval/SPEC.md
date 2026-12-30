@@ -51,13 +51,14 @@ and costs a state machine on every platform. HPKE's single-shot seal/open is
 exactly our shape, and every consumer platform has either a native
 implementation (swift-crypto) or the primitives to compose the KEM
 deterministically (WebCrypto). Sender authentication is layered as a
-signature rather than HPKE `mode_auth`, because an approver's signing key may
-live where it can only sign: a WebAuthn authenticator (the approval page), or
-the phone's **Secure Enclave**, which signs (ECDSA) and does ECDH. Both map
-cleanly onto HPKE-base + signature, while `mode_auth` would require that key
-to be the KEM sender key in the response direction. In v1 the phone's two
-keys are software keys that the app keeps in the Keychain; the choice leaves
-room for Secure Enclave keys without a change of the wire format.
+signature rather than HPKE `mode_auth`, because `mode_auth` makes the sender's
+key a KEM key: the approver would have to run ECDH with the key that
+authenticates it. A WebAuthn authenticator (the approval page) signs and does
+no ECDH for us at all. The phone's **Secure Enclave** can do both, but with a
+separate key for each: a signing key there signs and nothing else. HPKE-base +
+signature fits both. In v1 the phone's two keys are software keys that the app
+keeps in the Keychain; the choice leaves room for Secure Enclave keys without
+a change of the wire format.
 
 Pairing messages cannot use HPKE (no pinned recipient exists yet), so they
 use `AES-256-GCM` under a key derived by `HKDF-SHA256` from a 32-byte
@@ -145,7 +146,7 @@ Alternatives considered, and what was chosen:
   public key — and takes the identity key out of responses entirely.
 - *HPKE base mode plus a signature is kept* for sender authentication, for
   the reason given above (an approver's signing key may be a WebAuthn or a
-  Secure Enclave key, which can only sign).
+  Secure Enclave signing key, which cannot be a KEM key).
 - *A hash of the request inside the response* is not added. The response
   key is unique to the request and travels only inside it, so a response
   sealed to it is already a response to that request and no other; `rid`
