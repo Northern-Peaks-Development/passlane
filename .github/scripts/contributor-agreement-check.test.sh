@@ -5,6 +5,10 @@ set -uo pipefail
 check="$(cd "$(dirname "$0")" && pwd)/contributor-agreement-check.sh"
 failures=0
 cases=0
+# The event of the cases that do not say otherwise: the label was just added.
+action=labeled
+label=agreement-signed
+commits=1
 
 # expect <status> <name> <head repo> <association> <labels json> <file count> <paths...>
 expect() {
@@ -13,6 +17,7 @@ expect() {
   local out got
   out=$(printf '%s\n' "$@" | HEAD_REPO="$head" BASE_REPO="npd/passlane" \
     AUTHOR_ASSOCIATION="$association" LABELS_JSON="$labels" FILE_COUNT="$count" \
+    EVENT_ACTION="$action" EVENT_LABEL="$label" COMMIT_COUNT="$commits" \
     bash "$check" 2>&1)
   got=$?
   cases=$((cases + 1))
@@ -62,6 +67,30 @@ expect 1 "fork, file list cut short" "someone/passlane" CONTRIBUTOR '[]' 3500 "R
 expect 0 "fork, file list cut short, signed" "someone/passlane" CONTRIBUTOR '["agreement-signed"]' 3500 "README.md"
 expect 0 "branch in this repository, file list cut short" "npd/passlane" CONTRIBUTOR '[]' 3500 "README.md"
 
+# The label counts only in the run that adding it started.
+signed='["agreement-signed"]'
+action=synchronize label=""
+expect 1 "signed, then a push" "someone/passlane" CONTRIBUTOR "$signed" 1 "$core"
+expect 0 "signed, then a push, CLI only" "someone/passlane" CONTRIBUTOR "$signed" 1 "src/main.rs"
+expect 0 "push to a branch in this repository, core" "npd/passlane" CONTRIBUTOR '[]' 1 "$core"
+action=reopened label=""
+expect 1 "signed, then reopened" "someone/passlane" CONTRIBUTOR "$signed" 1 "$core"
+action=labeled label=bug
+expect 1 "signed, then another label" "someone/passlane" CONTRIBUTOR '["agreement-signed","bug"]' 1 "$core"
+action=unlabeled label=agreement-signed
+expect 1 "the label was removed" "someone/passlane" CONTRIBUTOR '[]' 1 "$core"
+action=labeled label=agreement-signed
+
+# More commits than GitHub lists: not everybody can be listed.
+commits=250
+expect 0 "signed, 250 commits" "someone/passlane" CONTRIBUTOR "$signed" 1 "$core"
+commits=251
+expect 1 "signed, 251 commits" "someone/passlane" CONTRIBUTOR "$signed" 1 "$core"
+expect 0 "251 commits, CLI only" "someone/passlane" CONTRIBUTOR '[]' 1 "src/main.rs"
+commits=many
+expect 2 "commit count is not a number" "someone/passlane" CONTRIBUTOR '[]' 1 "$core"
+commits=1
+
 # The authors and co-authors are listed, once each, signed or not.
 people=$(mktemp)
 trap 'rm -f "$people"' EXIT
@@ -70,6 +99,7 @@ for labels in '[]' '["agreement-signed"]'; do
   cases=$((cases + 1))
   listed=$(printf '%s\n' "$core" | HEAD_REPO="someone/passlane" BASE_REPO="npd/passlane" \
     AUTHOR_ASSOCIATION=CONTRIBUTOR LABELS_JSON="$labels" CONTRIBUTORS_FILE="$people" \
+    EVENT_ACTION="$action" EVENT_LABEL="$label" \
     bash "$check" 2>&1 | grep '^  - ')
   if [ "$listed" = "  - Ann <ann@example.com>
   - Bob <bob@example.com>" ]; then

@@ -15,6 +15,9 @@
 #   AUTHOR_ASSOCIATION  the author's association, as GitHub reports it
 #   LABELS_JSON         the pull request's label names, a JSON array
 #   FILE_COUNT          optional: the number of changed files GitHub reports
+#   EVENT_ACTION        what happened to the pull request (labeled, synchronize, ...)
+#   EVENT_LABEL         the label that was added or removed, if any
+#   COMMIT_COUNT        optional: the number of commits GitHub reports
 #   CONTRIBUTORS_FILE   optional: a file with the commit authors and co-authors
 #                       of the pull request, one per line. Each of them must
 #                       have signed, not only the pull request's author. The
@@ -35,6 +38,8 @@ PROTECTED_PATHS=(
 )
 # The pull request files API lists at most this many files.
 API_FILE_LIMIT=3000
+# The pull request commits API lists at most this many commits.
+API_COMMIT_LIMIT=250
 
 BASE_REPO="${BASE_REPO:-}"
 AUTHOR_ASSOCIATION="${AUTHOR_ASSOCIATION:-}"
@@ -42,6 +47,9 @@ HEAD_REPO="${HEAD_REPO:-}"
 LABELS_JSON="${LABELS_JSON:-[]}"
 FILE_COUNT="${FILE_COUNT:-}"
 CONTRIBUTORS_FILE="${CONTRIBUTORS_FILE:-}"
+EVENT_ACTION="${EVENT_ACTION:-}"
+EVENT_LABEL="${EVENT_LABEL:-}"
+COMMIT_COUNT="${COMMIT_COUNT:-}"
 
 if [ -z "$BASE_REPO" ] || [ -z "$AUTHOR_ASSOCIATION" ]; then
   echo "BASE_REPO and AUTHOR_ASSOCIATION must be set." >&2
@@ -50,6 +58,12 @@ fi
 case "$FILE_COUNT" in
   *[!0-9]*)
     echo "FILE_COUNT is not a number: $FILE_COUNT" >&2
+    exit 2
+    ;;
+esac
+case "$COMMIT_COUNT" in
+  *[!0-9]*)
+    echo "COMMIT_COUNT is not a number: $COMMIT_COUNT" >&2
     exit 2
     ;;
 esac
@@ -112,10 +126,27 @@ fi
 
 if [ -n "$CONTRIBUTORS_FILE" ]; then
   echo
-  echo "Its commits name these authors and co-authors (at most 250 commits are read)."
+  echo "Its commits name these authors and co-authors."
   echo "Every person among them from outside the organization must have signed:"
   LC_ALL=C tr -d '\000-\011\013-\037\177' < "$CONTRIBUTORS_FILE" | LC_ALL=C sort -u | sed 's/^/  - /'
   echo
+fi
+
+if [ -n "$COMMIT_COUNT" ] && [ "$COMMIT_COUNT" -gt "$API_COMMIT_LIMIT" ]; then
+  echo "It has $COMMIT_COUNT commits, and GitHub lists only $API_COMMIT_LIMIT: not all of its authors can be"
+  echo "listed, so the label does not count. Combine the commits, keeping the Co-authored-by lines."
+  exit 1
+fi
+
+# The label speaks for the commits the maintainer looked at. It counts only in
+# the run its own adding started, whose result belongs to the commit that was
+# the head then. Every other event (a push above all) fails until it is added
+# again. That needs no write access to take a stale label away.
+if [ "$signed" = yes ] && { [ "$EVENT_ACTION" != labeled ] || [ "$EVENT_LABEL" != "$SIGNED_LABEL" ]; }; then
+  echo "It has the '$SIGNED_LABEL' label, but the label was added before the latest change to the"
+  echo "pull request (a push, or another label). Maintainers: compare the list with the recorded"
+  echo "signatures again, then remove the label and add it again."
+  exit 1
 fi
 
 if [ "$signed" = yes ]; then

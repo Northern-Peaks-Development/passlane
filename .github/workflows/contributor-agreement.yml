@@ -4,7 +4,8 @@ name: Contributor agreement
 # passlane-core, passlane-approval or passlane-ffi: the iOS app links those
 # crates and is proprietary, not under the GPL, so such a change needs a
 # signed contributor agreement before it can be merged (CONTRIBUTING.md,
-# passlane#204). A maintainer's `agreement-signed` label turns the check green.
+# passlane#204). A maintainer's `agreement-signed` label turns the check green
+# for the commits it was added on; after a push it has to be added again.
 #
 # pull_request_target, not pull_request: the workflow and the script then come
 # from the base branch, so a pull request cannot edit its own check away, and
@@ -52,6 +53,9 @@ jobs:
           AUTHOR_ASSOCIATION: ${{ github.event.pull_request.author_association }}
           LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           FILE_COUNT: ${{ github.event.pull_request.changed_files }}
+          COMMIT_COUNT: ${{ github.event.pull_request.commits }}
+          EVENT_ACTION: ${{ github.event.action }}
+          EVENT_LABEL: ${{ github.event.label.name }}
         run: |
           # Fail closed: a failed or cut-short API call must end the step, not
           # hand the script a partial list.

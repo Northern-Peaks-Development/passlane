@@ -97,7 +97,9 @@ paths; it passes again when a maintainer adds the `agreement-signed` label. A fa
 judgement of the change. It tells the maintainer and you that a signature is needed.
 
 The check lists the authors and co-authors of the commits but cannot tell who of them has signed, so
-the maintainer compares the list with the recorded signatures before adding the label, and again
-before the merge if commits were pushed after it. It does not replace the maintainer's own look in
+the maintainer compares the list with the recorded signatures before adding the label. The label
+counts only for the commits it was added on: after a push (or a change of another label) the check
+fails until the maintainer has looked again, removed the label and added it again. It also fails for
+more than 250 commits, because GitHub does not list the rest. It does not replace the maintainer's own look in
 other ways either: it does not see a change that reaches the three
 crates in another way (a file they include from elsewhere, code copied from a third party).
