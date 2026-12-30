@@ -184,7 +184,7 @@ and Linux only.
 
 ```bash
 cargo install passlane
-cargo install passlane-agent   # optional, from the next release on: the session agent (macOS and Linux)
+# from the next release on, optional: cargo install passlane-agent   (the session agent, macOS and Linux)
 ```
 
 Both build from source, so they need what the next section lists.
