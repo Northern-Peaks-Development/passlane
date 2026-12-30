@@ -32,9 +32,10 @@ the core that opens it and the protocol that carries approvals are in this repos
 
 - **Phone-held key:** your iPhone holds a vault's second factor and approves every open and save (`passlane hwkey add --phone`)
 - **Agent policy:** each entry says whether programs may read it: `never` (the default), `ask` or `allow`
-- **Session agent:** `passlane unlock --session` holds a vault open in memory for a limited time
+- **Session agent:** `passlane unlock --session` holds a vault's unlock factors in memory for a limited time
 - **Import and export of every entry type,** and a file imported a second time adds nothing
-- **`passlane unlock` on Windows and Linux** keeps the master password in Credential Manager and the Secret Service
+- **`passlane unlock` on Windows and Linux** keeps the master password in Credential Manager, or in the Secret Service
+  where the Linux system has one
 
 Upgrading from v4.0.0? **Scripts that read passwords need a change**: read
 [Upgrading from 4.0.0](CHANGELOG.md#upgrading-from-400) first. The [full changelog](CHANGELOG.md) has everything else,
@@ -48,7 +49,7 @@ and the earlier releases.
   - Optional second factor for a vault: a key held by your iPhone, or a hardware key (e.g. a YubiKey)
 - Any number of named vaults, each with its own file, master password and second factor
 - A policy on each entry that says whether AI agents and scripts may read it, with approval on your phone
-- A session agent that holds a vault open in memory for a limited time
+- A session agent that holds a vault's unlock factors in memory for a limited time
 - Generate and save passwords
 - Full KeePass entry format for credentials: title, URL, note, tags, expiry date and custom attributes (custom fields) — all fields are visible in other KeePass compatible applications
 - Add optional notes to credentials (useful when you have several accounts on the same service)
@@ -323,7 +324,7 @@ passlane hwkey remove --secret
 ```
 
 Both run at a terminal and ask `Remove the hardware key from vault '…'? (y/N)` first; the default is No. The key is
-touched, or the secret typed, for the removal itself, also while a session (`unlock --session`) holds the vault open.
+touched, or the secret typed, for the removal itself, also while a session (`unlock --session`) holds the vault's unlock factors.
 The removal is recorded in `~/.passlane/approvals.log` as a `key_removed` event.
 
 The secret is pasted or typed at a prompt that does not show it; spaces and line breaks in it are ignored, so a secret
