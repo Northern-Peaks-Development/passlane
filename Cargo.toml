@@ -48,6 +48,7 @@ include = [
     "/docs/**",
     # Read by the tests.
     "/page/tests/fixtures/**",
+    "/page/README.md",
     "/CHANGELOG.md",
     "/CONTRIBUTING.md",
     "/FAQ.md",

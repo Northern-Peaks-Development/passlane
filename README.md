@@ -189,7 +189,7 @@ Both build from source, so they need what the next section lists.
 2. On Linux, install the USB development packages needed by the hardware key support: `libusb-1.0-0-dev` and `libudev-dev` on Debian/Ubuntu, or `libusb-devel` and `systemd-devel` on Fedora, and a C compiler. macOS and Windows need no extra prerequisites.
 3. Clone this repo
 4. Run build: `cargo build --release -p passlane -p passlane-agent` (on Windows `cargo build --release`: the session agent does not run there)
-5. Add the built `passlane` and `passlane-agent` binaries, in `target/release`, to your `$PATH`
+5. Add the built binaries from `target/release` to your `$PATH`: `passlane` on Windows, or both `passlane` and `passlane-agent` on macOS and Linux
 
 ### Nix
 
