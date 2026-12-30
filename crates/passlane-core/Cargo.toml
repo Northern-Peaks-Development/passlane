@@ -20,6 +20,9 @@ challenge_response = { version = "0.5.46", optional = true }
 chrono = { version = "0.4.19", features = ["serde"] }
 keepass-ng = { version = "0.12", features = ["save_kdbx4", "totp", "challenge_response"] }
 log = "0.4.16"
+# Decodes the label of an otpauth URL. Already in the tree: keepass-ng uses
+# the `url` crate, which depends on it.
+percent-encoding = "2.3.1"
 rand = "0.8.5"
 serde = { version = "1.0.198", features = ["derive"] }
 # The digest of the vault file a save compares before it replaces the file.
