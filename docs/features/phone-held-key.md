@@ -320,10 +320,9 @@ session live, `add` is one approval, the save's.
 
 The window is the approval protocol's cap, **one hour** — the first
 15-minute tier was shorter than a desk sitting, and timed sessions are
-the normal mode for unattended work ([passlane-ios PLAN
-§3.2](https://github.com/Northern-Peaks-Development/passlane-ios/blob/main/PLAN.md)). The
-trade-off, recorded where the cap lives: for the window's duration, a
-held answer opens the vault without re-asking.
+the normal mode for unattended work. The trade-off, recorded where
+the cap lives: for the window's duration, a held answer opens the vault
+without re-asking.
 
 The CLI says this in one place, where it can be acted on (#94, #115):
 when a command's **second approval arrives** — the save after the open

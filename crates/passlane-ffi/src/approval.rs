@@ -1,5 +1,5 @@
-//! The approval-protocol surface for the iOS phone-key service
-//! (passlane#82, feeding [passlane-ios#2]).
+//! The approval-protocol surface for the phone-key service of
+//! the iOS app (passlane#82).
 //!
 //! A thin, byte-oriented image of [`passlane_approval`]: every function
 //! maps types and bytes and nothing more — the protocol logic stays in
@@ -81,8 +81,6 @@
 //! material, not secrets. Envelopes cross as the unpadded base64url
 //! string that is the wire form in links and QR codes (whitespace is
 //! tolerated, as the CLI's paste path tolerates it).
-//!
-//! [passlane-ios#2]: https://github.com/Northern-Peaks-Development/passlane-ios/issues/2
 
 use std::sync::{Arc, Mutex};
 
@@ -502,7 +500,7 @@ impl From<&Decision> for ApprovalDecision {
 }
 
 /// The verified, decrypted approval request for the approval screen:
-/// every field the PLAN §3.2 UI shows — the vault, the operation, the
+/// every field the app's approval screen shows — the vault, the operation, the
 /// requester's stated identity — plus the header ids that drive the
 /// answer (`request_id` to echo, `sender_kid` to resolve the asking
 /// device's label from the app's own pin list; the request body itself

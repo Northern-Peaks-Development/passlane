@@ -3,7 +3,7 @@
 One command turns `passlane-ffi` into what the iOS app links: a
 `PasslaneCore.xcframework` with the Rust core compiled for device and
 Apple Silicon simulator, plus the UniFFI-generated `PasslaneCore.swift`
-(passlane#45, [passlane-ios PLAN §2/§3]). The app repo pins a passlane
+(passlane#45). The app's repository, which is private, pins a passlane
 revision and consumes exactly those two items — no Rust toolchain
 knowledge ever enters an Xcode project.
 
@@ -71,7 +71,7 @@ Release with that zip and point an SPM `binaryTarget` at the release URL
 ## The approval surface (passlane#82)
 
 The same two artifacts carry the approval-protocol types the phone-key
-service (passlane-ios#2) drives. The FFI stays thin — every function
+service of the app drives. The FFI stays thin — every function
 maps types and bytes onto `passlane-approval`, where the protocol logic
 lives — and stateless where possible: the app persists its identity
 secret bytes and its peer pins in its own Keychain, and drives replay
@@ -353,5 +353,5 @@ cache.
 
 New platforms are one entry in the script's `TARGETS` (plus a `lipo`
 step if a fat slice is ever wanted): `arm64-apple-darwin` for the v1.1
-Mac helper (Bluetooth LE transport), Catalyst, watchOS — the order the
-[passlane-ios PLAN] phases need them.
+Mac helper (Bluetooth LE transport), Catalyst, watchOS — in the order
+the app needs them.

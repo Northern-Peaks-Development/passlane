@@ -152,7 +152,7 @@ domain: the same steps, with `--domain`.
 | ----- | ------ |
 | Stage 5 of the script: 200 with no redirect, `apple-app-site-association` as `application/json` | Passed |
 | `https://approve.northernpeaks.dev/test.html` | Green, after a content redeploy: two of its tests only held in node and failed in a browser (fixed in passlane#105) |
-| Universal links: an approval link and a pairing link tapped in Notes, with a build from passlane-ios `main` | Each opens the app at the right step. They worked straight away — no wait for Apple's CDN and no developer-mode bypass was needed |
+| Universal links: an approval link and a pairing link tapped in Notes, with a build of the app's `main` branch | Each opens the app at the right step. They worked straight away — no wait for Apple's CDN and no developer-mode bypass was needed |
 | `passlane approvals enroll` end to end on the default domain, including the hidden blob prompt (passlane#100) | Passed: the page was pinned, the paste stayed hidden and left nothing on screen |
 | Pairing the app and enrolling a phone-held key from `passlane init` | Passed |
 | The CLI's default links open the deployed page in a browser | Partly recorded. The `enroll.html` link did, in the enrollment above. An `approve.html` link (an approval request, `hwkey add --phone`) opened in a desktop browser was **not recorded**: the approval links of this run were tapped on the phone, where they open the app |
@@ -172,11 +172,11 @@ long-press → Open in Safari. A `pair.html` link opened in a browser
 shows a fixed page that says to open the link in the Passlane app; it
 has no script and does nothing with the link.
 
-Found on the way, and tracked in the app's repo, not here: an approval
+Found on the way, and tracked with the app, not here: an approval
 QR scanned with the iPhone's Camera opens the app without showing the
-request (passlane-ios#79 — the same link tapped works), and a phone key
+request (the same link tapped works), and a phone key
 enrolled from the computer is not tried on the first open when the CLI
-vault name differs from the file name (passlane-ios#78).
+vault name differs from the file name.
 
 ### The first deployment
 

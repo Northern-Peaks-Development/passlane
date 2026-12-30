@@ -3,6 +3,9 @@ name = "passlane-ffi"
 version = "4.0.0"
 edition = "2024"
 rust-version = "1.89"
+# Not on crates.io: the iOS app links it as a framework built from this
+# repository (`make ios-framework`).
+publish = false
 authors = ["Anssi Piirainen <anssip@email.com>"]
 license = "GPL-3.0-or-later"
 description = "UniFFI bindings for the passlane vault API: the read-only v1 surface the iOS app consumes"
