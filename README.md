@@ -13,8 +13,8 @@ Passlane is written in Rust.
 
 ## Passlane for iPhone
 
-Passlane for iPhone is in testing, and you can take part: [northernpeaks.dev/passlane](https://northernpeaks.dev/passlane/)
-says how.
+Passlane for iPhone is not released yet: [northernpeaks.dev/passlane](https://northernpeaks.dev/passlane/) has the
+news. What it will do:
 
 - **Your KeePass vault on the phone.** Open the vault file you use on your computer with Face ID, and fill passwords
   and verification codes in Safari and other apps with AutoFill. The app never changes the vault file.
@@ -23,12 +23,14 @@ says how.
 - **The phone as the approver of reveals.** An AI agent or a script gets an entry you set to `ask` only after you
   approve it. See [What agents and scripts may read](#what-agents-and-scripts-may-read).
 
-After the test the app will be on the App Store as a paid app that you buy once. It is made by Northern Peaks
+The app will be on the App Store as a paid app that you buy once. It is made by Northern Peaks
 Development Oy, and its source is not public. What it is built on is open: the vault is an ordinary KeePass file, and
 the core that opens it and the protocol that carries approvals are in this repository, under
 [GPL-3.0-or-later](LICENSE). The command line tool is free and does not need the app.
 
-## Latest release
+## Coming in the next release
+
+These are on `master` and not in v4.0.0, the latest release. To use them now, [build from source](#to-compile-from-sources).
 
 - **Phone-held key:** your iPhone holds a vault's second factor and approves every open and save (`passlane hwkey add --phone`)
 - **Agent policy:** each entry says whether programs may read it: `never` (the default), `ask` or `allow`
@@ -37,7 +39,7 @@ the core that opens it and the protocol that carries approvals are in this repos
 - **`passlane unlock` on Windows and Linux** keeps the master password in Credential Manager, or in the Secret Service
   where the Linux system has one
 
-Upgrading from v4.0.0? **Scripts that read passwords need a change**: read
+Upgrading from v4.0.0, then or with a build of `master`? **Scripts that read passwords need a change**: read
 [Upgrading from 4.0.0](CHANGELOG.md#upgrading-from-400) first. The [full changelog](CHANGELOG.md) has everything else,
 and the earlier releases.
 
@@ -172,7 +174,8 @@ The REPL supports **tab completion** for commands and types, and **command histo
 2. Unpack the archive
 3. Move the programs in it to a directory on your `$PATH`
 
-The archives for macOS and Linux hold two programs: `passlane`, and `passlane-agent`, the
+v4.0.0's archives and `cargo install` give `passlane` alone; `passlane-agent` comes with the next release, and until
+then it is [built from source](#to-compile-from-sources). From that release on, the archives for macOS and Linux hold two programs: `passlane`, and `passlane-agent`, the
 [session agent](#session-agent-unlocking-memory-only-ssh-agent-style). Put both in the same directory: `passlane` looks
 for the agent next to itself first. The Windows archive holds `passlane` alone, because the session agent runs on macOS
 and Linux only.
@@ -181,7 +184,7 @@ and Linux only.
 
 ```bash
 cargo install passlane
-cargo install passlane-agent   # optional: the session agent (macOS and Linux)
+# from the next release on, optional: cargo install passlane-agent   (the session agent, macOS and Linux)
 ```
 
 Both build from source, so they need what the next section lists.

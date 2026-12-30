@@ -10,8 +10,8 @@ protocol).
 
 ## Can I unlock my vault with my iPhone?
 
-Yes, with the Passlane app, which is in testing:
-[northernpeaks.dev/passlane](https://northernpeaks.dev/passlane/) says how to take part.
+Yes, with the Passlane app for iPhone. The app is not released yet:
+[northernpeaks.dev/passlane](https://northernpeaks.dev/passlane/) has the news.
 
 ```sh
 passlane --vault <vault> hwkey add --phone
