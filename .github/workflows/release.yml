@@ -27,7 +27,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - run: rustup update stable
+      # The compiler rust-toolchain.toml names (passlane#212), not
+      # whatever stable is on the day of the tag.
+      - run: rustup toolchain install
       - uses: taiki-e/upload-rust-binary-action@v1
         with:
           # (required)
@@ -51,7 +53,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - run: rustup update stable
+      # The compiler rust-toolchain.toml names (passlane#212), not
+      # whatever stable is on the day of the tag.
+      - run: rustup toolchain install
       - run: sudo apt-get install -y libxcb-shape0-dev
       - run: sudo apt-get install -y libxcb-xfixes0-dev
       - uses: taiki-e/upload-rust-binary-action@v1

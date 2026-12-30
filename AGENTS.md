@@ -47,7 +47,7 @@ cargo fmt --all
 CI fails on unformatted code (`cargo fmt --all -- --check`). The style is rustfmt's defaults — there is no `rustfmt.toml`; the edition (2024) comes from each crate's `Cargo.toml`, so format through `cargo fmt`, not bare `rustfmt`.
 
 ### Mobile (no-USB) build check
-`passlane-core` without its `usb` feature is what the iOS app consumes: libusb does not exist there, so virtual challenge-response keys are in and the USB backend is out. Check that configuration with (needs Xcode; install the targets once with `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`):
+`passlane-core` without its `usb` feature is what the iOS app consumes: libusb does not exist there, so virtual challenge-response keys are in and the USB backend is out. Check that configuration with (needs Xcode; the targets are named in `rust-toolchain.toml`, so rustup installs them with the compiler):
 ```bash
 cargo build -p passlane-core --no-default-features --target aarch64-apple-ios
 cargo build -p passlane-core --no-default-features --target aarch64-apple-ios-sim
@@ -67,7 +67,13 @@ The artifact the iOS app links — `PasslaneCore.xcframework` + the generated `P
 ```bash
 make ios-framework
 ```
-Consumer wiring and prerequisites: `docs/features/ios-framework.md`.
+That is the library the app ships. Its build maps the build machine's paths away and fails if a slice still carries one, or if it holds one of the exports behind `passlane-ffi`'s `computer-side` feature: the computer's part of the approval protocol, which the app does not call. An export that only the computer's side or a test uses goes into `crates/passlane-ffi/src/approval/computer_side.rs` and into `GATED_EXPORTS` of `build-ios.sh`. The app's unit tests link a second library that has them, `make ios-framework-tests` (output in `target/ios-tests/`). Consumer wiring and prerequisites: `docs/features/ios-framework.md`.
+
+### Toolchain and lock file
+`rust-toolchain.toml` names the one compiler every build uses (release builds, CI, the iOS framework); rustup installs it on the first cargo call. CI names no channel: its jobs run `rustup toolchain install`. To move the compiler, change that file and run the gate. `Cargo.lock` may hold no version that crates.io has yanked; CI's `yanked` job checks it, and so does:
+```bash
+make yanked-check
+```
 
 ## Development Workflow
 
