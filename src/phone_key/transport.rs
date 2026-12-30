@@ -1450,8 +1450,8 @@ pub(crate) fn holder_pin(dir: &Path, vault: &str, holder_kid: &str) -> Result<Pe
         );
         if peers.is_empty() {
             message.push_str(
-                " If you still have that phone, pair it again ('passlane approvals \
-                     pair'): it keeps its identity and this vault's key.",
+                " If Phone Key in that phone's app still lists this vault's key, pair \
+                     the phone again ('passlane approvals pair'): it is the holder again.",
             );
         } else {
             let pinned: Vec<String> = peers
@@ -1462,14 +1462,14 @@ pub(crate) fn holder_pin(dir: &Path, vault: &str, holder_kid: &str) -> Result<Pe
                 })
                 .collect();
             message.push_str(&format!(
-                " Pinned approvers: {}. If you still have the phone that holds the key, \
-                     pair it again ('passlane approvals pair'): it keeps its identity and this \
-                     vault's key.",
+                " Pinned approvers: {}. If Phone Key in the holder's app still lists \
+                     this vault's key, pair that phone again ('passlane approvals pair'): it is \
+                     the holder again.",
                 pinned.join(", ")
             ));
         }
         message.push_str(
-            " If the phone is lost or replaced, recover with the recovery \
+            " If the phone is lost, erased or replaced, recover with the recovery \
                  sheet: 'passlane hwkey remove --secret' opens the vault without the phone and \
                  removes its key. Then pair and enroll again ('passlane hwkey add --phone').",
         );
@@ -4765,8 +4765,9 @@ pub(crate) mod tests {
         // The app keeps one identity for every pairing, so the same phone
         // paired again is the holder again.
         assert!(
-            err.message
-                .contains("pair it again ('passlane approvals pair'): it keeps its identity"),
+            err.message.contains(
+                "still lists this vault's key, pair the phone again ('passlane approvals pair')"
+            ),
             "{}",
             err.message
         );

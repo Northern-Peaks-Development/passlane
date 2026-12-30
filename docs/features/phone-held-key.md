@@ -556,8 +556,8 @@ copy of the key: remove it there too (Phone Key).
   the vault too, without removing anything.
 - **The pin was removed, the phone is still there**: pair the same phone
   again (`passlane approvals pair`). The app keeps one identity for every
-  pairing, so the new pin has the key id the registry references, and the
-  phone still holds the vault's key.
+  pairing, so the new pin has the key id the registry references. This
+  needs the vault's key still on the phone: Phone Key in the app lists it.
 - **The holder is gone** (phone lost, erased or replaced: the key does not
   move to another phone): `hwkey remove
   --secret` from the sheet is the way in. Recover first, then pair

@@ -671,7 +671,7 @@ pub(crate) fn choose_registered_holder(
             "No phone is paired on this machine, so the phone that holds this vault's key \
              cannot be asked to verify it. The phone answers only the CLI it was paired with. \
              If the vault's file has the same path here as on the machine where it was \
-             enrolled, pair the same phone here ('passlane approvals pair') and add the vault \
+             enrolled, and Phone Key in the phone's app still lists its key, pair that phone here ('passlane approvals pair') and add the vault \
              again. Otherwise register the vault on the machine where it was enrolled, or bring that machine's \
              approval state over — approval_peers.json AND the approval identity, this CLI's \
              private keys (they are in the keychain where there is one: see \

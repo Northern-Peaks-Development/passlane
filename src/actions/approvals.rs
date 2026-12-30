@@ -483,9 +483,9 @@ pub(crate) fn describe_holder(
             })
             .unwrap_or_else(|| {
                 format!(
-                    "holder {} is NOT pinned (pair the same phone again with 'passlane \
-                     approvals pair': it keeps its key for this vault; if the phone is lost, \
-                     recover with 'passlane --vault {vault} hwkey remove --secret', then \
+                    "holder {} is NOT pinned (if Phone Key in its app still lists this vault's \
+                     key, pair the phone again with 'passlane approvals pair'; if the phone is \
+                     lost, erased or replaced, recover with 'passlane --vault {vault} hwkey remove --secret', then \
                      enroll again with 'passlane --vault {vault} hwkey add --phone')",
                     phone_key.holder_kid
                 )
@@ -677,9 +677,9 @@ mod pending_tests {
         };
         assert_eq!(
             describe_holder("work", &phone_key, Ok(Vec::new())),
-            "holder 0123456789abcdef is NOT pinned (pair the same phone again with 'passlane \
-             approvals pair': it keeps its key for this vault; if the phone is lost, recover \
-             with 'passlane --vault work hwkey remove --secret', then enroll again with \
+            "holder 0123456789abcdef is NOT pinned (if Phone Key in its app still lists this vault's \
+             key, pair the phone again with 'passlane approvals pair'; if the phone is lost, \
+             erased or replaced, recover with 'passlane --vault work hwkey remove --secret', then enroll again with \
              'passlane --vault work hwkey add --phone'), since 2025-12-09"
         );
     }
