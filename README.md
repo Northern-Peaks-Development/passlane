@@ -2,7 +2,8 @@
 
 ![passlane-logo-small](https://github.com/anssip/passlane/assets/271711/6041f6fb-816f-43e9-b54c-325180addef1)
 
-A password manager and authenticator CLI using Keepass as the storage backend. In addition to passwords, it supports
+A password manager and authenticator CLI using Keepass as the storage backend. Your iPhone or a YubiKey can be a
+vault's second factor, and you decide which entries AI agents and scripts may read. In addition to passwords, it supports
 **authenticator functionality** with Timed One Time Passwords (TOTP), secure saving and managing of
 **payment cards** and **secure notes**.
 
@@ -10,32 +11,54 @@ Passlane uses the Keepass encrypted file format for storing the data.
 
 Passlane is written in Rust.
 
-## Latest release
+## Passlane for iPhone
 
-### [v4.0.0](https://github.com/Northern-Peaks-Development/passlane/releases/tag/v4.0.0)
+Passlane for iPhone is not released yet: [northernpeaks.dev/passlane](https://northernpeaks.dev/passlane/) has the
+news. What it will do:
 
-- Add multi-vault support: manage any number of named vaults (`vault add`, `vault list`, `vault use`, `vault remove`, `vault rename`, `vault info`), switch with the global `--vault <NAME>` flag or `PASSLANE_VAULT` env var, and track the active vault. All entry types (credentials, payment cards, notes, TOTP) can now live in any vault. The pre-multi-vault config is migrated automatically on first run (main vault → `default`, TOTP vault → `totp`); `unlock -o`/`passwd -o` remain as legacy aliases for `--vault totp`
-- Add hardware key (YubiKey) challenge-response as an additional unlock factor for the main vault
-- Align the stored entry format with the KeePass entry model: credentials and payment cards are stored in custom fields instead of notes, improving compatibility with other KeePass clients
-- Upgrade keepass-ng from 0.9 to 0.11. Existing vaults are upgraded in memory from KDBX 4.0 to KDBX 4.1 on open, so the first save after upgrading works (keepass-ng 0.11 only writes KDBX 4.1; the format is a superset of 4.0 that all current KeePass clients read). Verified round-trip with KeePassXC, including TOTP entries
-- Fix: payment cards saved without a billing address no longer fail to load ("InvalidFormat" panic); card fields in the notes are now matched by name instead of line position, so notes reordered in another KeePass client still load, and an unparseable expiry skips the entry instead of panicking
+- **Your KeePass vault on the phone.** Open the vault file you use on your computer with Face ID, and fill passwords
+  and verification codes in Safari and other apps with AutoFill. The app never changes the vault file.
+- **The phone as a vault's second factor.** The vault on your computer opens only after you approve it on the phone.
+  See [Phone-held key unlock](#phone-held-key-unlock).
+- **The phone as the approver of reveals.** An AI agent or a script gets an entry you set to `ask` only after you
+  approve it. See [What agents and scripts may read](#what-agents-and-scripts-may-read).
 
-See the [full changelog](CHANGELOG.md) for earlier releases.
+The app will be on the App Store as a paid app that you buy once. It is made by Northern Peaks
+Development Oy, and its source is not public. What it is built on is open: the vault is an ordinary KeePass file, and
+the core that opens it and the protocol that carries approvals are in this repository, under
+[GPL-3.0-or-later](LICENSE). The command line tool is free and does not need the app.
+
+## Coming in the next release
+
+These are on `master` and not in v4.0.0, the latest release. To use them now, [build from source](#to-compile-from-sources).
+
+- **Phone-held key:** your iPhone holds a vault's second factor and approves every open and save (`passlane hwkey add --phone`)
+- **Agent policy:** each entry says whether programs may read it: `never` (the default), `ask` or `allow`
+- **Session agent:** `passlane unlock --session` holds a vault's unlock factors in memory for a limited time
+- **Import and export of every entry type,** and a file imported a second time adds nothing
+- **`passlane unlock` on Windows and Linux** keeps the master password in Credential Manager, or in the Secret Service
+  where the Linux system has one
+
+Upgrading from v4.0.0, then or with a build of `master`? **Scripts that read passwords need a change**: read
+[Upgrading from 4.0.0](CHANGELOG.md#upgrading-from-400) first. The [full changelog](CHANGELOG.md) has everything else,
+and the earlier releases.
 
 ## Features
 
 - Keepass storage format which allows you to use the vault with other Keepass compatible applications
   - Supports KDB, KDBX3 and KDBX4 file formats
   - The keepass storage file can be optionally secured using a [key file](https://keepassxc.org/docs/) to provide additional protection
-  - Optional hardware key (e.g. a YubiKey) challenge-response factor for unlocking the vault
+  - Optional second factor for a vault: a key held by your iPhone, or a hardware key (e.g. a YubiKey)
+- Any number of named vaults, each with its own file, master password and second factor
+- A policy on each entry that says whether AI agents and scripts may read it, with approval on your phone
+- A session agent that holds a vault's unlock factors in memory for a limited time
 - Generate and save passwords
 - Full KeePass entry format for credentials: title, URL, note, tags, expiry date and custom attributes (custom fields) — all fields are visible in other KeePass compatible applications
 - Add optional notes to credentials (useful when you have several accounts on the same service)
 - Save and view payment card information
 - Save and view secure notes
 - Authenticator functionality with TOTP
-- Import passwords from CSV files
-- Export vault contents to CSV files
+- Import and export credentials, payment cards, secure notes and one time password entries as CSV files
 - Clipboard auto-clear: passwords are automatically cleared from the clipboard after 20 seconds
 - `--out` flag for scripting: output passwords to stdout instead of the clipboard
 - Shell tab completion for bash, zsh, and fish with dynamic title/username suggestions
@@ -43,6 +66,7 @@ See the [full changelog](CHANGELOG.md) for earlier releases.
 
 ## Table of contents
 
+- [Passlane for iPhone](#passlane-for-iphone)
 - [Interactive Mode (REPL)](#interactive-mode-repl)
 - [Installation](#installation)
   - [Windows](#windows)
@@ -57,10 +81,10 @@ See the [full changelog](CHANGELOG.md) for earlier releases.
   - [Payment cards](#payment-cards)
   - [Secure notes](#secure-notes)
   - [Authenticator functionality](#authenticator-functionality)
-  - [Migrating from 1Password, LastPass, Dashlane etc.](#migrating-from-1password-lastpass-dashlane-etc)
-  - [Import from CSV](#import-from-csv)
+  - [Import from CSV](#import-from-csv) (and moving from 1Password, LastPass, Dashlane etc.)
   - [Export to CSV](#export-to-csv)
   - [Scripting and Automation](#scripting-and-automation)
+    - [What agents and scripts may read](#what-agents-and-scripts-may-read)
     - [AI Agent Skill](#ai-agent-skill)
   - [Shell Completion](#shell-completion)
 - [Syncing data to your devices](#syncing-data-to-your-devices)
@@ -129,8 +153,10 @@ passlane> quit
 | `gen`                     | Generate a random password              |
 | `import [type] <file>`    | Import entries from a CSV file          |
 | `export [type] <file>`    | Export entries to a CSV file            |
-| `unlock [otp]`            | Store master password in keychain       |
-| `lock`                    | Remove master passwords from keychain   |
+| `unlock`                  | Store the active vault's master password in the keychain |
+| `lock`                    | Remove it from the keychain             |
+| `vault [list]`            | List configured vaults                  |
+| `vault use <name>`        | Switch the active vault                 |
 | `status`                  | Show vault status                       |
 | `completions`             | Show how to install shell completions   |
 | `help [command]`          | Show help for a command                 |
@@ -146,15 +172,30 @@ The REPL supports **tab completion** for commands and types, and **command histo
 
 1. Download the [latest release](https://github.com/Northern-Peaks-Development/passlane/releases)
 2. Unpack the archive
-3. Place the unarchived binary `passlane` to your $PATH
+3. Move the programs in it to a directory on your `$PATH`
+
+v4.0.0's archives and `cargo install` give `passlane` alone; `passlane-agent` comes with the next release, and until
+then it is [built from source](#to-compile-from-sources). From that release on, the archives for macOS and Linux hold two programs: `passlane`, and `passlane-agent`, the
+[session agent](#session-agent-unlocking-memory-only-ssh-agent-style). Put both in the same directory: `passlane` looks
+for the agent next to itself first. The Windows archive holds `passlane` alone, because the session agent runs on macOS
+and Linux only.
+
+### With cargo
+
+```bash
+cargo install passlane
+cargo install passlane-agent   # optional, from the next release on: the session agent (macOS and Linux)
+```
+
+Both build from source, so they need what the next section lists.
 
 ### To compile from sources
 
 1. Install rust development environment: [rustup](https://rustup.rs)
 2. On Linux, install the USB development packages needed by the hardware key support: `libusb-1.0-0-dev` and `libudev-dev` on Debian/Ubuntu, or `libusb-devel` and `systemd-devel` on Fedora, and a C compiler. macOS and Windows need no extra prerequisites.
 3. Clone this repo
-4. Run build: `cargo build --release`
-5. Add the built `passlane` binary to your `$PATH`
+4. Run build: `cargo build --release -p passlane -p passlane-agent` (on Windows `cargo build --release`: the session agent does not run there)
+5. Add the built binaries from `target/release` to your `$PATH`: `passlane` on Windows, or both `passlane` and `passlane-agent` on macOS and Linux
 
 ### Nix
 
@@ -236,7 +277,7 @@ changed or removed while a command runs does not change the vault's key.
 
 ### Hardware key (YubiKey) unlock
 
-You can require a hardware security key (such as a YubiKey) as an additional unlock factor for the main vault, using the
+You can require a hardware security key (such as a YubiKey) as an additional unlock factor for a vault, using the
 same HMAC-SHA1 challenge-response mechanism as KeepassXC. The vault is then encrypted with the master password (and key
 file, if configured) plus the hardware key: something you know + something you have.
 
@@ -286,7 +327,7 @@ passlane hwkey remove --secret
 ```
 
 Both run at a terminal and ask `Remove the hardware key from vault '…'? (y/N)` first; the default is No. The key is
-touched, or the secret typed, for the removal itself, also while a session (`unlock --session`) holds the vault open.
+touched, or the secret typed, for the removal itself, also while a session (`unlock --session`) holds the vault's unlock factors.
 The removal is recorded in `~/.passlane/approvals.log` as a `key_removed` event.
 
 The secret is pasted or typed at a prompt that does not show it; spaces and line breaks in it are ignored, so a secret
@@ -409,8 +450,6 @@ default socket lookup relies on); with it set, a socket that cannot be used is r
 instead of quietly falling through to a prompt nobody can answer. A hardware key whose secret stays in
 the device still needs a touch for every command.
 
-To get help on the available commands:
-
 #### Changing the master password
 
 Rotate the master password of the vault with the `passwd` command. You'll be prompted for the current master password (always — the keychain-stored value is not used here), and then twice for the new one. The vault file is re-encrypted in place with a key derived from the new password. If the current master password was stored in the system keychain, the entry is updated automatically so that subsequent unlocks keep working seamlessly.
@@ -428,8 +467,8 @@ passlane passwd --vault work
 ### Multiple vaults
 
 Passlane can manage any number of named vaults — for example personal, work and family. Each vault is a
-separate Keepass file with its own location, master password, optional keyfile and optional hardware-key
-(YubiKey) protection. Any vault can hold credentials, payment cards, secure notes **and** one time
+separate Keepass file with its own location, master password, optional keyfile and optional second factor
+(a phone-held key or a hardware key). Any vault can hold credentials, payment cards, secure notes **and** one time
 passwords.
 
 Vaults are registered in `~/.passlane/vaults.json`; one vault is marked as the **active vault** and is
@@ -464,22 +503,9 @@ PASSLANE_VAULT=work passlane list --json
 Each vault is unlocked and locked separately, so your personal vault can stay unlocked while the work
 vault stays locked (`passlane unlock --vault work`, `passlane lock --vault work`).
 
-#### Key derivation settings
+To get help on the available commands:
 
-New vaults use Argon2id with 32 MiB of memory, 6 passes and 2 lanes. An existing vault keeps the settings
-its file has until you change them:
-
-```bash
-# Show the settings of the active vault, or of the vault you name
-passlane vault kdf
-
-# Set the current default; the password, keyfile and second factor stay the same
-passlane vault kdf --upgrade
 ```
-
-See [docs/features/key-derivation.md](docs/features/key-derivation.md) for other values and the limits.
-
-```bash
 ➜ passlane -h
 
 A password manager using Keepass as the storage backend.
@@ -491,7 +517,7 @@ Commands:
   vault        Manage vaults: list them, add one, switch the active vault, remove or rename.
   add          Adds an item to the vault. Without arguments adds a new credential, use -p to add a payment card and -n to add a secure note.
   edit         Edit an entry.
-  csv          Imports credentials, or with -o one time password (OTP) entries, from a CSV file.
+  csv          Imports credentials, or with -p, -n and -o payment cards, secure notes and one time password (OTP) entries, from a CSV file.
   delete       Deletes one or more entries.
   show         Shows one or more entries.
   list         Lists entries from the vault for scripting and automation. WARNING: outputs passwords to stdout. Secret fields follow each entry's 'agent' attribute (never|ask|allow, default never): restricted entries come back redacted.
@@ -514,6 +540,21 @@ Options:
       --no-qr         When a command needs an approval, do not draw the QR code; the approval link is printed instead. Also on with PASSLANE_NO_QR=1.
   -h, --help          Print help
 ```
+
+#### Key derivation settings
+
+New vaults use Argon2id with 32 MiB of memory, 6 passes and 2 lanes. An existing vault keeps the settings
+its file has until you change them:
+
+```bash
+# Show the settings of the active vault, or of the vault you name
+passlane vault kdf
+
+# Set the current default; the password, keyfile and second factor stay the same
+passlane vault kdf --upgrade
+```
+
+See [docs/features/key-derivation.md](docs/features/key-derivation.md) for other values and the limits.
 
 ### Generating and saving passwords
 
@@ -629,7 +670,7 @@ To save a payment card:
 passlane add -p
 ```
 
-You can delete a payment card with the delete command and the `-p` option.
+You can delete a card with the delete command and the -p option.
 
 ### Secure notes
 
@@ -774,13 +815,13 @@ issuer. The import says how many rows it added and how many it skipped
 that the file gives another password keeps the one it has. To import every row whatever the vault
 holds, add `--duplicates`: `passlane csv --duplicates <path_to_csv_file>`.
 
-To export the credentials to a CSV file and import the file into Passlane:
+To import a file of credentials:
 
 ```bash
 passlane csv <path_to_csv_file>
 ```
 
-Here are links to instructions for doing the CSV export:
+Here are links to instructions for exporting a CSV file from other password managers:
 
 - [Firefox](https://support.mozilla.org/en-US/kb/export-login-data-firefox)
 - [LastPass](https://support.lastpass.com/help/how-do-i-nbsp-export-stored-data-from-lastpass-using-a-generic-csv-file)
@@ -825,6 +866,9 @@ passlane export -o codes.csv
 The file has the columns label, issuer, secret, algorithm, period, digits and website, which is the
 format `passlane csv -o` imports.
 
+An export follows each entry's [agent policy](#what-agents-and-scripts-may-read): at a terminal it asks once
+whether to include the entries that are not set to `allow`, and without a terminal it leaves them out.
+
 An export checks first that it can write the file: when its folder does not exist, or the path is
 a folder or something else that is not a regular file, the export ends with
 `Could not write '<file>': …` before the vault is opened and before anything is asked.
@@ -860,7 +904,7 @@ passlane list --json
 # List specific entry types
 passlane list -p              # payment cards
 passlane list -n              # secure notes
-passlane list -o              # TOTP entries (stored secrets/config)
+passlane list -o              # TOTP entries (add -v or --json for the stored secrets)
 passlane list -p --json       # payment cards as JSON
 
 # Generate the currently valid TOTP codes (not the stored secrets)
@@ -876,13 +920,45 @@ passlane list -v
 
 `code` is `null` in two cases, and the list goes on to the entries after such a row. The entry's `agent` policy withholds the code: `agent` says which policy. Or no code can be computed for the entry (its `otpauth://` URL has a period of 0, or a digit count outside 1 to 10): the row then has an `error` member with the reason, which other rows do not have. In plain text the two read `Code: [withheld: agent=never]` and `Code: [no code: …]`.
 
+#### What agents and scripts may read
+
+Every entry has an **agent policy**, a KeePass custom attribute named `agent`. It decides what passlane gives to a
+program: `list` with `--json`, `-v`, `-p`, `-n` or `--code`, `show --out`, `show -o --once`, `export`, and every command
+that runs without a terminal.
+
+| `agent`           | What a program gets                                             |
+| ----------------- | --------------------------------------------------------------- |
+| `never` (default) | the entry is listed, its secret fields are withheld             |
+| `ask`             | withheld until you approve; then the same command, run again, gets the secret |
+| `allow`           | the secret                                                      |
+
+What you do yourself at a terminal (`show`, the clipboard, `edit`, the REPL) is not limited by `never`; an `ask` entry
+asks you once.
+
+- In `list --json` a withheld field is `null`, and the entry's `agent` field says which policy applied. The command
+  succeeds, and a summary of what was withheld goes to stderr.
+- `show --out` and `show -o --once` end with exit code 1 and a message on stderr.
+
+**To let scripts read a credential**, run `passlane edit <regexp>`, answer yes to "Configure advanced fields?" and add
+the custom attribute `agent` with the value `allow` or `ask`. For payment cards, notes and one time passwords, set the
+attribute in another KeePass client, such as KeePassXC.
+
+**To approve `ask` entries on your phone**, pair it once with `passlane approvals pair`. `passlane show <regexp> --out`
+then prints an approval link that the agent can pass on to you; you approve in the Passlane app and give back the
+response, which `passlane approve` takes. Run the first command again to get the secret, once. Without a paired phone you approve at
+the terminal. See [docs/features/agent-approvals.md](docs/features/agent-approvals.md), which also says what the policy
+does not protect against: it is passlane that applies it, not the vault's encryption.
+
 #### Scripting Examples
+
+These need entries whose [agent policy](#what-agents-and-scripts-may-read) is `allow`; the passwords of others are `null`.
+
 
 Find duplicate passwords using `jq`:
 
 ```bash
 passlane list --json | jq -r '
-  .entries | group_by(.password) |
+  [.entries[] | select(.password)] | group_by(.password) |
   map(select(length > 1) | {
     password: .[0].password,
     titles: [.[].title]
@@ -933,8 +1009,9 @@ cp -r /path/to/passlane/.claude/skills/passlane <your-project>/.claude/skills/
 ```
 
 The agent can only read your vault non-interactively while it is unlocked — run `passlane unlock`
-first (and `passlane unlock --vault totp` if your OTP entries live in a separate vault), since there
-is no way to supply the master password unattended.
+first (and `passlane unlock --vault totp` if your OTP entries live in a separate vault), or
+`passlane unlock --session` for a limited time, since there is no way to supply the master password
+unattended. It gets the entries whose [agent policy](#what-agents-and-scripts-may-read) allows it.
 
 ### Shell Completion
 
@@ -994,7 +1071,7 @@ Complete flags:
 
 ```bash
 $ passlane show -<TAB>
--p  -n  -o  -v  -c  --out
+-p  -n  -o  -v  -c  --out  --once  --plain  ...
 ```
 
 Complete entry titles and usernames from your vault:
