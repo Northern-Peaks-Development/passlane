@@ -7,6 +7,7 @@
 //! key when it opens the file, and a test pins the two together.
 
 use passlane_core::vault::entities::Error;
+use passlane_core::vault::keepass_vault::read_vault_file;
 
 /// KDBX files start with the signature 0x9AA2D903, stored little-endian
 /// (KeePass file format spec, "File Signature"). Spelled as the spec's
@@ -62,13 +63,10 @@ fn truncated() -> Error {
 }
 
 /// The 32-byte KDF seed of the KDBX4 vault at `path`, read from the outer
-/// header without decrypting anything.
+/// header without decrypting anything. The file is read as the open
+/// reads it: a synced folder that is busy is tried again (passlane#237).
 pub(crate) fn read_kdf_seed(path: &str) -> Result<[u8; 32], Error> {
-    let bytes = std::fs::read(path).map_err(|e| {
-        Error::new(&format!(
-            "Could not read vault file '{path}' to find its challenge: {e}"
-        ))
-    })?;
+    let bytes = read_vault_file(path)?;
     parse_kdf_seed(&bytes).map_err(|e| Error::new(&format!("{}: {}", path, e.message)))
 }
 
@@ -352,7 +350,7 @@ pub(crate) mod tests {
         // A missing file.
         let err = read_kdf_seed(dir.path().join("absent.kdbx").to_str().unwrap()).unwrap_err();
         assert!(
-            err.message.contains("Could not read vault file"),
+            err.message.contains("Failed to read vault file"),
             "{}",
             err.message
         );

@@ -621,9 +621,62 @@ fn is_transient_read_error(e: &std::io::Error) -> bool {
     matches!(e.raw_os_error(), Some(11) | Some(16) | Some(35))
 }
 
-/// Extra guidance appended to vault read errors when the file lives in a
-/// known synced folder, where the usual culprit is the sync client's file
-/// provider rather than the disk.
+/// What the read errors call the two files of a vault.
+const VAULT_FILE: &str = "vault file";
+const KEYFILE: &str = "keyfile";
+
+/// Read a vault's file into memory. File Provider-backed folders
+/// (Dropbox, OneDrive, iCloud Drive, Google Drive) can transiently
+/// refuse reads with EDEADLK/EAGAIN/EBUSY while the provider is busy,
+/// updating or restarting, so transient errors are retried briefly
+/// before giving up — they usually clear within seconds. The error of a
+/// read that failed names the file.
+///
+/// Every read of a vault's file goes through this, one of its header
+/// alone included.
+pub fn read_vault_file(filepath: &str) -> Result<Vec<u8>, Error> {
+    read_synced_file(VAULT_FILE, filepath)
+}
+
+fn read_synced_file(what: &str, filepath: &str) -> Result<Vec<u8>, Error> {
+    read_synced_file_with(what, filepath, |p| std::fs::read(p), std::thread::sleep)
+}
+
+/// [`read_synced_file`] with the filesystem reader and the sleep injected,
+/// so the retry behavior is deterministically testable. `what` is what
+/// the messages call the file.
+fn read_synced_file_with(
+    what: &str,
+    filepath: &str,
+    mut read: impl FnMut(&str) -> std::io::Result<Vec<u8>>,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> Result<Vec<u8>, Error> {
+    const MAX_ATTEMPTS: u32 = 5;
+    const RETRY_DELAY_MS: u64 = 500;
+    for attempt in 1..=MAX_ATTEMPTS {
+        match read(filepath) {
+            Ok(bytes) => return Ok(bytes),
+            Err(e) if is_transient_read_error(&e) && attempt < MAX_ATTEMPTS => {
+                eprintln!(
+                    "The {what} '{filepath}' is not readable yet ({e}), retrying ({attempt}/{})...",
+                    MAX_ATTEMPTS - 1
+                );
+                sleep(std::time::Duration::from_millis(RETRY_DELAY_MS));
+            }
+            Err(e) => {
+                return Err(Error::new(&format!(
+                    "Failed to read {what} '{filepath}': {e}.{}",
+                    sync_folder_hint(filepath)
+                )));
+            }
+        }
+    }
+    unreachable!("read_synced_file_with must return on its last attempt")
+}
+
+/// Extra guidance appended to the read errors of a vault's file and
+/// keyfile when the file lives in a known synced folder, where the usual
+/// culprit is the sync client's file provider rather than the disk.
 fn sync_folder_hint(filepath: &str) -> &'static str {
     // Normalize separators and case so native Windows paths
     // (C:\Users\x\OneDrive\...) match too. Registry paths are absolute in
@@ -640,9 +693,9 @@ fn sync_folder_hint(filepath: &str) -> &'static str {
         "/cloudstorage/", // macOS File Provider mounts: Dropbox-, OneDrive-, ...
     ];
     if SYNCED_MARKERS.iter().any(|m| normalized.contains(m)) {
-        " The vault is in a synced folder; the sync client may be busy, updating or \
+        " The file is in a synced folder; the sync client may be busy, updating or \
          unresponsive. Retry in a moment or restart the sync client. Opening the \
-         vault once in another app (Finder preview or KeePassXC) forces the sync \
+         file once in another app (Finder preview or KeePassXC) forces the sync \
          client to finish fetching the file and has been known to restore reads."
     } else {
         ""
@@ -763,7 +816,7 @@ impl KeepassVault {
     ) -> Result<KeepassVault, OpenError> {
         debug!("Opening database '{}'", filepath);
         Self::check_vault_file(filepath)?;
-        let vault_bytes = Self::read_vault_file(filepath)?;
+        let vault_bytes = read_vault_file(filepath)?;
         // Before the factor is looked at: pinning a YubiKey factor looks
         // for the connected key, and a vault that will not be opened asks
         // for none.
@@ -822,7 +875,7 @@ impl KeepassVault {
         self.refuse_if_opened_for_reading()?;
         debug!("Opening database '{}' again", self.filepath);
         Self::check_vault_file(&self.filepath)?;
-        let vault_bytes = Self::read_vault_file(&self.filepath)?;
+        let vault_bytes = read_vault_file(&self.filepath)?;
         check_kdf_limits(&vault_bytes, &self.kdf_limits)?;
         self.db = Self::parse_database(
             &vault_bytes,
@@ -1254,7 +1307,7 @@ impl KeepassVault {
     /// read is not a file that is unchanged: that fails too, with the
     /// read's own error, and the save can be tried again.
     fn refuse_if_changed(&self) -> Result<(), Error> {
-        let bytes = Self::read_vault_file(&self.filepath).map_err(|e| {
+        let bytes = read_vault_file(&self.filepath).map_err(|e| {
             Error::new(&format!(
                 "{} The vault's file has to be compared with what it held when it was opened \
                  before it is replaced, so nothing was saved.",
@@ -1361,12 +1414,13 @@ impl KeepassVault {
     }
 
     /// The content of the keyfile at `keyfile`, read once: when a vault
-    /// is opened or created.
+    /// is opened or created. It is often kept in the same synced folder
+    /// as the vault and is read the same way (passlane#237).
     fn read_keyfile(keyfile: Option<&str>) -> Result<Option<Zeroizing<Vec<u8>>>, Error> {
         match keyfile {
             Some(path) => {
                 debug!("Using keyfile '{}' and password", path);
-                Ok(Some(Zeroizing::new(std::fs::read(path)?)))
+                Ok(Some(Zeroizing::new(read_synced_file(KEYFILE, path)?)))
             }
             None => Ok(None),
         }
@@ -1397,7 +1451,9 @@ impl KeepassVault {
         Ok(key)
     }
 
-    /// The vault's file has to be there, and be a file.
+    /// The vault's file has to be there, and be a file. Any other failure
+    /// to look at it is left to the read that follows, which tries again
+    /// and names the file.
     fn check_vault_file(filepath: &str) -> Result<(), Error> {
         match std::fs::metadata(filepath) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1406,14 +1462,13 @@ impl KeepassVault {
                     filepath
                 )));
             }
-            Err(e) => return Err(e.into()),
             Ok(meta) if !meta.is_file() => {
                 return Err(Error::new(&format!(
                     "Vault path '{}' is not a regular file.",
                     filepath
                 )));
             }
-            Ok(_) => Ok(()),
+            Ok(_) | Err(_) => Ok(()),
         }
     }
 
@@ -1455,50 +1510,6 @@ impl KeepassVault {
                 })
             })
             .unwrap()
-    }
-
-    /// Read the vault file into memory. File Provider-backed folders
-    /// (Dropbox, OneDrive, iCloud Drive, Google Drive) can transiently
-    /// refuse reads with EDEADLK/EAGAIN/EBUSY while the provider is busy,
-    /// updating or restarting, so transient errors are retried briefly
-    /// before giving up — they usually clear within seconds.
-    fn read_vault_file(filepath: &str) -> Result<Vec<u8>, Error> {
-        Self::read_vault_file_with(filepath, |p| std::fs::read(p), std::thread::sleep)
-    }
-
-    /// `read_vault_file` with the filesystem reader and the sleep injected,
-    /// so the retry behavior is deterministically testable.
-    fn read_vault_file_with(
-        filepath: &str,
-        mut read: impl FnMut(&str) -> std::io::Result<Vec<u8>>,
-        mut sleep: impl FnMut(std::time::Duration),
-    ) -> Result<Vec<u8>, Error> {
-        const MAX_ATTEMPTS: u32 = 5;
-        const RETRY_DELAY_MS: u64 = 500;
-        for attempt in 1..=MAX_ATTEMPTS {
-            match read(filepath) {
-                Ok(bytes) => return Ok(bytes),
-                Err(e) if is_transient_read_error(&e) && attempt < MAX_ATTEMPTS => {
-                    eprintln!(
-                        "Vault file '{}' is not readable yet ({}), retrying ({}/{})...",
-                        filepath,
-                        e,
-                        attempt,
-                        MAX_ATTEMPTS - 1
-                    );
-                    sleep(std::time::Duration::from_millis(RETRY_DELAY_MS));
-                }
-                Err(e) => {
-                    return Err(Error::new(&format!(
-                        "Failed to read vault file '{}': {}.{}",
-                        filepath,
-                        e,
-                        sync_folder_hint(filepath)
-                    )));
-                }
-            }
-        }
-        unreachable!("read_vault_file loop must return on its last attempt")
     }
 
     fn load_credentials(&self, grep: Option<&str>) -> Vec<Credential> {
@@ -4414,7 +4425,8 @@ mod tests {
     fn read_vault_file_recovers_after_transient_errors() {
         let reads = std::cell::RefCell::new(0);
         let mut sleeps = Vec::new();
-        let result = KeepassVault::read_vault_file_with(
+        let result = read_synced_file_with(
+            VAULT_FILE,
             "/Users/x/Dropbox/store.kdbx",
             |path| {
                 let n = {
@@ -4441,7 +4453,8 @@ mod tests {
     fn read_vault_file_gives_up_after_five_attempts() {
         let reads = std::cell::RefCell::new(0);
         let mut sleeps = Vec::new();
-        let err = KeepassVault::read_vault_file_with(
+        let err = read_synced_file_with(
+            VAULT_FILE,
             "/Users/x/Dropbox/store.kdbx",
             |_| {
                 *reads.borrow_mut() += 1;
@@ -4477,7 +4490,8 @@ mod tests {
     fn read_vault_file_fails_immediately_on_permanent_error() {
         let reads = std::cell::RefCell::new(0);
         let mut sleeps = Vec::new();
-        let err = KeepassVault::read_vault_file_with(
+        let err = read_synced_file_with(
+            VAULT_FILE,
             "/vaults/store.kdbx",
             |_| {
                 *reads.borrow_mut() += 1;
@@ -4492,6 +4506,57 @@ mod tests {
             err.message
                 .contains("Failed to read vault file '/vaults/store.kdbx'"),
             "unexpected message: {}",
+            err.message
+        );
+    }
+
+    /// passlane#237: the keyfile in a synced folder ended the open with a
+    /// bare "Resource deadlock avoided (os error 11)".
+    #[test]
+    fn a_keyfile_is_read_like_the_vault_file() {
+        let path = "/Users/x/Library/Mobile Documents/com~apple~CloudDocs/key.keyx";
+        let busy = || std::io::Error::from_raw_os_error(11);
+        let mut reads = 0;
+        let bytes = read_synced_file_with(
+            KEYFILE,
+            path,
+            |_| {
+                reads += 1;
+                if reads == 1 { Err(busy()) } else { Ok(vec![7]) }
+            },
+            |_| {},
+        );
+        assert_eq!(bytes.unwrap(), [7]);
+
+        let err = read_synced_file_with(KEYFILE, path, |_| Err(busy()), |_| {}).unwrap_err();
+        assert!(
+            err.message.starts_with(&format!(
+                "Failed to read keyfile '{path}': {}. The file is in a synced folder",
+                busy()
+            )),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn a_keyfile_that_cannot_be_read_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault.kdbx");
+        let vault = vault.to_str().unwrap();
+        let key = dir.path().join("key.bin");
+        let key = key.to_str().unwrap();
+        std::fs::write(key, b"key material").unwrap();
+        KeepassVault::new(vault, "pw", Some(key), None).unwrap();
+        assert!(KeepassVault::open("pw", vault, Some(key.to_string()), None).is_ok());
+        std::fs::remove_file(key).unwrap();
+        let err = KeepassVault::open("pw", vault, Some(key.to_string()), None)
+            .err()
+            .unwrap();
+        assert!(
+            err.message
+                .starts_with(&format!("Failed to read keyfile '{key}': ")),
+            "{}",
             err.message
         );
     }
