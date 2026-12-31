@@ -8,17 +8,18 @@
 </head>
 <body>
   <main>
-    <h1>Enroll as a passlane approver</h1>
+    <h1>Enroll the approval page</h1>
     <p id="link-error" class="error" hidden></p>
     <div id="link-ok" hidden>
       <p>
-        Terminal link id — <strong>the terminal must show the same id</strong>
+        Link id — <strong>the terminal must show the same id</strong>
         (it is printed above the QR code; if it differs, you are enrolling
         into a different <code>passlane approvals enroll</code> run, and the
-        terminal will reject the blob):
+        terminal will reject the enrollment response):
         <strong id="link-id" class="code"></strong>
       </p>
       <p>
+        The approval page approves reveals and holds no vault key.
         This device will hold two keys for approvals (SPEC §6): a
         <strong>WebCrypto ECDH key</strong> that approval requests are
         encrypted to, and a <strong>WebAuthn passkey</strong> that signs your
@@ -32,13 +33,13 @@
         <p>Confirmation code — the terminal must show the same code:</p>
         <p><strong id="code" class="code"></strong></p>
         <p class="note">
-          If the codes differ, stop: a substituted link or blob is trying to
-          become your approver. Nothing is pinned unless you confirm the
-          match on the terminal.
+          If the codes differ, stop: a substituted link or response is trying
+          to take this page's place. The computer accepts this page only
+          after you confirm the match on the terminal.
         </p>
       </div>
       <div id="blob-wrap" hidden>
-        <p>Paste this into the waiting terminal:</p>
+        <p>Paste this enrollment response into the waiting terminal:</p>
         <textarea id="blob" rows="6" readonly></textarea>
         <p id="copy-note" class="note" aria-live="polite"></p>
         <div class="actions">

@@ -25,8 +25,8 @@
         sent to this site.</li>
       <li><code>/approve.html#…</code> — an approval request sealed to the key
         enrolled here: an agent or a script asks to read one field of one
-        entry. Approve or deny with the passkey, paste the reply back into the
-        terminal. The page holds no vault key: a vault's phone-held key
+        entry. Approve or deny with the passkey, paste the approval response
+        back into the terminal. The page holds no vault key: a vault's phone-held key
         (<code>passlane hwkey add --phone</code> on the computer) is held by
         the Passlane app, and requests to open or save such a vault are
         answered there.</li>
@@ -39,8 +39,8 @@
     </ul>
     <p>
       No secrets reach this site's server: everything sensitive travels in the
-      URL fragment and inside end-to-end encrypted envelopes whose keys are
-      pinned between your terminal and this device at enrollment. The
+      URL fragment and inside end-to-end encrypted envelopes, for the keys
+      your terminal and this page exchanged at enrollment. The
       enrollment and the approval page take the fragment out of their address
       as soon as they have read it.
     </p>

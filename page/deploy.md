@@ -153,7 +153,7 @@ domain: the same steps, with `--domain`.
 | Stage 5 of the script: 200 with no redirect, `apple-app-site-association` as `application/json` | Passed |
 | `https://approve.northernpeaks.dev/test.html` | Green, after a content redeploy: two of its tests only held in node and failed in a browser (fixed in passlane#105) |
 | Universal links: an approval link and a pairing link tapped in Notes, with a build of the app's `main` branch | Each opens the app at the right step. They worked straight away — no wait for Apple's CDN and no developer-mode bypass was needed |
-| `passlane approvals enroll` end to end on the default domain, including the hidden blob prompt (passlane#100) | Passed: the page was pinned, the paste stayed hidden and left nothing on screen |
+| `passlane approvals enroll` end to end on the default domain, including the hidden paste prompt (passlane#100) | Passed: the page was enrolled, the paste stayed hidden and left nothing on screen |
 | Pairing the app and enrolling a phone-held key from `passlane init` | Passed |
 | The CLI's default links open the deployed page in a browser | Partly recorded. The `enroll.html` link did, in the enrollment above. An `approve.html` link (an approval request, `hwkey add --phone`) opened in a desktop browser was **not recorded**: the approval links of this run were tapped on the phone, where they open the app |
 
@@ -182,8 +182,8 @@ vault name differs from the file name.
 
 `approve.anssipiirainen.com` stays deployed for now (decided
 2026-12-07): enrollments made against it keep working, and nothing
-depends on taking it down. No retirement date is set. When one is, an
-approver pinned there has to be enrolled again on the canonical domain
+depends on taking it down. No retirement date is set. When one is, a
+page enrolled there has to be enrolled again on the canonical domain
 first — the domain is part of the enrollment.
 
 ## After deploying

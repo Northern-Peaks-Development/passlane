@@ -1518,6 +1518,13 @@ test("enrollment ceremony: the binding challenge covers both CLI keys, in order"
   );
 });
 
+test("enroll page: the closing text names the steps in the terminal's order", async () => {
+  const { ENROLLED_MESSAGE } = await import("./enroll.js");
+  const paste = ENROLLED_MESSAGE.indexOf("Paste the enrollment response");
+  const compare = ENROLLED_MESSAGE.indexOf("confirm there only if it is the same");
+  if (paste < 0 || compare < paste) throw new Error(ENROLLED_MESSAGE);
+});
+
 function assertNotEqual(a, b, what) {
   if (a === b) throw new Error(`${what}: values must differ (${a})`);
 }
@@ -1525,14 +1532,24 @@ function assertNotEqual(a, b, what) {
 // -- decision window (late redemption, SPEC §4 / passlane#73) ---------------
 
 {
-  const { decisionWindow, MAX_CLOCK_SKEW_SECS } = await import("./approve.js");
+  const { decisionWindow, expiryText, MAX_CLOCK_SKEW_SECS } = await import("./approve.js");
   const header = { ts: 1000, exp: 1300 };
 
   test("decision window: in time shows the expiry countdown", () => {
     const w = decisionWindow(header, 1100);
     eq(w.decidable, true, "decidable");
     eq(w.secondsLeft, 200 + MAX_CLOCK_SKEW_SECS, "skew-extended seconds left");
-    if (!w.label.includes("expires in 200s")) throw new Error(`label: ${w.label}`);
+    // Local time, as the terminal shows it.
+    const at = new Date(1300 * 1000);
+    const clock = [at.getHours(), at.getMinutes()].map((n) => String(n).padStart(2, "0")).join(":");
+    if (!w.label.startsWith(`expires ${clock} (4 min)`)) throw new Error(`label: ${w.label}`);
+  });
+
+  test("expiry text: minutes round up, and none are left at the end", () => {
+    eq(expiryText(1300, 1000).slice(-7), "(5 min)", "300 s");
+    eq(expiryText(1300, 1239).slice(-7), "(2 min)", "61 s");
+    eq(expiryText(1300, 1299).slice(-7), "(1 min)", "1 s");
+    eq(expiryText(1300, 1300).slice(-7), "(0 min)", "0 s");
   });
 
   test("decision window: past expiry but inside skew still decides", () => {
