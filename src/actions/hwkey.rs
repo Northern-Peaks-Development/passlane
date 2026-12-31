@@ -7,7 +7,7 @@ use passlane_core::challenge::ChallengeFactor;
 use passlane_core::hwkey::HwKeyConfig;
 use passlane_core::vault::keepass_vault::KeepassVault;
 
-use crate::actions::{Action, ChallengeKey, at_a_terminal, unlock_keepass};
+use crate::actions::{Action, ChallengeKey, at_a_terminal, unlock_keepass, unlock_keepass_opening};
 use crate::hwkey;
 use crate::phone_key::ResponseSource;
 use crate::phone_key::transport::LinkTransport;
@@ -39,6 +39,14 @@ pub enum HwKeyCommand {
     Remove {
         secret: bool,
     },
+    /// `hwkey use` (passlane#230): record a factor the vault's file
+    /// already has, set up on another computer.
+    Use {
+        slot: Option<u8>,
+        serial: Option<u32>,
+        /// `--phone`, with the `--approver` it may name.
+        phone: Option<Option<String>>,
+    },
     Status,
 }
 
@@ -59,6 +67,18 @@ impl HwKeyAction {
                             approver: sub.get_one::<String>("approver").cloned(),
                             label: sub.get_one::<String>("label").cloned(),
                         }),
+                },
+            },
+            Some(("use", sub)) => HwKeyAction {
+                command: HwKeyCommand::Use {
+                    slot: sub
+                        .get_one::<String>("slot")
+                        .and_then(|s| s.parse::<u8>().ok()),
+                    serial: sub.get_one::<u32>("serial").copied(),
+                    phone: sub
+                        .get_one::<bool>("phone")
+                        .is_some_and(|v| *v)
+                        .then(|| sub.get_one::<String>("approver").cloned()),
                 },
             },
             Some(("remove", sub)) => HwKeyAction {
@@ -242,6 +262,19 @@ impl Enrolled {
              hwkey remove'."
         ))
     }
+
+    /// What to tell someone who records a factor (`hwkey use`) for a
+    /// vault that has one recorded already.
+    fn already_recorded(&self, vault: &str) -> Error {
+        let what = match self {
+            Enrolled::Hwkey(_) => "a hardware key",
+            Enrolled::Phone(_) => "a phone-held key",
+        };
+        Error::new(&format!(
+            "Vault '{vault}' already opens with {what} on this computer ('passlane hwkey status' \
+             shows it). Nothing was changed."
+        ))
+    }
 }
 
 fn enrolled(config: &VaultConfig) -> Option<Enrolled> {
@@ -263,6 +296,14 @@ impl Action for HwKeyAction {
                 None => self.run_add_hwkey(*slot, *serial),
             },
             HwKeyCommand::Remove { secret } => self.run_remove(*secret),
+            HwKeyCommand::Use {
+                slot,
+                serial,
+                phone,
+            } => match phone {
+                Some(approver) => self.run_use_phone(approver.as_deref()),
+                None => self.run_use_hwkey(*slot, *serial),
+            },
             HwKeyCommand::Status => self.run_status(),
         }
     }
@@ -355,6 +396,84 @@ impl HwKeyAction {
             &config.name,
             &held,
             active,
+            style::enabled(Stream::Stdout),
+        ))
+    }
+
+    /// `hwkey use --phone` (passlane#230): the vault's file already needs
+    /// the key on a phone paired here (enrolled from another computer),
+    /// and this computer's registry does not say so. One approval opens
+    /// the vault with that key, and only then is it recorded; the file is
+    /// not written.
+    fn run_use_phone(&self, approver: Option<&str>) -> Result<String, Error> {
+        let config = vault_registry::current()?;
+        if let Some(enrolled) = enrolled(&config) {
+            return Err(enrolled.already_recorded(&config.name));
+        }
+        if !at_a_terminal() {
+            return Err(use_needs_a_terminal(&config.name, "hwkey use --phone"));
+        }
+        let peers = crate::approvals::load_peers_pinned(&crate::approvals::state_dir())
+            .map_err(|e| Error::new(&e))?;
+        // Nothing is said before the password prompt when the phone is
+        // known: the approval block names it.
+        let holder = match holder_choice(approver, peers, true)? {
+            HolderChoice::Known(one) => one,
+            HolderChoice::Among(many) => choose_registered_holder(many)?,
+            HolderChoice::Pair => return Err(Error::new(&no_phone_to_use(&config.name))),
+        };
+        let held = Holder::of(&holder);
+        let holder_kid = holder
+            .enc_kid()
+            .map_err(|e| Error::new(&format!("the pinned approver's key is unusable: {e}")))?;
+        let source = crate::actions::vault::link_transport(holder);
+        use_existing_phone_key(
+            &config,
+            &holder_kid,
+            source,
+            &|phone_factor| {
+                unlock_keepass_opening(|password, path, keyfile| {
+                    KeepassVault::open_with_challenge_factor(
+                        password,
+                        path,
+                        keyfile,
+                        Some(&phone_factor()?),
+                    )
+                })
+                .map(|_| ())
+            },
+            &|entry| vault_registry::set_phone_key(&config.name, Some(entry)),
+        )?;
+        eprintln!();
+        Ok(style::paint(
+            Role::Success,
+            &factor_recorded_statement(&config.name, &held.phrase()),
+            style::enabled(Stream::Stdout),
+        ))
+    }
+
+    /// `hwkey use` (passlane#230): the hardware-key twin of
+    /// [`Self::run_use_phone`]. The connected key opens the vault (a
+    /// touch), and only then is it recorded; the file is not written.
+    fn run_use_hwkey(&self, slot: Option<u8>, serial: Option<u32>) -> Result<String, Error> {
+        let config = vault_registry::current()?;
+        if let Some(enrolled) = enrolled(&config) {
+            return Err(enrolled.already_recorded(&config.name));
+        }
+        if !at_a_terminal() {
+            return Err(use_needs_a_terminal(&config.name, "hwkey use"));
+        }
+        let (factor, key) = hwkey::resolve_new_key(&config.name, slot, serial)?;
+        use_existing_hwkey(
+            &config,
+            &factor,
+            key,
+            &|factor| unlock_keepass(ChallengeKey::Given(Some(factor))).map(|_| ()),
+            &|key| vault_registry::set_hwkey(&config.name, Some(key)),
+        )?;
+        Ok(style::paint(
+            Role::Success,
+            &factor_recorded_statement(&config.name, "the hardware key"),
             style::enabled(Stream::Stdout),
         ))
     }
@@ -546,7 +665,9 @@ pub(crate) fn is_approval_page(pin: &passlane_approval::keys::PeerPin) -> bool {
 }
 
 /// The paired phones among the pins: the only holders of a vault's key.
-fn phones(peers: Vec<passlane_approval::keys::PeerPin>) -> Vec<passlane_approval::keys::PeerPin> {
+pub(crate) fn phones(
+    peers: Vec<passlane_approval::keys::PeerPin>,
+) -> Vec<passlane_approval::keys::PeerPin> {
     peers
         .into_iter()
         .filter(|peer| !is_approval_page(peer))
@@ -858,6 +979,155 @@ pub(crate) fn settle_holder(
                 .ok_or_else(|| Error::new("internal: the chosen approver disappeared"))
         }
     }
+}
+
+/// Whether a phone is paired on this computer (the approval page is no
+/// phone): what the failed open's way forward depends on (passlane#230).
+/// A pairing state that cannot be read counts as none.
+pub(crate) fn a_phone_is_paired() -> bool {
+    crate::approvals::load_peers_pinned(&crate::approvals::state_dir())
+        .map(|peers| !phones(peers).is_empty())
+        .unwrap_or(false)
+}
+
+/// Why `hwkey use` does not run without a terminal: proving the factor
+/// is an approval to paste or a key to touch.
+fn use_needs_a_terminal(vault: &str, command: &str) -> Error {
+    Error::new(&format!(
+        "Recording the second factor of vault '{vault}' opens the vault with it once, which \
+         needs an approval or a touch. Run 'passlane --vault {vault} {command}' from a terminal."
+    ))
+}
+
+/// What `hwkey use --phone` says when no phone is paired here.
+fn no_phone_to_use(vault: &str) -> String {
+    format!(
+        "No phone is paired on this computer. Pair the phone that holds the key of vault \
+         '{vault}' with 'passlane approvals pair', then run this again."
+    )
+}
+
+/// The result of `hwkey use`.
+fn factor_recorded_statement(vault: &str, factor: &str) -> String {
+    format!(
+        "Vault '{vault}' opens with {factor} on this computer from now on. The vault file was \
+         not changed."
+    )
+}
+
+/// The failure of `hwkey use`: the vault did not open with the factor,
+/// so nothing was recorded.
+fn not_recorded(error: Error, where_it_is: &str) -> Error {
+    Error::new(&format!(
+        "{}. The vault did not open with that, so nothing was recorded, and the vault file was \
+         not changed.{where_it_is}",
+        error.message.trim_end_matches('.')
+    ))
+}
+
+/// Record the phone-held key a vault's file already has (`hwkey use
+/// --phone`, passlane#230). The key's holder-side id is derived from
+/// `holder_kid` and the vault's path, as at the enrollment on the other
+/// computer, so the phone finds the key when the file is at the same
+/// path here. `open` opens the vault with the factor (one approval);
+/// `record` writes the registry, and is called only after that open
+/// succeeded. Nothing writes the vault file.
+///
+/// `open` may try several master passwords (the unlock chain: a stored
+/// one, then the prompt); it calls the factor maker it is given once per
+/// attempt. Each attempt gets a fresh responder, and they share the one
+/// answer of the open, so the phone is asked once however many passwords
+/// are tried.
+pub(crate) fn use_existing_phone_key(
+    config: &VaultConfig,
+    holder_kid: &str,
+    source: Arc<dyn ResponseSource>,
+    open: &dyn Fn(&dyn Fn() -> Result<ChallengeFactor, Error>) -> Result<(), Error>,
+    record: &dyn Fn(PhoneKeyConfig) -> Result<(), Error>,
+) -> Result<PhoneKeyConfig, Error> {
+    let phone_key = crate::actions::vault::existing_phone_key(holder_kid, &config.path);
+    let candidate = VaultConfig {
+        phone_key: Some(phone_key.clone()),
+        ..config.clone()
+    };
+    let source: Arc<dyn ResponseSource> = Arc::new(OneOpenAnswer::new(source));
+    let factor = || crate::phone_key::open_key(&candidate, source.clone());
+    open(&factor).map_err(|e| {
+        // Where the phone looks for the key is the likely cause of a
+        // refusal, but says nothing to someone who cancelled.
+        let where_it_is = if e
+            .message
+            .starts_with(crate::phone_key::transport::CANCELLED)
+        {
+            String::new()
+        } else {
+            format!(
+                " Your phone finds the key of a vault by where its file is: the file must be at \
+                 the same path here ({}) as on the computer where the key was created.",
+                config.path
+            )
+        };
+        not_recorded(e, &where_it_is)
+    })?;
+    record(phone_key.clone())?;
+    Ok(phone_key)
+}
+
+/// A responder that asks for the open once: the answer to an `Unlock`
+/// request is kept and given again for the same request (the same vault
+/// id and seed), as the chain tries the next master password. Only the
+/// open is kept, and only in this process, for this one command.
+struct OneOpenAnswer {
+    inner: Arc<dyn ResponseSource>,
+    held: std::sync::Mutex<Option<(crate::phone_key::PhoneRequest, crate::phone_key::Answer)>>,
+}
+
+impl OneOpenAnswer {
+    fn new(inner: Arc<dyn ResponseSource>) -> Self {
+        Self {
+            inner,
+            held: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+impl ResponseSource for OneOpenAnswer {
+    fn respond(
+        &self,
+        request: &crate::phone_key::PhoneRequest,
+    ) -> Result<crate::phone_key::Answer, crate::phone_key::ResponseError> {
+        let mut held = self
+            .held
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((asked, answer)) = held.as_ref()
+            && asked == request
+        {
+            return Ok(answer.clone());
+        }
+        let answer = self.inner.respond(request)?;
+        if request.operation == passlane_approval::message::Operation::Unlock {
+            *held = Some((request.clone(), answer.clone()));
+        }
+        Ok(answer)
+    }
+}
+
+/// Record the hardware key a vault's file already needs (`hwkey use`,
+/// passlane#230): `factor` is the connected key's, `key` what the
+/// registry records of it. Recorded only after `open` succeeded with it;
+/// nothing writes the vault file.
+pub(crate) fn use_existing_hwkey(
+    config: &VaultConfig,
+    factor: &ChallengeFactor,
+    key: HwKeyConfig,
+    open: &dyn Fn(&ChallengeFactor) -> Result<(), Error>,
+    record: &dyn Fn(HwKeyConfig) -> Result<(), Error>,
+) -> Result<HwKeyConfig, Error> {
+    debug_assert!(config.hwkey.is_none() && config.phone_key.is_none());
+    open(factor).map_err(|e| not_recorded(e, ""))?;
+    record(key.clone())?;
+    Ok(key)
 }
 
 /// Enrol the vault with its holder's new key and record the factor.
@@ -1936,6 +2206,287 @@ mod tests {
                 .contains("has the same path here as on the machine where it was enrolled"),
             "when pairing here is enough: {}",
             err.message
+        );
+    }
+
+    /// A phone that holds its key under one vault id only.
+    struct HoldsKeyUnder {
+        vault_id: String,
+        phone: Arc<MockPhone>,
+    }
+
+    impl ResponseSource for HoldsKeyUnder {
+        fn respond(
+            &self,
+            request: &crate::phone_key::PhoneRequest,
+        ) -> Result<Answer, crate::phone_key::ResponseError> {
+            if request.vault_id != self.vault_id {
+                return Err(crate::phone_key::ResponseError::Denied(format!(
+                    "this app holds no key for vault '{}'",
+                    request.vault_id
+                )));
+            }
+            self.phone.respond(request)
+        }
+    }
+
+    /// A vault whose file a phone keyed under the id of its path — what an
+    /// enrollment on another computer leaves — and the phone.
+    fn enrolled_elsewhere(dir: &std::path::Path) -> (VaultConfig, Arc<HoldsKeyUnder>) {
+        let (config, _) = plain_vault(dir);
+        let uid = PhoneKeyConfig::assigned_vault_uid(KID, &config.path);
+        let holder = Arc::new(HoldsKeyUnder {
+            vault_id: uid.clone(),
+            phone: Arc::new(MockPhone::new(&SECRET)),
+        });
+        let mut vault = KeepassVault::open("master-pw", &config.path, None, None).unwrap();
+        vault
+            .update_challenge_factor(Some(crate::phone_key::save_only_key(
+                &uid,
+                "work",
+                holder.clone(),
+            )))
+            .unwrap();
+        (config, holder)
+    }
+
+    fn open_with(config: &VaultConfig) -> impl Fn(&ChallengeFactor) -> Result<(), Error> + '_ {
+        |factor| {
+            KeepassVault::open_with_challenge_factor("master-pw", &config.path, None, Some(factor))
+                .map(|_| ())
+        }
+    }
+
+    /// What the unlock chain does for `hwkey use --phone`: each password
+    /// in `passwords` is tried with a factor of its own, until one opens.
+    fn open_trying<'a>(
+        config: &'a VaultConfig,
+        passwords: &'a [&'a str],
+    ) -> impl Fn(&dyn Fn() -> Result<ChallengeFactor, Error>) -> Result<(), Error> + 'a {
+        move |factor| {
+            let mut last = Error::new("no password was tried");
+            for password in passwords {
+                match KeepassVault::open_with_challenge_factor(
+                    password,
+                    &config.path,
+                    None,
+                    Some(&factor()?),
+                ) {
+                    Ok(_) => return Ok(()),
+                    Err(e) => last = e,
+                }
+            }
+            Err(last)
+        }
+    }
+
+    /// passlane#230: `hwkey use --phone` records the key the vault's file
+    /// already has, after one approval opened it, and writes nothing to
+    /// the file.
+    #[test]
+    fn using_an_existing_phone_key_records_it_after_one_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, holder) = enrolled_elsewhere(dir.path());
+        let before = std::fs::read(&config.path).unwrap();
+        let recorded = std::cell::RefCell::new(Vec::new());
+        let mark = holder.phone.mark();
+
+        let used = use_existing_phone_key(
+            &config,
+            KID,
+            holder.clone(),
+            &open_trying(&config, &["master-pw"]),
+            &|entry| {
+                recorded.borrow_mut().push(entry);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(*recorded.borrow(), [used.clone()]);
+        assert_eq!(used.holder_kid, KID);
+        assert_eq!(
+            used.vault_uid,
+            Some(PhoneKeyConfig::assigned_vault_uid(KID, &config.path))
+        );
+        assert_eq!(
+            holder
+                .phone
+                .asked_since(mark)
+                .iter()
+                .map(|r| r.operation.clone())
+                .collect::<Vec<_>>(),
+            [Operation::Unlock],
+            "one approval: the open that proved the key"
+        );
+        assert_eq!(
+            std::fs::read(&config.path).unwrap(),
+            before,
+            "the file is not written"
+        );
+        // What was recorded is what later opens use.
+        let registered = VaultConfig {
+            phone_key: Some(used),
+            ..config.clone()
+        };
+        let key = open_key(&registered, holder).unwrap();
+        assert!(open_with(&config)(&key).is_ok());
+    }
+
+    /// A stale stored password tried first does not use up the open: the
+    /// typed one after it opens the vault with the same one approval.
+    #[test]
+    fn a_wrong_password_tried_first_costs_no_second_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, holder) = enrolled_elsewhere(dir.path());
+        let mark = holder.phone.mark();
+        let recorded = std::cell::RefCell::new(0);
+
+        use_existing_phone_key(
+            &config,
+            KID,
+            holder.clone(),
+            &open_trying(&config, &["stale-pw", "master-pw"]),
+            &|_| {
+                *recorded.borrow_mut() += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(*recorded.borrow(), 1);
+        assert_eq!(
+            holder
+                .phone
+                .asked_since(mark)
+                .iter()
+                .map(|r| r.operation.clone())
+                .collect::<Vec<_>>(),
+            [Operation::Unlock],
+            "one approval for both passwords"
+        );
+    }
+
+    #[test]
+    fn a_phone_key_that_does_not_open_the_vault_is_not_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, holder) = enrolled_elsewhere(dir.path());
+        let record = |_: PhoneKeyConfig| -> Result<(), Error> { panic!("nothing is recorded") };
+
+        // The same file at another path: the phone holds no key there.
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let moved = VaultConfig {
+            path: elsewhere.join("vault.kdbx").to_str().unwrap().to_string(),
+            ..config.clone()
+        };
+        std::fs::copy(&config.path, &moved.path).unwrap();
+        let err = use_existing_phone_key(
+            &moved,
+            KID,
+            holder.clone(),
+            &open_trying(&moved, &["master-pw"]),
+            &record,
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("this app holds no key for vault"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains(
+                "nothing was recorded, and the vault file was not changed. Your phone finds the \
+                 key of a vault by where its file is"
+            ),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains(&moved.path), "{}", err.message);
+
+        // A vault with no phone-held key at all refuses the key.
+        let plain_dir = tempfile::tempdir().unwrap();
+        let (plain, _) = plain_vault(plain_dir.path());
+        let phone = Arc::new(MockPhone::new(&SECRET));
+        let err = use_existing_phone_key(
+            &plain,
+            KID,
+            phone,
+            &open_trying(&plain, &["master-pw"]),
+            &record,
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("nothing was recorded"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn using_an_existing_hardware_key_records_it_only_when_it_opens_the_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, _) = plain_vault(dir.path());
+        let secret = "3c".repeat(20);
+        let factor = ChallengeFactor::from_secret_hex(&secret).unwrap();
+        let mut vault = KeepassVault::open("master-pw", &config.path, None, None).unwrap();
+        vault.update_challenge_factor(Some(factor.clone())).unwrap();
+        let before = std::fs::read(&config.path).unwrap();
+        let key = HwKeyConfig {
+            slot: 2,
+            serial: Some(1234),
+        };
+        let recorded = std::cell::RefCell::new(Vec::new());
+        let record = |key: HwKeyConfig| {
+            recorded.borrow_mut().push(key);
+            Ok(())
+        };
+
+        let used = use_existing_hwkey(&config, &factor, key.clone(), &open_with(&config), &record)
+            .unwrap();
+        assert_eq!(used, key);
+        assert_eq!(*recorded.borrow(), [key.clone()]);
+        assert_eq!(std::fs::read(&config.path).unwrap(), before);
+
+        // Another key's answer does not open it, and is not recorded.
+        let other = ChallengeFactor::from_secret_hex(&"37".repeat(20)).unwrap();
+        let err =
+            use_existing_hwkey(&config, &other, key, &open_with(&config), &record).unwrap_err();
+        assert_eq!(recorded.borrow().len(), 1);
+        assert!(
+            err.message
+                .starts_with("Incorrect key. The vault did not open with that"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn using_a_factor_for_a_vault_that_has_one_changes_nothing() {
+        let phone = Enrolled::Phone(PhoneKeyConfig {
+            holder_kid: KID.to_string(),
+            vault_uid: None,
+            enrolled_at: 1,
+        });
+        assert_eq!(
+            phone.already_recorded("work").message,
+            "Vault 'work' already opens with a phone-held key on this computer ('passlane hwkey \
+             status' shows it). Nothing was changed."
+        );
+        let hwkey = Enrolled::Hwkey(HwKeyConfig {
+            slot: 1,
+            serial: None,
+        });
+        assert!(
+            hwkey
+                .already_recorded("work")
+                .message
+                .contains("already opens with a hardware key")
+        );
+        assert_eq!(
+            factor_recorded_statement("work", "your phone 'iPhone'"),
+            "Vault 'work' opens with your phone 'iPhone' on this computer from now on. The vault \
+             file was not changed."
         );
     }
 }

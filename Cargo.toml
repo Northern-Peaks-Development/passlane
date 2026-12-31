@@ -42,6 +42,7 @@ categories = ["command-line-utilities", "authentication"]
 # What the crate on crates.io holds: the program, its tests and its
 # documents. A leading slash is the repository root.
 include = [
+    "/build.rs",
     "/src/**",
     "/tests/**",
     "/examples/**",

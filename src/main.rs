@@ -364,6 +364,32 @@ pub fn cli() -> Command {
                         ).action(ArgAction::SetTrue))
                 )
                 .subcommand(
+                    Command::new("use")
+                        .about("Record a second factor the vault already has, set up on another computer: with --phone the key on your phone, otherwise a connected hardware key. The vault file is not changed.")
+                        .long_about(
+                            "For a vault that is registered on this computer without its second factor, so that every \
+                             open fails with 'Incorrect key'. The factor is proved by opening the vault with it once \
+                             (one approval on your phone, or a touch of the hardware key) and only then recorded; \
+                             nothing in the vault file is changed. With --phone, the phone must be paired on this \
+                             computer ('passlane approvals pair'), and the vault file must be at the same path here \
+                             as on the computer where the key was created: the phone finds the key by that path."
+                        )
+                        .arg(
+                            arg!(
+                                --phone "The key on your phone (paired on this computer) instead of a hardware key."
+                            ).action(ArgAction::SetTrue).conflicts_with_all(["slot", "serial"])
+                        )
+                        .arg(arg!(
+                            --slot <SLOT> "Challenge-response slot of the hardware key (1 or 2)."
+                        ).value_parser(["1", "2"]))
+                        .arg(arg!(
+                            --serial <SERIAL> "Serial number of the hardware key, when several are connected."
+                        ).value_parser(clap::value_parser!(u32)))
+                        .arg(arg!(
+                            --approver <LABEL> "Name of the paired phone that holds the key. Defaults to the only paired phone; with several, you are asked."
+                        ).requires("phone"))
+                )
+                .subcommand(
                     Command::new("status")
                         .about("Show the enrolled second factor (hardware key or phone-held key) and connected keys.")
                 )

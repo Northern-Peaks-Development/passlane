@@ -729,6 +729,67 @@ fn open_through_chain<T>(
         };
         unlock_with(&config, sources, key, &open)
     })
+    .map_err(|error| {
+        // The way forward, for a vault whose registry entry records no
+        // second factor (passlane#230): it needs a look at the paired
+        // phones, so it is added here, not in the injected chain.
+        if !error.message.contains(MISSING_FACTOR_MARK) {
+            return error;
+        }
+        let active = vault_registry::get_active().as_deref() == Some(config.name.as_str());
+        match recording_hint(
+            &config,
+            key,
+            crate::actions::hwkey::a_phone_is_paired(),
+            active,
+        ) {
+            Some(hint) => Error::new(&format!("{} {hint}", error.message)),
+            None => error,
+        }
+    })
+}
+
+/// What [`missing_factor_note`] says, as [`open_through_chain`] looks for it.
+const MISSING_FACTOR_MARK: &str = "may need a second factor that is not recorded";
+
+/// The way forward after [`missing_factor_note`], for a vault registered
+/// here with no second factor (passlane#230): `hwkey use` records the
+/// factor the file already has, proved by one open, and changes nothing in
+/// the file. With a phone paired here the phone is named, since that is
+/// the factor of a vault set up on another computer; with none paired, a
+/// phone-held key could not be asked anyway, so the hardware key is.
+fn recording_hint(
+    config: &VaultConfig,
+    key: ChallengeKey,
+    phone_paired: bool,
+    active: bool,
+) -> Option<String> {
+    if !matches!(key, ChallengeKey::Enrolled)
+        || config.hwkey.is_some()
+        || config.phone_key.is_some()
+    {
+        return None;
+    }
+    let command = |command: &str| {
+        if active {
+            format!("passlane {command}")
+        } else {
+            format!("passlane --vault {} {command}", config.name)
+        }
+    };
+    Some(if phone_paired {
+        format!(
+            "If the key on your phone protects it, '{}' records that with one approval; the \
+             vault file is not changed.",
+            command("hwkey use --phone")
+        )
+    } else {
+        format!(
+            "If a hardware key protects it, connect the key and run '{}'; the vault file is not \
+             changed.",
+            command("hwkey use")
+        )
+    })
 }
 
 /// Open the current vault and remember where its factors came from (see
@@ -773,6 +834,18 @@ pub(crate) fn enrolled_challenge_factor(
 /// until one opens the vault, as for any command.
 pub(crate) fn unlock_keepass(key: ChallengeKey<'_>) -> Result<Unlocked<KeepassVault>, Error> {
     open_through_chain(key, KeepassVault::open_with_challenge_factor)
+}
+
+/// The current vault opened through the unlock chain by `open`, which
+/// brings its own challenge-response factor for each master password the
+/// chain tries (`hwkey use --phone`: a fresh phone responder per attempt,
+/// so a stale stored password tried first does not use up the open).
+pub(crate) fn unlock_keepass_opening(
+    open: impl Fn(&str, &str, Option<String>) -> Result<KeepassVault, Error>,
+) -> Result<Unlocked<KeepassVault>, Error> {
+    open_through_chain(ChallengeKey::Given(None), |password, path, keyfile, _| {
+        open(password, path, keyfile)
+    })
 }
 
 pub fn copy_to_clipboard(value: &str) {
@@ -1618,6 +1691,49 @@ mod tests {
         assert!(passlane_core::vault::keepass_vault::is_key_refusal(
             &unchanged
         ));
+    }
+
+    /// passlane#230: after the note, the way forward — `hwkey use` — for a
+    /// vault registered with no second factor; the phone when one is
+    /// paired here, the hardware key otherwise.
+    #[test]
+    fn a_vault_registered_without_a_factor_is_told_how_to_record_one() {
+        let plain = config_with(false, false, false);
+        assert_eq!(
+            recording_hint(&plain, ChallengeKey::Enrolled, true, false).unwrap(),
+            "If the key on your phone protects it, 'passlane --vault work hwkey use --phone' \
+             records that with one approval; the vault file is not changed."
+        );
+        assert_eq!(
+            recording_hint(&plain, ChallengeKey::Enrolled, false, true).unwrap(),
+            "If a hardware key protects it, connect the key and run 'passlane hwkey use'; the \
+             vault file is not changed."
+        );
+        // A keyfile alone leaves a second factor possible.
+        assert!(
+            recording_hint(
+                &config_with(true, false, false),
+                ChallengeKey::Enrolled,
+                true,
+                true
+            )
+            .is_some()
+        );
+        // Not when a factor is recorded, nor for a key the command chose.
+        for (hwkey, phone) in [(true, false), (false, true)] {
+            let keyed = config_with(false, hwkey, phone);
+            assert_eq!(
+                recording_hint(&keyed, ChallengeKey::Enrolled, true, true),
+                None
+            );
+        }
+        assert_eq!(
+            recording_hint(&plain, ChallengeKey::Given(None), true, true),
+            None
+        );
+        // The mark it is added after is what the note says.
+        let note = missing_factor_note(&plain, ChallengeKey::Enrolled, &key_refusal()).unwrap();
+        assert!(note.contains(MISSING_FACTOR_MARK), "{note}");
     }
 
     #[test]
