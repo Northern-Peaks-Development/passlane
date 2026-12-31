@@ -1373,11 +1373,12 @@ mod tests {
     fn a_response_key_is_erased_at_its_deadline() {
         let shared = shared(60);
         let rid = "ab".repeat(16);
-        hold(&shared, &rid, "work", &"cd".repeat(32), now_secs() + 600);
+        let deadline = now_secs() + 600;
+        hold(&shared, &rid, "work", &"cd".repeat(32), deadline);
         // The sweep (and every dispatch) erases what is past its deadline.
-        drop_expired_response_keys(&shared, now_secs() + 599);
+        drop_expired_response_keys(&shared, deadline - 1);
         assert_eq!(shared.response_keys.lock().unwrap().len(), 1);
-        drop_expired_response_keys(&shared, now_secs() + 601);
+        drop_expired_response_keys(&shared, deadline);
         assert!(shared.response_keys.lock().unwrap().is_empty());
         assert_eq!(held(&shared, &rid), None);
 
