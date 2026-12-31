@@ -1525,6 +1525,23 @@ test("enroll page: the closing text names the steps in the terminal's order", as
   if (paste < 0 || compare < paste) throw new Error(ENROLLED_MESSAGE);
 });
 
+test("enroll page: a new passkey is named 'Passlane approval page', under a random user handle", async () => {
+  const { passkeyCreationOptions } = await import("./enroll.js");
+  const first = passkeyCreationOptions("approve.example");
+  const second = passkeyCreationOptions("approve.example");
+  eq(first.user.name, "passlane-approval-page", "user name");
+  eq(first.user.displayName, "Passlane approval page", "display name");
+  eq(first.rp.id, "approve.example", "relying party id: the page's host");
+  eq(first.rp.name, "Passlane approvals", "relying party name");
+  // The user handle is what a passkey is found by, with the credential id
+  // and the relying party: random for every passkey, as before the rename.
+  if (!(first.user.id instanceof Uint8Array) || first.user.id.length !== 16) {
+    throw new Error("user handle: 16 random bytes");
+  }
+  assertNotEqual(toHex(first.user.id), toHex(second.user.id), "two passkeys' user handles");
+  assertNotEqual(toHex(first.challenge), toHex(second.challenge), "two creation challenges");
+});
+
 function assertNotEqual(a, b, what) {
   if (a === b) throw new Error(`${what}: values must differ (${a})`);
 }
