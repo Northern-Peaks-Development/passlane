@@ -7,7 +7,7 @@ use passlane_core::challenge::ChallengeFactor;
 use passlane_core::hwkey::HwKeyConfig;
 use passlane_core::vault::keepass_vault::KeepassVault;
 
-use crate::actions::{Action, ChallengeKey, at_a_terminal, unlock_keepass};
+use crate::actions::{Action, ChallengeKey, at_a_terminal, unlock_keepass, unlock_keepass_opening};
 use crate::hwkey;
 use crate::phone_key::ResponseSource;
 use crate::phone_key::transport::LinkTransport;
@@ -431,7 +431,17 @@ impl HwKeyAction {
             &config,
             &holder_kid,
             source,
-            &|factor| unlock_keepass(ChallengeKey::Given(Some(factor))).map(|_| ()),
+            &|phone_factor| {
+                unlock_keepass_opening(|password, path, keyfile| {
+                    KeepassVault::open_with_challenge_factor(
+                        password,
+                        path,
+                        keyfile,
+                        Some(&phone_factor()?),
+                    )
+                })
+                .map(|_| ())
+            },
             &|entry| vault_registry::set_phone_key(&config.name, Some(entry)),
         )?;
         eprintln!();
@@ -1022,11 +1032,17 @@ fn not_recorded(error: Error, where_it_is: &str) -> Error {
 /// path here. `open` opens the vault with the factor (one approval);
 /// `record` writes the registry, and is called only after that open
 /// succeeded. Nothing writes the vault file.
+///
+/// `open` may try several master passwords (the unlock chain: a stored
+/// one, then the prompt); it calls the factor maker it is given once per
+/// attempt. Each attempt gets a fresh responder, and they share the one
+/// answer of the open, so the phone is asked once however many passwords
+/// are tried.
 pub(crate) fn use_existing_phone_key(
     config: &VaultConfig,
     holder_kid: &str,
     source: Arc<dyn ResponseSource>,
-    open: &dyn Fn(&ChallengeFactor) -> Result<(), Error>,
+    open: &dyn Fn(&dyn Fn() -> Result<ChallengeFactor, Error>) -> Result<(), Error>,
     record: &dyn Fn(PhoneKeyConfig) -> Result<(), Error>,
 ) -> Result<PhoneKeyConfig, Error> {
     let phone_key = crate::actions::vault::existing_phone_key(holder_kid, &config.path);
@@ -1034,7 +1050,8 @@ pub(crate) fn use_existing_phone_key(
         phone_key: Some(phone_key.clone()),
         ..config.clone()
     };
-    let factor = crate::phone_key::open_key(&candidate, source)?;
+    let source: Arc<dyn ResponseSource> = Arc::new(OneOpenAnswer::new(source));
+    let factor = || crate::phone_key::open_key(&candidate, source.clone());
     open(&factor).map_err(|e| {
         // Where the phone looks for the key is the likely cause of a
         // refusal, but says nothing to someone who cancelled.
@@ -1054,6 +1071,46 @@ pub(crate) fn use_existing_phone_key(
     })?;
     record(phone_key.clone())?;
     Ok(phone_key)
+}
+
+/// A responder that asks for the open once: the answer to an `Unlock`
+/// request is kept and given again for the same request (the same vault
+/// id and seed), as the chain tries the next master password. Only the
+/// open is kept, and only in this process, for this one command.
+struct OneOpenAnswer {
+    inner: Arc<dyn ResponseSource>,
+    held: std::sync::Mutex<Option<(crate::phone_key::PhoneRequest, crate::phone_key::Answer)>>,
+}
+
+impl OneOpenAnswer {
+    fn new(inner: Arc<dyn ResponseSource>) -> Self {
+        Self {
+            inner,
+            held: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+impl ResponseSource for OneOpenAnswer {
+    fn respond(
+        &self,
+        request: &crate::phone_key::PhoneRequest,
+    ) -> Result<crate::phone_key::Answer, crate::phone_key::ResponseError> {
+        let mut held = self
+            .held
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((asked, answer)) = held.as_ref()
+            && asked == request
+        {
+            return Ok(answer.clone());
+        }
+        let answer = self.inner.respond(request)?;
+        if request.operation == passlane_approval::message::Operation::Unlock {
+            *held = Some((request.clone(), answer.clone()));
+        }
+        Ok(answer)
+    }
 }
 
 /// Record the hardware key a vault's file already needs (`hwkey use`,
@@ -2200,6 +2257,29 @@ mod tests {
         }
     }
 
+    /// What the unlock chain does for `hwkey use --phone`: each password
+    /// in `passwords` is tried with a factor of its own, until one opens.
+    fn open_trying<'a>(
+        config: &'a VaultConfig,
+        passwords: &'a [&'a str],
+    ) -> impl Fn(&dyn Fn() -> Result<ChallengeFactor, Error>) -> Result<(), Error> + 'a {
+        move |factor| {
+            let mut last = Error::new("no password was tried");
+            for password in passwords {
+                match KeepassVault::open_with_challenge_factor(
+                    password,
+                    &config.path,
+                    None,
+                    Some(&factor()?),
+                ) {
+                    Ok(_) => return Ok(()),
+                    Err(e) => last = e,
+                }
+            }
+            Err(last)
+        }
+    }
+
     /// passlane#230: `hwkey use --phone` records the key the vault's file
     /// already has, after one approval opened it, and writes nothing to
     /// the file.
@@ -2215,7 +2295,7 @@ mod tests {
             &config,
             KID,
             holder.clone(),
-            &open_with(&config),
+            &open_trying(&config, &["master-pw"]),
             &|entry| {
                 recorded.borrow_mut().push(entry);
                 Ok(())
@@ -2253,6 +2333,40 @@ mod tests {
         assert!(open_with(&config)(&key).is_ok());
     }
 
+    /// A stale stored password tried first does not use up the open: the
+    /// typed one after it opens the vault with the same one approval.
+    #[test]
+    fn a_wrong_password_tried_first_costs_no_second_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, holder) = enrolled_elsewhere(dir.path());
+        let mark = holder.phone.mark();
+        let recorded = std::cell::RefCell::new(0);
+
+        use_existing_phone_key(
+            &config,
+            KID,
+            holder.clone(),
+            &open_trying(&config, &["stale-pw", "master-pw"]),
+            &|_| {
+                *recorded.borrow_mut() += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(*recorded.borrow(), 1);
+        assert_eq!(
+            holder
+                .phone
+                .asked_since(mark)
+                .iter()
+                .map(|r| r.operation.clone())
+                .collect::<Vec<_>>(),
+            [Operation::Unlock],
+            "one approval for both passwords"
+        );
+    }
+
     #[test]
     fn a_phone_key_that_does_not_open_the_vault_is_not_recorded() {
         let dir = tempfile::tempdir().unwrap();
@@ -2267,8 +2381,14 @@ mod tests {
             ..config.clone()
         };
         std::fs::copy(&config.path, &moved.path).unwrap();
-        let err = use_existing_phone_key(&moved, KID, holder.clone(), &open_with(&moved), &record)
-            .unwrap_err();
+        let err = use_existing_phone_key(
+            &moved,
+            KID,
+            holder.clone(),
+            &open_trying(&moved, &["master-pw"]),
+            &record,
+        )
+        .unwrap_err();
         assert!(
             err.message.contains("this app holds no key for vault"),
             "{}",
@@ -2288,8 +2408,14 @@ mod tests {
         let plain_dir = tempfile::tempdir().unwrap();
         let (plain, _) = plain_vault(plain_dir.path());
         let phone = Arc::new(MockPhone::new(&SECRET));
-        let err =
-            use_existing_phone_key(&plain, KID, phone, &open_with(&plain), &record).unwrap_err();
+        let err = use_existing_phone_key(
+            &plain,
+            KID,
+            phone,
+            &open_trying(&plain, &["master-pw"]),
+            &record,
+        )
+        .unwrap_err();
         assert!(
             err.message.contains("nothing was recorded"),
             "{}",

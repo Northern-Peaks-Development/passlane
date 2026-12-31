@@ -836,6 +836,18 @@ pub(crate) fn unlock_keepass(key: ChallengeKey<'_>) -> Result<Unlocked<KeepassVa
     open_through_chain(key, KeepassVault::open_with_challenge_factor)
 }
 
+/// The current vault opened through the unlock chain by `open`, which
+/// brings its own challenge-response factor for each master password the
+/// chain tries (`hwkey use --phone`: a fresh phone responder per attempt,
+/// so a stale stored password tried first does not use up the open).
+pub(crate) fn unlock_keepass_opening(
+    open: impl Fn(&str, &str, Option<String>) -> Result<KeepassVault, Error>,
+) -> Result<Unlocked<KeepassVault>, Error> {
+    open_through_chain(ChallengeKey::Given(None), |password, path, keyfile, _| {
+        open(password, path, keyfile)
+    })
+}
+
 pub fn copy_to_clipboard(value: &str) {
     if let Err(e) = Clipboard::new().and_then(|mut ctx| ctx.set_text(value)) {
         eprintln!("Failed to copy to clipboard: {}", e);
