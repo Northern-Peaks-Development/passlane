@@ -1165,8 +1165,9 @@ and once it is answered:
 > Name for this phone: iPhone 2
 This computer: ada on Ada’s MacBook Pro (key id 2383a4c0)
 The app lists this computer under that name, with the same key id.
-Your phone 'iPhone 2' (key id 7c886a02) is paired. Requests to reveal an entry go to it from now on.
-'passlane approvals list' shows the paired phones.
+Your phone 'iPhone 2' (key id 7c886a02) is paired. It can hold the key of a vault ('passlane hwkey add
+--phone'), and requests to reveal an entry go to it from now on. 'passlane approvals list' shows the
+paired phones.
 ```
 
 The two `This computer` lines end every pairing, also the one inside `vault add`, `init`,

@@ -147,7 +147,8 @@ impl ApprovalsAction {
         let pin = pair_approver(page_explicit, label)?;
         let enc_kid = pin.enc_kid().map_err(|e| Error::new(&e.to_string()))?;
         Ok(format!(
-            "Your phone '{}' (key id {}) is paired. Requests to reveal an entry go to it from now \
+            "Your phone '{}' (key id {}) is paired. It can hold the key of a vault \
+             ('passlane hwkey add --phone'), and requests to reveal an entry go to it from now \
              on. 'passlane approvals list' shows the paired phones.",
             pin.label,
             approvals::computer::short_key_id(&enc_kid),
