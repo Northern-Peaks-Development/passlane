@@ -1136,7 +1136,7 @@ the agent runs, or run it in an interactive terminal.
 Every iPhone reports the name 'iPhone', so the second one needs a name of its own (#142). The
 question comes after the mutual code is confirmed and before anything is stored; `iPhone 2` is
 already typed in, to accept or edit. `--label <NAME>` gives the name up front, here and in
-`vault add`, `init` and `hwkey add --phone`.
+`vault add`, `init`, `hwkey add --phone` and `hwkey use --phone`.
 
 Before:
 
@@ -1169,8 +1169,8 @@ Pinned approver 'iPhone 2' (7c886a02). Approval requests will now be sealed to i
 approvals list' to see the pin.
 ```
 
-The two `This computer` lines end every pairing, also the one inside `vault add`, `init` and
-`hwkey add --phone` (#162). The name is `<user> on <host>`, or the one given with `--name <NAME>` or
+The two `This computer` lines end every pairing, also the one inside `vault add`, `init`,
+`hwkey add --phone` and `hwkey use --phone` (#162). The name is `<user> on <host>`, or the one given with `--name <NAME>` or
 `PASSLANE_COMPUTER_NAME`; the key id is the 8 characters the app shows beside the computer in its
 list. `approvals list` ends with the first of the two lines:
 
@@ -1193,8 +1193,9 @@ Phone 'iPhone 2' renamed to 'Work phone'.
 
 A vault whose key was created from another computer, registered here without it (#230). The
 failed open keeps its note and adds the way forward in one sentence, naming the phone when one is
-paired here (with none, `If a hardware key protects it, connect the key and run 'passlane hwkey
-use'; …`).
+paired here (with none, `If a key on your phone protects it, run 'passlane hwkey use --phone', which
+pairs the phone first; if a hardware key does, connect it and run 'passlane hwkey use'. The vault file
+is not changed.`, since #232).
 
 Before:
 
@@ -1220,7 +1221,7 @@ your phone protects it, 'passlane hwkey use --phone' records that with one appro
 is not changed.
 ```
 
-`hwkey use --phone` says nothing before the password prompt (with several phones paired it asks
+With one phone paired, `hwkey use --phone` says nothing before the password prompt (with several it asks
 `Which phone?` first); the approval block is the open's, and the phone asks there, once, whether
 this computer may use the key. The result is one line:
 
@@ -1240,6 +1241,59 @@ Received 630 characters.
 
 Vault 'work' opens with your phone 'iPhone' on this computer from now on. The vault file was not
 changed.
+```
+
+With no phone paired, `hwkey use --phone` pairs first, before the password prompt (#232), and takes
+`--label`, `--name` and `--page` for it like `hwkey add --phone`. The line before the pairing says which
+phone to take, since the key exists already; the rest is as above:
+
+```
+$ passlane hwkey use --phone
+No phone is paired yet, so pair first: pair the phone that holds the key of this vault.
+Pair with the passlane app — scan this code there:
+...
+> Mutual confirmation code: 539695-897997 — does the app show the same code? Yes
+This computer: ada on Ada’s MacBook Pro (key id 2383a4c0)
+The app lists this computer under that name, with the same key id.
+> Master password of vault 'work': ********
+...
+```
+
+`vault add` (`Existing`, `Phone`) with no phone paired says what to do and asks the question again.
+Before:
+
+```
+No phone is paired on this machine, so the phone that holds this vault's key cannot be asked to verify
+it. The phone answers only the CLI it was paired with. If the vault's file has the same path here as on
+the machine where it was enrolled, [... how to bring the approval state over ...]
+```
+
+After:
+
+```
+No phone is paired on this computer, so the phone that holds the key of this vault cannot be asked.
+Pair that phone with 'passlane approvals pair', then add the vault again. Your phone finds the key of a
+vault by where its file is: the file must be at the same path here (/Users/ada/Sync/work.kdbx) as on
+the computer where the key was created.
+That second factor cannot be used now. Choose again.
+```
+
+and when the vault does not open with the phone's answer, before:
+
+```
+The vault did not open with the given password and the phone-held key: The approval was denied: …
+Nothing was registered. If the vault was enrolled on another machine, the approver pinned here must be
+the one that holds its key, and the vault file must be at the same location it was enrolled under — the
+phone otherwise does not recognize this vault.
+```
+
+After (the sentence about the path is left out when the approval was cancelled):
+
+```
+The approval was denied: …. The vault did not open with this master password and the key on your phone,
+so it was not added, and the vault file was not changed. Your phone finds the key of a vault by where
+its file is: the file must be at the same path here (/Users/ada/Sync/work.kdbx) as on the computer
+where the key was created.
 ```
 
 ## 11. Implementation issues

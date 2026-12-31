@@ -377,8 +377,9 @@ pub(crate) trait SetupEnv {
     /// The phone that will hold a new vault's key, paired now if none
     /// is. An error means the phone cannot be used.
     fn phone_for_new_vault(&self, vault_name: &str) -> Result<SetupPhone, Error>;
-    /// The paired phone that holds an existing vault's key.
-    fn phone_of_existing_vault(&self) -> Result<SetupPhone, Error>;
+    /// The paired phone that holds the key of the existing vault at
+    /// `path`.
+    fn phone_of_existing_vault(&self, path: &str) -> Result<SetupPhone, Error>;
     /// The connected hardware key and the slot to use.
     fn hardware_key(&self, vault: &str) -> Result<(ChallengeFactor, HwKeyConfig), Error>;
 
@@ -463,10 +464,10 @@ impl SetupEnv for TerminalSetup {
         })
     }
 
-    fn phone_of_existing_vault(&self) -> Result<SetupPhone, Error> {
+    fn phone_of_existing_vault(&self, path: &str) -> Result<SetupPhone, Error> {
         let peers = crate::approvals::load_peers_pinned(&crate::approvals::state_dir())
             .map_err(|e| Error::new(&e))?;
-        let holder = crate::actions::hwkey::choose_registered_holder(peers)?;
+        let holder = crate::actions::hwkey::choose_registered_holder(peers, path)?;
         let holder_kid = holder_kid(&holder)?;
         Ok(SetupPhone {
             label: holder.label.clone(),
@@ -658,7 +659,7 @@ pub(crate) fn run_setup(
                 // so later unlocks ask the phone instead of failing with
                 // a wrong-password error.
                 SecondFactor::Phone => {
-                    let phone = match env.phone_of_existing_vault() {
+                    let phone = match env.phone_of_existing_vault(&path) {
                         Ok(phone) => phone,
                         Err(e) => {
                             env.note(&e.message);
@@ -1243,7 +1244,7 @@ pub(crate) fn existing_phone_key(holder_kid: &str, path: &str) -> PhoneKeyConfig
 /// another machine (passlane#85): the phone twin of the hardware-key
 /// question's verify step. The vault's holder-side identity is derived
 /// from `holder_kid` and the vault's path, so the holder — `source`'s
-/// other end, the approver the vault was enrolled under — recognizes
+/// other end, the phone the key was created on — recognizes
 /// the vault and answers the approval its own challenge needs. Only a
 /// vault that opens with the password and that approval returns the
 /// factor to record; anything else is an error that registers nothing,
@@ -1276,11 +1277,10 @@ pub(crate) fn register_phone_protected_vault(
     ) {
         Ok(_) => Ok(phone_key),
         Err(e) => Err(Error::new(&format!(
-            "The vault did not open with the given password and the phone-held key: {}. Nothing \
-             was registered. If the vault was enrolled on another machine, the approver pinned \
-             here must be the one that holds its key, and the vault file must be at the same \
-             location it was enrolled under — the phone otherwise does not recognize this vault.",
-            e.message
+            "{}. The vault did not open with this master password and the key on your phone, so \
+             it was not added, and the vault file was not changed.{}",
+            e.message.trim_end_matches('.'),
+            crate::actions::hwkey::path_hint_after(&e, path)
         ))),
     }
 }
@@ -1589,12 +1589,14 @@ mod tests {
         );
         assert!(err.message.contains("did not open"), "{}", err.message);
         assert!(
-            err.message.contains("Nothing was registered"),
+            err.message
+                .contains("it was not added, and the vault file was not changed"),
             "{}",
             err.message
         );
         assert!(
-            err.message.contains("same location it was enrolled under"),
+            err.message
+                .contains("Your phone finds the key of a vault by where its file is"),
             "{}",
             err.message
         );
@@ -1613,11 +1615,14 @@ mod tests {
         let other = Arc::new(MockPhone::new(&[0x37; 20]));
         let err = register_phone_protected_vault("work", path_str, None, "master-pw", KID, other)
             .unwrap_err();
-        assert!(
-            err.message
-                .contains("did not open with the given password and the phone-held key"),
-            "{}",
-            err.message
+        assert_eq!(
+            err.message,
+            format!(
+                "Incorrect key. The vault did not open with this master password and the key on \
+                 your phone, so it was not added, and the vault file was not changed. Your phone \
+                 finds the key of a vault by where its file is: the file must be at the same \
+                 path here ({path_str}) as on the computer where the key was created."
+            )
         );
         // The vault still needs the right phone.
         assert!(KeepassVault::open("master-pw", path_str, None, None).is_err());
@@ -1973,7 +1978,8 @@ mod tests {
             self.logged(&format!("phone for {vault_name}"));
             self.phones.borrow_mut().pop_front().expect("a phone")
         }
-        fn phone_of_existing_vault(&self) -> Result<SetupPhone, Error> {
+        fn phone_of_existing_vault(&self, path: &str) -> Result<SetupPhone, Error> {
+            assert_eq!(path, self.location);
             self.logged("phone of the vault");
             self.phones.borrow_mut().pop_front().expect("a phone")
         }
@@ -2324,7 +2330,7 @@ mod tests {
             true,
             &[SecondFactor::Phone, SecondFactor::Phone],
         )
-        .with_phone(Err(Error::new("No approver is pinned on this machine")))
+        .with_phone(Err(Error::new("No phone is paired on this computer")))
         .with_phone(Ok(setup_phone(&phone)));
         phone_enrolled_vault(&env.location, "enrolled-elsewhere", &phone);
 
@@ -2335,7 +2341,7 @@ mod tests {
             [
                 "second factor this vault opens with",
                 "phone of the vault",
-                "note No approver is pinned on this machine",
+                "note No phone is paired on this computer",
                 &format!("note {EXISTING_FACTOR_AGAIN}"),
                 "second factor this vault opens with",
                 "phone of the vault",
@@ -2498,8 +2504,8 @@ mod tests {
             fn phone_for_new_vault(&self, vault_name: &str) -> Result<SetupPhone, Error> {
                 self.0.phone_for_new_vault(vault_name)
             }
-            fn phone_of_existing_vault(&self) -> Result<SetupPhone, Error> {
-                self.0.phone_of_existing_vault()
+            fn phone_of_existing_vault(&self, path: &str) -> Result<SetupPhone, Error> {
+                self.0.phone_of_existing_vault(path)
             }
             fn hardware_key(&self, vault: &str) -> Result<(ChallengeFactor, HwKeyConfig), Error> {
                 self.0.hardware_key(vault)
@@ -2634,8 +2640,8 @@ mod tests {
         fn phone_for_new_vault(&self, vault_name: &str) -> Result<SetupPhone, Error> {
             self.env.phone_for_new_vault(vault_name)
         }
-        fn phone_of_existing_vault(&self) -> Result<SetupPhone, Error> {
-            self.env.phone_of_existing_vault()
+        fn phone_of_existing_vault(&self, path: &str) -> Result<SetupPhone, Error> {
+            self.env.phone_of_existing_vault(path)
         }
         fn hardware_key(&self, vault: &str) -> Result<(ChallengeFactor, HwKeyConfig), Error> {
             // The sync client lands its file while the key is looked up.
@@ -3188,7 +3194,8 @@ mod tests {
             err.message
         );
         assert!(
-            err.message.contains("same location it was enrolled under"),
+            err.message
+                .contains("Your phone finds the key of a vault by where its file is"),
             "{}",
             err.message
         );

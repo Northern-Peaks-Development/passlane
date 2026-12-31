@@ -370,13 +370,14 @@ pub fn cli() -> Command {
                             "For a vault that is registered on this computer without its second factor, so that every \
                              open fails with 'Incorrect key'. The factor is proved by opening the vault with it once \
                              (one approval on your phone, or a touch of the hardware key) and only then recorded; \
-                             nothing in the vault file is changed. With --phone, the phone must be paired on this \
-                             computer ('passlane approvals pair'), and the vault file must be at the same path here \
-                             as on the computer where the key was created: the phone finds the key by that path."
+                             nothing in the vault file is changed. With --phone, this command pairs the \
+                             phone first when none is paired on this computer, and the vault file must be at the \
+                             same path here as on the computer where the key was created: the phone finds the key by \
+                             that path."
                         )
                         .arg(
                             arg!(
-                                --phone "The key on your phone (paired on this computer) instead of a hardware key."
+                                --phone "The key on your phone instead of a hardware key: the paired phone, or when none is paired the phone this command pairs first."
                             ).action(ArgAction::SetTrue).conflicts_with_all(["slot", "serial"])
                         )
                         .arg(arg!(
@@ -386,8 +387,21 @@ pub fn cli() -> Command {
                             --serial <SERIAL> "Serial number of the hardware key, when several are connected."
                         ).value_parser(clap::value_parser!(u32)))
                         .arg(arg!(
+                            --page <URL> "Approval page base URL — the domain the pairing link for the app rides on, used when --phone has to pair the device first. Defaults to $PASSLANE_APPROVAL_PAGE, then https://approve.northernpeaks.dev."
+                        ).conflicts_with_all(["slot", "serial"]).requires("phone"))
+                        .arg(arg!(
                             --approver <LABEL> "Name of the paired phone that holds the key. Defaults to the only paired phone; with several, you are asked."
-                        ).requires("phone"))
+                        ).conflicts_with_all(["slot", "serial"]).requires("phone"))
+                        .arg(
+                            phone_label_arg()
+                                .conflicts_with_all(["slot", "serial", "approver"])
+                                .requires("phone"),
+                        )
+                        .arg(
+                            computer_name_arg()
+                                .conflicts_with_all(["slot", "serial", "approver"])
+                                .requires("phone"),
+                        )
                 )
                 .subcommand(
                     Command::new("status")
@@ -738,6 +752,14 @@ mod tests {
                 "passlane",
                 "hwkey",
                 "add",
+                "--phone",
+                "--name",
+                "Study iMac",
+            ],
+            &[
+                "passlane",
+                "hwkey",
+                "use",
                 "--phone",
                 "--name",
                 "Study iMac",
