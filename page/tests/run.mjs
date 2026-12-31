@@ -269,6 +269,37 @@ if (process.argv.includes("--write-fixture")) {
     }
   });
 
+  // The page and the command line name a thing the same way: the wording
+  // table of docs/design/phone-first-cli-flows.md, section 2.
+  const oldWords = /\b(approvers?|blobs?|pinned|requester|CLI)\b/i;
+  pureTest("the pages' texts use the words the command line uses", () => {
+    for (const name of pages.filter((name) => name !== "test.html")) {
+      const text = readFileSync(join(page, name), "utf8").replace(/<[^>]*>/g, " ");
+      assertEq(oldWords.exec(text)?.[0], undefined, `${name}: an old word`);
+    }
+  });
+  pureTest("the scripts' messages use the words the command line uses", () => {
+    // The name a new passkey is stored under in the browser or phone:
+    // stored data, not a text of the page.
+    const stored = ['"Passlane approver"'];
+    for (const name of ["approve.js", "enroll.js", "handoff.js", "lib.js", "retired-keys.js"]) {
+      const code = readFileSync(join(page, "js", name), "utf8")
+        .replace(/\/\*[\s\S]*?\*\//g, "")
+        .replace(/(^|\s)\/\/.*$/gm, "");
+      // A message is a string with a space in it; what a template puts
+      // into its ${…} is code.
+      const messages = [...code.matchAll(/"(?:[^"\\\n]|\\.)*"|`(?:[^`\\]|\\.)*`/g)]
+        .map(([literal]) => literal.replace(/\$\{[^}]*\}/g, "…"))
+        .filter((literal) => literal.includes(" ") && !stored.includes(literal));
+      if (["approve.js", "enroll.js", "lib.js"].includes(name)) {
+        assertEq(messages.length > 3, true, `${name}: its messages are found`);
+      }
+      for (const message of messages) {
+        assertEq(oldWords.exec(message)?.[0], undefined, `${name}: an old word in ${message}`);
+      }
+    }
+  });
+
   // A pairing link opened in a browser gets a fixed text. The page has
   // no script at all, and says so to the browser as well.
   pureTest("pair.html is a fixed page: no script, and a policy that allows none", () => {

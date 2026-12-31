@@ -41,6 +41,17 @@ const $ = (id) => document.getElementById(id);
 export const MAX_CLOCK_SKEW_SECS = 120;
 
 /**
+ * When a request expires, in the words the terminal uses:
+ * `expires HH:MM (N min)`, in local time, the minutes rounded up.
+ */
+export function expiryText(exp, now) {
+  const at = new Date(exp * 1000);
+  const two = (n) => String(n).padStart(2, "0");
+  const minutes = Math.ceil(Math.max(0, exp - now) / 60);
+  return `expires ${two(at.getHours())}:${two(at.getMinutes())} (${minutes} min)`;
+}
+
+/**
  * The decision window of a request as this device's clock sees it
  * (SPEC §4, passlane#73): the CLI honors an answer whose authenticated
  * `ts` falls inside the request's skew-extended window — inclusively on
@@ -59,7 +70,7 @@ export function decisionWindow(header, now) {
   const secondsLeft = decidable ? Math.max(0, to - now) : 0;
   const label = decidable
     ? now < header.exp
-      ? `expires in ${Math.max(0, header.exp - now)}s (link transport — no proximity signal)`
+      ? `${expiryText(header.exp, now)} — link transport, no proximity signal`
       : `past expiry — an answer made now still counts within clock skew (${secondsLeft}s left); the terminal accepts it late`
     : "EXPIRED — re-run the command to emit a fresh request";
   return { decidable, secondsLeft, label };
@@ -86,7 +97,7 @@ export function redemptionDeadline(header) {
  */
 export async function verifySenderSignature(envelope, cliSigPubSec1) {
   if (envelope.sigKind !== 1) {
-    throw new Error(`unexpected signature kind ${envelope.sigKind}; CLI requests are ECDSA-signed`);
+    throw new Error(`unexpected signature kind ${envelope.sigKind}; a computer signs its requests with ECDSA`);
   }
   const key = await crypto.subtle.importKey(
     "raw",
@@ -102,7 +113,7 @@ export async function verifySenderSignature(envelope, cliSigPubSec1) {
     envelope.transcript,
   );
   if (!ok) {
-    throw new Error("the request is not signed by the CLI key enrolled on this device");
+    throw new Error("the request is not signed by the computer this page is enrolled with");
   }
 }
 
@@ -376,8 +387,8 @@ async function main() {
   const expectedSkid = await kid("enc", record.cliPublicSec1);
   if (envelope.header.skid !== expectedSkid) {
     $("status").textContent =
-      `Refused: the request claims sender '${envelope.header.skid}' but the enrolled ` +
-      `CLI is '${expectedSkid}'.`;
+      `Refused: the request says it comes from the computer with key id '${envelope.header.skid}', ` +
+      `but this page is enrolled with the computer with key id '${expectedSkid}'.`;
     return;
   }
 
@@ -504,8 +515,8 @@ async function main() {
       });
       $("status").textContent =
         decision === "allow"
-          ? "Approved. Paste the response into the terminal (Universal Clipboard or copy) and re-run the command."
-          : "Denied. Paste the response into the terminal to record the refusal.";
+          ? "Approved. Paste the approval response into the terminal (Universal Clipboard or copy) and re-run the command."
+          : "Denied. Paste the approval response into the terminal to record the refusal.";
     } catch (e) {
       $("status").textContent = `Could not answer: ${e.message}`;
       $("approve").disabled = false;

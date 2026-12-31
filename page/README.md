@@ -1,6 +1,6 @@
 # The passlane approval page (Phase 0)
 
-The static approver of the passlane [approval protocol] (passlane#51;
+The static approval page of the passlane [approval protocol] (passlane#51;
 protocol SPEC §6, "Phase 0 bootstrap"). **It approves reveals**: an agent
 or a script asks to read one field of an `ask` entry, and a person
 approves or denies it here with a passkey. The answer is a decision and
@@ -36,9 +36,9 @@ signs the enrollment challenge (a labelled SHA-256 over the enrollment
 nonce, the ECDH public key and both CLI keys, SPEC §6) via a follow-up `credentials.get()` assertion (the CLI recomputes the challenge
 from its own identity — a swapped enrollment link fails there), and both
 devices then display a twelve-digit **confirmation code** derived from
-the enrollment nonce and both parties' keys (SPEC §5's human check); the CLI pins the keys only
+the enrollment nonce and both parties' keys (SPEC §5's human check); the CLI stores the keys only
 after you confirm the codes match, so a substituted link or a raced-in
-blob cannot become your approver. From then on approval
+response cannot take the page's place. From then on approval
 requests arrive HPKE-sealed to the ECDH key, and every answer leaves
 signed by the passkey (signature kind 2: the assertion covers the exact
 envelope bytes, SPEC §3) and sealed to the **one-time response key** its
@@ -57,7 +57,7 @@ runs the exact same files.
 | Path                | Purpose                                                            |
 | ------------------- | ------------------------------------------------------------------ |
 | `/enroll.html#…`    | One-time enrollment (`passlane approvals enroll` prints the link). Fragment: `n=<nonce hex>&c=<CLI encryption public key hex>&s=<CLI verifying public key hex>`. |
-| `/approve.html#…`   | An approval request envelope (base64url in the fragment). Show, verify the CLI's signature, decide, paste the reply back into the terminal. Only a reveal is shown as something to decide; a request for a vault's key gets the fixed message above. Each produced response is labeled with the request it answers (purpose + short request id) and visibly expires when that request lapses — a stale blob is refused by the CLI, so the page stops offering it as current. |
+| `/approve.html#…`   | An approval request envelope (base64url in the fragment). Show, verify the CLI's signature, decide, paste the approval response back into the terminal. Only a reveal is shown as something to decide; a request for a vault's key gets the fixed message above. Each produced response is labeled with the request it answers (purpose + short request id) and visibly expires when that request lapses — a stale response is refused by the CLI, so the page stops offering it as current. |
 | `/pair.html#…`      | The iOS app's pairing entry (`passlane approvals pair` shows it as a QR code, and prints the link with `--link` or `--no-qr`). Fragment: `s=<pairing secret hex>&e=<pairing request envelope>`. The path is the app's, which iOS routes there through the domain's `apple-app-site-association`. A browser that opens the link all the same (the app is not installed yet, the link was pasted into the address bar) gets a fixed page that says to open it in the Passlane app. That page has **no script**, and never gets one: the pairing secret in the fragment is for the app alone (SPEC §8). |
 | `/test.html`        | In-browser self-test of the protocol layer against pinned vectors. |
 | `/`                 | Landing page for people who paste the domain. Like the enrollment and the approval page, it deletes vault keys the browser still stores and shows the notice about them. (The self-test page does not.) |
@@ -127,7 +127,7 @@ either domain; only `approve.northernpeaks.dev` is in the app's
 entitlement, so only there does it route links. Apple's CDN caches it,
 so a change reaches devices with a delay.
 
-## Getting the blob back to the terminal
+## Getting the response back to the terminal
 
 Both ceremonies end with text that must reach the waiting computer, and
 on iOS Safari a bare `navigator.clipboard.writeText` is not enough: it
@@ -190,7 +190,7 @@ mock) into `tests/fixtures/page-response-v2.json` — sealed, as every
 response is, to the one-time response key its request carried — and
 drives the real `runEnrollment` ceremony into `tests/fixtures/page-enrollment-v2.json`;
 the CLI's Rust tests then open the response envelope and verify the
-enrollment blob with passlane-approval — the JS↔Rust legs of the
+enrollment response with passlane-approval — the JS↔Rust legs of the
 end-to-end proof. `test.html` runs the same suite inside a browser
 (the ceremony test included, via deterministic seams), and one test
 more that only a browser can run: a fragment put into the page's own
@@ -214,8 +214,10 @@ the real pages either, so it fails. The browser gets a profile directory
 of its own, which is deleted afterwards.
 
 The node run also checks the pages themselves: that none carries a
-script or a style of its own, that `pair.html` has no script at all, and
-that `headers.json` allows no source but the site.
+script or a style of its own, that `pair.html` has no script at all,
+that `headers.json` allows no source but the site, and that the texts use
+the words of the command line (the wording table in
+`docs/design/phone-first-cli-flows.md`).
 
 What only a real device can cover: the passkey prompts themselves. The
 mocked-assertion paths are identical to the real ones up to

@@ -13,7 +13,7 @@
 //      of the nonce, the ECDH public key and both CLI keys) — the
 //      passkey's signature over it is what vouches that the passkey
 //      owner binds this exact ECDH key;
-//   4. show the enrollment blob to paste back into the terminal.
+//   4. show the enrollment response to paste back into the terminal.
 //
 // The CLI verifies the assertion and pins enc_pub/sig_pub + the WebAuthn
 // RP data; the page stores the ECDH key + credential id keyed by its own
@@ -93,7 +93,7 @@ export function parseEnrollFragment(hash) {
   const s = params.get("s");
   if (!n || !c || !s) {
     throw new Error(
-      "the link is incomplete: it needs the nonce (n=…), the CLI encryption key (c=…) and the CLI verifying key (s=…). " +
+      "the link is incomplete: it needs the nonce (n=…), the computer's encryption key (c=…) and the computer's verifying key (s=…). " +
         "Open the page through the link passlane printed; after a reload, open the link again",
     );
   }
@@ -101,11 +101,11 @@ export function parseEnrollFragment(hash) {
   if (nonce.length !== 16) throw new Error("the enrollment nonce must be 16 bytes of hex");
   const cliPublic = fromHex(c);
   if (cliPublic.length !== 65 || cliPublic[0] !== 0x04) {
-    throw new Error("the CLI public key must be a 65-byte uncompressed P-256 point (hex)");
+    throw new Error("the computer's encryption key must be a 65-byte uncompressed P-256 point (hex)");
   }
   const cliSig = fromHex(s);
   if (cliSig.length !== 65 || cliSig[0] !== 0x04) {
-    throw new Error("the CLI verifying key must be a 65-byte uncompressed P-256 point (hex)");
+    throw new Error("the computer's verifying key must be a 65-byte uncompressed P-256 point (hex)");
   }
   return { nonce, cliPublicSec1: cliPublic, cliSigPubSec1: cliSig };
 }
@@ -214,6 +214,14 @@ async function assertWithPasskey(credentialId, challenge) {
 
 // -- page wiring --------------------------------------------------------------
 
+/**
+ * What the page says once its part is done, in the order the terminal
+ * asks: the paste first, then the comparison of the codes.
+ */
+export const ENROLLED_MESSAGE =
+  "Done on this side. Paste the enrollment response into the terminal. It then shows a " +
+  "confirmation code: confirm there only if it is the same as the one below.";
+
 function requireSecureContext() {
   if (!window.isSecureContext || !location.hostname) {
     throw new Error(
@@ -260,8 +268,7 @@ async function main() {
         $("blob")?.select?.();
         $("code").textContent = confirmationCode;
         $("code-wrap").hidden = false;
-        $("status").textContent =
-          "Done on this side. Compare the confirmation code with the one the terminal shows; if they match, confirm there and paste the blob.";
+        $("status").textContent = ENROLLED_MESSAGE;
       } catch (e) {
         $("status").textContent = `Enrollment failed: ${e.message}`;
         $("start").disabled = false;
