@@ -578,9 +578,9 @@ and the pairing codes do not cover the name.
   (`iPhone 2`) filled in. An empty answer cancels, and the phone that is
   already paired stays as it is either way.
 - **`--label <NAME>`** chooses the name up front, for `approvals pair`
-  and for the pairing inside `hwkey add --phone`, `vault add` and
-  `init`. Those three pair only when nothing is paired yet; otherwise
-  they say that the label was not used.
+  and for the pairing inside `hwkey add --phone`, `hwkey use --phone`,
+  `vault add` and `init`. Those four pair only when nothing is paired
+  yet; otherwise they say that the label was not used.
 - **`passlane approvals rename <OLD> <NEW>`** renames a paired phone (or
   the approval page). A phone's keys stay, so the vaults whose key it
   holds keep working.
@@ -602,7 +602,7 @@ paired, and the first 8 characters of the computer's key id.
   names. An approval request names the asking computer in the same way.
 - **`--name <NAME>`** sets the whole name for the phone a command pairs:
   `approvals pair`, and the pairing inside `hwkey add --phone`,
-  `vault add` and `init`. **`PASSLANE_COMPUTER_NAME`** sets it for every
+  `hwkey use --phone`, `vault add` and `init`. **`PASSLANE_COMPUTER_NAME`** sets it for every
   command of a shell, pairing and approval requests alike; the option
   comes first, and an empty value counts as not set. A name is one line
   of at most 64 characters.
@@ -778,27 +778,36 @@ on this system: the password is not stored`.
 
 Adding an **existing** phone-protected vault (created on another
 machine) asks which second factor it opens with (`None` first there),
-and `Phone` records the factor: the pinned holder is asked for the approval the
-vault's own challenge needs, and only a vault that opens with the
-password and that approval is registered — so unlocks route through
+and `Phone` records the factor: the paired phone is asked for the
+approval the vault's own challenge needs, and only a vault that opens
+with the password and that approval is added — so unlocks route through
 the approval flow instead of failing with a misleading wrong-password
 error. The holder-side vault id is derived from the holder and the
 vault's path — the directory resolved, the spoken file name kept — so
 equivalent spellings (`./vault.kdbx`, a symlinked directory) derive the
-same id; the same phone, a different path, is an honest refusal. With
-nothing
-pinned here, the question is asked again after a message that explains
-that the phone answers only the CLI it was paired with: register the vault on the machine where it was
-enrolled, bring that machine's approval state over (`approval_peers.json`
-**and** the approval identity — this CLI's private keys, which
-are in the keychain where there is one: [take them out into `approval_identity.json`
-first](agent-approvals.md#the-ask-flow), move the file securely and
-never over an existing identity), or
-strip the factor there with the recovery sheet and enroll a key here
-afresh. Pairing the same phone here is enough only when the vault's file
-has the same path as on the machine where it was enrolled: the phone finds
-the key by an id made from that path. The next section is that case from
-start to end.
+same id; the same phone, a different path, is an honest refusal:
+
+```
+The approval was denied: …. The vault did not open with this master password and
+the key on your phone, so it was not added, and the vault file was not changed.
+Your phone finds the key of a vault by where its file is: the file must be at the
+same path here (/Users/me/Sync/work.kdbx) as on the computer where the key was
+created.
+```
+
+With no phone paired here, a message says to pair the phone that holds
+the key and names the same condition, and the question is asked again:
+
+```
+No phone is paired on this computer, so the phone that holds the key of this
+vault cannot be asked. Pair that phone with 'passlane approvals pair', then add
+the vault again. Your phone finds the key of a vault by where its file is: …
+```
+
+When the file cannot be at the same path, the key is taken off the vault
+where it was created (`passlane hwkey remove`, or `--secret` with the
+recovery sheet) and a new one is created for the new path. The next
+section is the second computer from start to end.
 
 ## On a second computer (passlane#230)
 
@@ -809,7 +818,8 @@ the recovery sheet stays the one from the enrollment. Three things must
 hold:
 
 - **The same phone is paired on both computers.** Each computer pairs it
-  on its own (`passlane approvals pair`); a pairing is between one
+  on its own (`passlane approvals pair`, or `hwkey use --phone`, which
+  pairs first when no phone is paired); a pairing is between one
   computer and one phone.
 - **The vault file has the same path on both computers.** The phone keeps
   the key under an id made from the phone and the file's path (its
@@ -835,7 +845,7 @@ two ways:
   added.
 - **Already registered there without the phone** (it was added before the
   key existed): every open ends with `Incorrect key. The password may
-  still be right: …`, and the message ends with the way forward when a
+  still be right: …`, and the message ends with the way forward. When a
   phone is paired on the computer:
 
   ```
@@ -846,11 +856,32 @@ two ways:
   `passlane hwkey use --phone` opens the vault once with the key on the
   paired phone (the master password, then one approval) and only then
   records the phone in the registry. `--approver <name>` picks the phone
-  when several are paired. `passlane vault remove <name>` followed by
+  when several are paired. With no phone paired on the computer, it pairs
+  first (passlane#232), so the second computer needs this one command:
+
+  ```
+  $ passlane hwkey use --phone
+  No phone is paired yet, so pair first: pair the phone that holds the key of
+  this vault.
+  Pair with the passlane app — scan this code there:
+  …
+  > Master password of vault 'work': ********
+  ```
+
+  `--label`, `--name` and `--page` are for that pairing, as in `hwkey add
+  --phone`. The pairing stays when the vault does not open afterwards.
+  `passlane vault remove <name>` followed by
   `passlane vault add <name>` (`Existing`, `Phone`) gives the same result;
   `vault remove` never deletes the file.
 
-With no phone paired, the message names the hardware key instead:
+With no phone paired, the message of the failed open names both ways:
+
+```
+… If a key on your phone protects it, run 'passlane --vault work hwkey use
+--phone', which pairs the phone first; if a hardware key does, connect it and run
+'passlane --vault work hwkey use'. The vault file is not changed.
+```
+
 `passlane hwkey use` (no `--phone`) records a connected YubiKey the same
 way, proved by one touch, with `--slot` and `--serial` as for `hwkey
 add`. `hwkey use` needs a terminal, and it refuses a vault that already
@@ -874,9 +905,10 @@ refuses):
 1. Computer A: `vault add work`, `New`, `Phone`: the phone is paired, the
    key created, the recovery sheet scanned back. A open and save work.
 2. Computer B, with the vault registered password-only at the same path:
-   `list` ends with `Incorrect key …` and the hardware-key sentence; after
-   `approvals pair` with the same phone, with the phone sentence.
-3. B: `hwkey use --phone`. The phone first asks whether B may use the
+   `list` ends with `Incorrect key …` and the sentence that names both
+   ways; with the same phone paired, with the phone sentence.
+3. B: `hwkey use --phone`, which pairs the phone first when B has none.
+   The phone first asks whether B may use the
    key; with that undecided nothing is answered, and an empty paste ends
    the command with nothing recorded. Allowed, the one approval opens the
    vault and the registry entry gets the same holder-side id as on A.

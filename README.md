@@ -391,7 +391,8 @@ records the factor, so unlocks ask the phone instead of failing with a wrong-pas
 A second computer uses the same key on the same phone: pair the phone there too, and keep the vault file at the same
 path on both computers, since the phone finds the key by that path. The app asks once whether the new computer may use
 the key. A vault that is already registered on the second computer without the phone gets it with
-`passlane hwkey use --phone` (one approval; the vault file is not changed). See
+`passlane hwkey use --phone` (it pairs the phone first when none is paired, then takes one approval; the vault file
+is not changed). See
 [docs/features/phone-held-key.md](docs/features/phone-held-key.md#on-a-second-computer-passlane230).
 
 `passlane hwkey remove` takes the key off the vault again: it is confirmed at a terminal and approved on the phone as a

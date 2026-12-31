@@ -756,8 +756,8 @@ const MISSING_FACTOR_MARK: &str = "may need a second factor that is not recorded
 /// here with no second factor (passlane#230): `hwkey use` records the
 /// factor the file already has, proved by one open, and changes nothing in
 /// the file. With a phone paired here the phone is named, since that is
-/// the factor of a vault set up on another computer; with none paired, a
-/// phone-held key could not be asked anyway, so the hardware key is.
+/// the factor of a vault set up on another computer; with none paired
+/// both are, as `hwkey use --phone` pairs the phone (passlane#232).
 fn recording_hint(
     config: &VaultConfig,
     key: ChallengeKey,
@@ -785,8 +785,9 @@ fn recording_hint(
         )
     } else {
         format!(
-            "If a hardware key protects it, connect the key and run '{}'; the vault file is not \
-             changed.",
+            "If a key on your phone protects it, run '{}', which pairs the phone first; if a \
+             hardware key does, connect it and run '{}'. The vault file is not changed.",
+            command("hwkey use --phone"),
             command("hwkey use")
         )
     })
@@ -1695,7 +1696,7 @@ mod tests {
 
     /// passlane#230: after the note, the way forward — `hwkey use` — for a
     /// vault registered with no second factor; the phone when one is
-    /// paired here, the hardware key otherwise.
+    /// paired here, the phone and the hardware key otherwise.
     #[test]
     fn a_vault_registered_without_a_factor_is_told_how_to_record_one() {
         let plain = config_with(false, false, false);
@@ -1706,8 +1707,9 @@ mod tests {
         );
         assert_eq!(
             recording_hint(&plain, ChallengeKey::Enrolled, false, true).unwrap(),
-            "If a hardware key protects it, connect the key and run 'passlane hwkey use'; the \
-             vault file is not changed."
+            "If a key on your phone protects it, run 'passlane hwkey use --phone', which pairs \
+             the phone first; if a hardware key does, connect it and run 'passlane hwkey use'. \
+             The vault file is not changed."
         );
         // A keyfile alone leaves a second factor possible.
         assert!(

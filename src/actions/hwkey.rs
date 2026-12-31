@@ -19,22 +19,34 @@ pub struct HwKeyAction {
     pub command: HwKeyCommand,
 }
 
-/// `hwkey add --phone`: enrol the vault with a key held by another device.
-#[derive(Debug, Clone, Default)]
-pub struct PhoneAdd {
-    /// Approval page base URL, for pairing when nothing is pinned yet.
+/// The options of `hwkey add --phone` and `hwkey use --phone`: which
+/// phone holds the key, and how it is paired when none is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PhoneOptions {
+    /// Approval page base URL, for pairing when no phone is paired yet.
     pub page: Option<String>,
-    /// Label of the pinned approver that should hold the key.
+    /// Name of the paired phone that holds, or should hold, the key.
     pub approver: Option<String>,
     /// Name for the phone, when it is paired by this command.
     pub label: Option<String>,
+}
+
+impl PhoneOptions {
+    /// The options, when `--phone` was given.
+    fn from_matches(matches: &ArgMatches) -> Option<Self> {
+        matches.get_flag("phone").then(|| Self {
+            page: matches.get_one::<String>("page").cloned(),
+            approver: matches.get_one::<String>("approver").cloned(),
+            label: matches.get_one::<String>("label").cloned(),
+        })
+    }
 }
 
 pub enum HwKeyCommand {
     Add {
         slot: Option<u8>,
         serial: Option<u32>,
-        phone: Option<PhoneAdd>,
+        phone: Option<PhoneOptions>,
     },
     Remove {
         secret: bool,
@@ -44,8 +56,7 @@ pub enum HwKeyCommand {
     Use {
         slot: Option<u8>,
         serial: Option<u32>,
-        /// `--phone`, with the `--approver` it may name.
-        phone: Option<Option<String>>,
+        phone: Option<PhoneOptions>,
     },
     Status,
 }
@@ -59,14 +70,7 @@ impl HwKeyAction {
                         .get_one::<String>("slot")
                         .and_then(|s| s.parse::<u8>().ok()),
                     serial: sub.get_one::<u32>("serial").copied(),
-                    phone: sub
-                        .get_one::<bool>("phone")
-                        .is_some_and(|v| *v)
-                        .then(|| PhoneAdd {
-                            page: sub.get_one::<String>("page").cloned(),
-                            approver: sub.get_one::<String>("approver").cloned(),
-                            label: sub.get_one::<String>("label").cloned(),
-                        }),
+                    phone: PhoneOptions::from_matches(sub),
                 },
             },
             Some(("use", sub)) => HwKeyAction {
@@ -75,10 +79,7 @@ impl HwKeyAction {
                         .get_one::<String>("slot")
                         .and_then(|s| s.parse::<u8>().ok()),
                     serial: sub.get_one::<u32>("serial").copied(),
-                    phone: sub
-                        .get_one::<bool>("phone")
-                        .is_some_and(|v| *v)
-                        .then(|| sub.get_one::<String>("approver").cloned()),
+                    phone: PhoneOptions::from_matches(sub),
                 },
             },
             Some(("remove", sub)) => HwKeyAction {
@@ -301,7 +302,7 @@ impl Action for HwKeyAction {
                 serial,
                 phone,
             } => match phone {
-                Some(approver) => self.run_use_phone(approver.as_deref()),
+                Some(options) => self.run_use_phone(options),
                 None => self.run_use_hwkey(*slot, *serial),
             },
             HwKeyCommand::Status => self.run_status(),
@@ -343,7 +344,7 @@ impl HwKeyAction {
 
     /// `hwkey add --phone` (passlane#53): pair if needed, have the holder
     /// create the vault's key and its recovery sheet, then re-key.
-    fn run_add_phone(&self, add: &PhoneAdd) -> Result<String, Error> {
+    fn run_add_phone(&self, add: &PhoneOptions) -> Result<String, Error> {
         let config = vault_registry::current()?;
         if let Some(enrolled) = enrolled(&config) {
             return Err(enrolled.already_enrolled(&config.name));
@@ -401,11 +402,11 @@ impl HwKeyAction {
     }
 
     /// `hwkey use --phone` (passlane#230): the vault's file already needs
-    /// the key on a phone paired here (enrolled from another computer),
-    /// and this computer's registry does not say so. One approval opens
-    /// the vault with that key, and only then is it recorded; the file is
-    /// not written.
-    fn run_use_phone(&self, approver: Option<&str>) -> Result<String, Error> {
+    /// the key on a phone (enrolled from another computer), and this
+    /// computer's registry does not say so. The phone is paired first
+    /// when none is (passlane#232). One approval opens the vault with
+    /// that key, and only then is it recorded; the file is not written.
+    fn run_use_phone(&self, options: &PhoneOptions) -> Result<String, Error> {
         let config = vault_registry::current()?;
         if let Some(enrolled) = enrolled(&config) {
             return Err(enrolled.already_recorded(&config.name));
@@ -415,13 +416,17 @@ impl HwKeyAction {
         }
         let peers = crate::approvals::load_peers_pinned(&crate::approvals::state_dir())
             .map_err(|e| Error::new(&e))?;
-        // Nothing is said before the password prompt when the phone is
-        // known: the approval block names it.
-        let holder = match holder_choice(approver, peers, true)? {
-            HolderChoice::Known(one) => one,
-            HolderChoice::Among(many) => choose_registered_holder(many)?,
-            HolderChoice::Pair => return Err(Error::new(&no_phone_to_use(&config.name))),
-        };
+        let holder = settle_existing_holder(
+            holder_choice(options.approver.as_deref(), peers, true)?,
+            &config,
+            options.label.as_deref(),
+            &|| {
+                crate::actions::approvals::pair_approver(
+                    options.page.as_deref(),
+                    options.label.as_deref(),
+                )
+            },
+        )?;
         let held = Holder::of(&holder);
         let holder_kid = holder
             .enc_kid()
@@ -778,30 +783,45 @@ fn record_factor_to(
     }
 }
 
-/// The holder of an already phone-protected vault's key, when such a
-/// vault is registered on this machine (passlane#85): the pinned
-/// approver the vault was enrolled under. Unlike [`choose_holder`]
-/// nothing is paired here: whether a pairing on this machine is enough
-/// depends on the vault's path and on the key still being on the phone,
-/// so with nothing pinned, the error says when it is and where the pin
-/// lives otherwise.
+/// Where the phone looks for a vault's key, for a message about an
+/// existing key that could not be used: the key is found by an id made
+/// from the path of the vault's file.
+pub(crate) fn key_is_found_by_path(path: &str) -> String {
+    format!(
+        "Your phone finds the key of a vault by where its file is: the file must be at the same \
+         path here ({path}) as on the computer where the key was created."
+    )
+}
+
+/// [`key_is_found_by_path`] as the end of the message of a failed open:
+/// the likely cause of a refusal, but it says nothing to someone who
+/// cancelled.
+pub(crate) fn path_hint_after(error: &Error, path: &str) -> String {
+    if error
+        .message
+        .starts_with(crate::phone_key::transport::CANCELLED)
+    {
+        String::new()
+    } else {
+        format!(" {}", key_is_found_by_path(path))
+    }
+}
+
+/// The paired phone that holds the key of a vault whose file, at `path`,
+/// already needs it (passlane#85): the only one paired, else the person's
+/// choice. Unlike [`choose_holder`] nothing is paired here: with no phone
+/// paired, the error says how to pair it and where the file must be.
 pub(crate) fn choose_registered_holder(
     peers: Vec<passlane_approval::keys::PeerPin>,
+    path: &str,
 ) -> Result<passlane_approval::keys::PeerPin, Error> {
     match phones(peers).as_slice() {
-        [] => Err(Error::new(
-            "No phone is paired on this machine, so the phone that holds this vault's key \
-             cannot be asked to verify it. The phone answers only the CLI it was paired with. \
-             If the vault's file has the same path here as on the machine where it was \
-             enrolled, and Phone Key in the phone's app still lists its key, pair that phone here ('passlane approvals pair') and add the vault \
-             again. Otherwise register the vault on the machine where it was enrolled, or bring that machine's \
-             approval state over — approval_peers.json AND the approval identity, this CLI's \
-             private keys (they are in the keychain where there is one: see \
-             docs/features/agent-approvals.md for taking them out into \
-             approval_identity.json), moved securely and never over an existing identity — or strip the factor there with the recovery sheet ('passlane hwkey \
-             remove --secret') and enroll a key here afresh: the \
-             phone finds a vault's key by the path of its file.",
-        )),
+        [] => Err(Error::new(&format!(
+            "No phone is paired on this computer, so the phone that holds the key of this vault \
+             cannot be asked. Pair that phone with 'passlane approvals pair', then add the vault \
+             again. {}",
+            key_is_found_by_path(path)
+        ))),
         [one] => {
             eprintln!("{}", Holder::of(one).using_line());
             Ok(one.clone())
@@ -928,6 +948,11 @@ const WHICH_PHONE: &str = "Which phone?";
 const PAIR_FIRST: &str = "No phone is paired yet, so pair first: the Passlane app you pair now \
                           will hold the key for this vault.";
 
+/// What `hwkey use --phone` says before the pairing it starts with. The
+/// key exists, so it matters which phone is paired.
+const PAIR_THE_HOLDER_FIRST: &str = "No phone is paired yet, so pair first: pair the phone that \
+                                     holds the key of this vault.";
+
 /// What is said when `--label` was given but nothing is paired, because a
 /// holder already is — unless one already has that name.
 fn unused_label_note(
@@ -981,6 +1006,36 @@ pub(crate) fn settle_holder(
     }
 }
 
+/// The phone that holds the key `config`'s file already has, for `hwkey
+/// use --phone`: the known one, the person's choice, or the one `pair`
+/// pairs now (passlane#232). Nothing is said when the phone is known: the
+/// approval block follows the password prompt.
+fn settle_existing_holder(
+    choice: HolderChoice,
+    config: &VaultConfig,
+    label: Option<&str>,
+    pair: &dyn Fn() -> Result<passlane_approval::keys::PeerPin, Error>,
+) -> Result<passlane_approval::keys::PeerPin, Error> {
+    match choice {
+        HolderChoice::Known(one) => {
+            if let Some(note) = unused_label_note(label, std::slice::from_ref(&one)) {
+                eprintln!("{note}");
+            }
+            Ok(one)
+        }
+        HolderChoice::Among(many) => {
+            if let Some(note) = unused_label_note(label, &many) {
+                eprintln!("{note}");
+            }
+            choose_registered_holder(many, &config.path)
+        }
+        HolderChoice::Pair => {
+            eprintln!("{PAIR_THE_HOLDER_FIRST}");
+            pair()
+        }
+    }
+}
+
 /// Whether a phone is paired on this computer (the approval page is no
 /// phone): what the failed open's way forward depends on (passlane#230).
 /// A pairing state that cannot be read counts as none.
@@ -997,14 +1052,6 @@ fn use_needs_a_terminal(vault: &str, command: &str) -> Error {
         "Recording the second factor of vault '{vault}' opens the vault with it once, which \
          needs an approval or a touch. Run 'passlane --vault {vault} {command}' from a terminal."
     ))
-}
-
-/// What `hwkey use --phone` says when no phone is paired here.
-fn no_phone_to_use(vault: &str) -> String {
-    format!(
-        "No phone is paired on this computer. Pair the phone that holds the key of vault \
-         '{vault}' with 'passlane approvals pair', then run this again."
-    )
 }
 
 /// The result of `hwkey use`.
@@ -1053,20 +1100,7 @@ pub(crate) fn use_existing_phone_key(
     let source: Arc<dyn ResponseSource> = Arc::new(OneOpenAnswer::new(source));
     let factor = || crate::phone_key::open_key(&candidate, source.clone());
     open(&factor).map_err(|e| {
-        // Where the phone looks for the key is the likely cause of a
-        // refusal, but says nothing to someone who cancelled.
-        let where_it_is = if e
-            .message
-            .starts_with(crate::phone_key::transport::CANCELLED)
-        {
-            String::new()
-        } else {
-            format!(
-                " Your phone finds the key of a vault by where its file is: the file must be at \
-                 the same path here ({}) as on the computer where the key was created.",
-                config.path
-            )
-        };
+        let where_it_is = path_hint_after(&e, &config.path);
         not_recorded(e, &where_it_is)
     })?;
     record(phone_key.clone())?;
@@ -2001,13 +2035,15 @@ mod tests {
     #[test]
     fn a_registered_vault_s_holder_is_a_phone() {
         // Adding an existing vault: the page is not the holder asked for.
-        let one = choose_registered_holder(vec![page_pin("approval-page"), pin("iPhone")]).unwrap();
+        let one =
+            choose_registered_holder(vec![page_pin("approval-page"), pin("iPhone")], "/v.kdbx")
+                .unwrap();
         assert_eq!(one.label, "iPhone");
-        let err = choose_registered_holder(vec![page_pin("approval-page")])
+        let err = choose_registered_holder(vec![page_pin("approval-page")], "/v.kdbx")
             .unwrap_err()
             .message;
         assert!(
-            err.starts_with("No phone is paired on this machine"),
+            err.starts_with("No phone is paired on this computer"),
             "{err}"
         );
     }
@@ -2083,13 +2119,12 @@ mod tests {
 
     #[test]
     fn the_pairing_note_uses_the_words_of_the_design() {
-        assert!(
-            PAIR_FIRST.starts_with("No phone is paired yet"),
-            "{PAIR_FIRST}"
-        );
-        assert!(!PAIR_FIRST.contains("pinned"), "{PAIR_FIRST}");
-        assert!(!PAIR_FIRST.contains("approver"), "{PAIR_FIRST}");
-        assert!(!PAIR_FIRST.contains("approval page"), "{PAIR_FIRST}");
+        for text in [PAIR_FIRST, PAIR_THE_HOLDER_FIRST] {
+            assert!(text.starts_with("No phone is paired yet"), "{text}");
+            assert!(!text.contains("pinned"), "{text}");
+            assert!(!text.contains("approver"), "{text}");
+            assert!(!text.contains("approval page"), "{text}");
+        }
     }
 
     #[test]
@@ -2169,44 +2204,105 @@ mod tests {
     }
 
     #[test]
-    fn a_registered_vault_uses_the_only_pinned_holder() {
-        let holder = choose_registered_holder(vec![pin("my-iphone")]).unwrap();
+    fn a_registered_vault_uses_the_only_paired_phone() {
+        let holder = choose_registered_holder(vec![pin("my-iphone")], "/v.kdbx").unwrap();
         assert_eq!(holder.label, "my-iphone");
         // Its kid is usable: the registry entry is built from it.
         assert!(holder.enc_kid().is_ok());
     }
 
     #[test]
-    fn a_registered_vault_with_no_pinned_holder_explains_where_the_pin_is() {
-        // The phone only answers the CLI it was paired with. It keeps one
-        // identity for every pairing, so pairing it here is enough when
-        // the vault's path is the same (the vault id is made from it);
-        // for any other path the guidance names both state files a
-        // migration needs, private keys included.
-        let err = choose_registered_holder(vec![]).unwrap_err();
-        assert!(
-            err.message.contains("No phone is paired on this machine"),
-            "{}",
-            err.message
+    fn a_registered_vault_with_no_phone_paired_is_told_to_pair_it() {
+        assert_eq!(
+            choose_registered_holder(vec![], "/sync/work.kdbx")
+                .unwrap_err()
+                .message,
+            "No phone is paired on this computer, so the phone that holds the key of this vault \
+             cannot be asked. Pair that phone with 'passlane approvals pair', then add the vault \
+             again. Your phone finds the key of a vault by where its file is: the file must be \
+             at the same path here (/sync/work.kdbx) as on the computer where the key was \
+             created."
         );
-        assert!(
-            err.message.contains("only the CLI it was paired with"),
-            "why a fresh machine cannot just ask: {}",
-            err.message
+    }
+
+    /// passlane#232: `hwkey use --phone` pairs when no phone is paired,
+    /// the approval page being none, and only then.
+    #[test]
+    fn using_an_existing_phone_key_pairs_only_when_no_phone_is_paired() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, _) = plain_vault(dir.path());
+        for peers in [vec![], vec![page_pin("approval-page")]] {
+            let pairings = std::cell::Cell::new(0);
+            let holder = settle_existing_holder(
+                holder_choice(None, peers, true).unwrap(),
+                &config,
+                Some("Work"),
+                &|| {
+                    pairings.set(pairings.get() + 1);
+                    Ok(pin("Work"))
+                },
+            )
+            .unwrap();
+            assert_eq!(holder.label, "Work");
+            assert_eq!(pairings.get(), 1);
+        }
+        let not_paired = || -> Result<passlane_approval::keys::PeerPin, Error> {
+            panic!("a paired phone is used")
+        };
+        for (approver, peers) in [
+            (None, vec![pin("iPhone")]),
+            (Some("iPhone"), vec![pin("other"), pin("iPhone")]),
+        ] {
+            let choice = holder_choice(approver, peers, true).unwrap();
+            let holder = settle_existing_holder(choice, &config, None, &not_paired).unwrap();
+            assert_eq!(holder.label, "iPhone");
+        }
+        // A pairing that fails ends the command with its own message.
+        let failed = settle_existing_holder(HolderChoice::Pair, &config, None, &|| {
+            Err(Error::new("pairing aborted"))
+        });
+        assert_eq!(failed.unwrap_err().message, "pairing aborted");
+    }
+
+    #[test]
+    fn using_a_phone_key_takes_the_options_of_a_pairing() {
+        let parse = |args: &[&str]| {
+            let all = ["passlane", "hwkey", "use"].iter().chain(args);
+            crate::cli().try_get_matches_from(all).map(|matches| {
+                match HwKeyAction::new(matches.subcommand().unwrap().1).command {
+                    HwKeyCommand::Use { phone, .. } => phone,
+                    _ => panic!("hwkey use"),
+                }
+            })
+        };
+        assert_eq!(parse(&[]).unwrap(), None);
+        assert_eq!(parse(&["--phone"]).unwrap(), Some(PhoneOptions::default()));
+        let given = parse(&[
+            "--phone",
+            "--label",
+            "Work",
+            "--name",
+            "desk",
+            "--page",
+            "https://x.example",
+        ]);
+        assert_eq!(
+            given.unwrap(),
+            Some(PhoneOptions {
+                page: Some("https://x.example".to_string()),
+                approver: None,
+                label: Some("Work".to_string()),
+            })
         );
-        assert!(
-            err.message.contains("approval_peers.json")
-                && err.message.contains("approval_identity.json")
-                && err.message.contains("private keys"),
-            "the migration names both files and their sensitivity: {}",
-            err.message
-        );
-        assert!(
-            err.message
-                .contains("has the same path here as on the machine where it was enrolled"),
-            "when pairing here is enough: {}",
-            err.message
-        );
+        for refused in [
+            &["--label", "Work"][..],
+            &["--name", "desk"],
+            &["--page", "https://x.example"],
+            &["--phone", "--approver", "a", "--label", "b"],
+            &["--slot", "1", "--label", "b"],
+        ] {
+            assert!(parse(refused).is_err(), "{refused:?}");
+        }
     }
 
     /// A phone that holds its key under one vault id only.
