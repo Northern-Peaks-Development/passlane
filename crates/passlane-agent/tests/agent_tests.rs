@@ -868,7 +868,9 @@ fn an_event_stream_is_not_subject_to_the_request_timeout() {
             .expect("short request timeout");
         match subscriber.subscribe() {
             Ok(events) => break events,
-            Err(AgentError::TimedOut(_)) if request_timeout < GIVE_UP => request_timeout *= 2,
+            Err(AgentError::TimedOut(_)) if request_timeout < GIVE_UP => {
+                request_timeout = (request_timeout * 2).min(GIVE_UP);
+            }
             Err(e) => panic!("the subscription must be accepted: {e}"),
         }
     };
