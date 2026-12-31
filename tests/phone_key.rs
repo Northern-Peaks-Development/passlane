@@ -471,7 +471,7 @@ impl World {
         let pending = self.run_ok(&["approvals", "pending"]);
         let waiting: Vec<&str> = pending
             .lines()
-            .filter(|line| line.contains("awaiting the approver"))
+            .filter(|line| line.contains("awaiting approval"))
             .filter_map(|line| line.split_whitespace().next())
             .collect();
         let [rid] = waiting.as_slice() else {
@@ -878,7 +878,7 @@ fn an_enrollment_without_the_scan_back_leaves_the_vault_unchanged() {
         )),
         "{pending}"
     );
-    assert!(pending.contains("awaiting the approver"), "{pending}");
+    assert!(pending.contains("awaiting approval"), "{pending}");
 }
 
 #[test]
@@ -1594,7 +1594,7 @@ fn a_removal_without_a_terminal_asks_nobody_even_with_an_answer_held() {
         world
             .run_ok(&["approvals", "pending"])
             .lines()
-            .all(|line| { !line.contains("awaiting the approver") })
+            .all(|line| { !line.contains("awaiting approval") })
     );
 }
 

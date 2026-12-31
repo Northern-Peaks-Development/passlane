@@ -579,7 +579,7 @@ impl PhoneResponder {
             .map_err(|e| ChallengeResponseKeyError::External(e.to_string()))?;
         if answer.response.len() != ANSWER_LEN {
             return Err(ChallengeResponseKeyError::External(format!(
-                "the approver returned a {}-byte answer, not {ANSWER_LEN}",
+                "your phone returned a {}-byte answer, not {ANSWER_LEN}",
                 answer.response.len()
             )));
         }

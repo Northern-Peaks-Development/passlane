@@ -281,7 +281,7 @@ fn validate_entries(path: &Path, vaults: &[VaultConfig]) -> Result<(), Error> {
             if !is_kid(&phone_key.holder_kid) {
                 return Err(Error::new(&format!(
                     "{}: vault '{}' has an invalid phone-held key holder '{}' (must be 16 \
-                     lower-case hex characters, the approver's key id).",
+                     lower-case hex characters, the phone's key id).",
                     path.display(),
                     vault.name,
                     phone_key.holder_kid

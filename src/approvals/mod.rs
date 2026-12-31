@@ -146,12 +146,13 @@ pub fn own_key_id(dir: &std::path::Path) -> Result<Option<String>, String> {
 
 /// The pinned approvers.
 pub fn load_peers_pinned(dir: &std::path::Path) -> Result<Vec<PeerPin>, String> {
-    load_peers(dir).map_err(|e| format!("could not load pinned approvers: {e}"))
+    load_peers(dir).map_err(|e| format!("could not load the paired phones and approval page: {e}"))
 }
 
 /// Persist the pinned approvers.
 pub fn store_peers(dir: &std::path::Path, peers: &[PeerPin]) -> Result<(), String> {
-    save_peers(dir, peers).map_err(|e| format!("could not save pinned approvers: {e}"))
+    save_peers(dir, peers)
+        .map_err(|e| format!("could not save the paired phones and approval page: {e}"))
 }
 
 /// The pinned approver requests are sealed to: the most recently paired.
@@ -520,7 +521,7 @@ pub fn emit_approval_request(
 ) -> Result<EmittedRequest, String> {
     let peers = load_peers_pinned(dir)?;
     let peer = preferred_peer(&peers).ok_or_else(|| {
-        "no approver is pinned; pair the app ('passlane approvals pair') or enroll the approval \
+        "no phone is paired; pair the Passlane app ('passlane approvals pair') or enroll the approval \
          page ('passlane approvals enroll') first"
             .to_string()
     })?;
@@ -820,8 +821,8 @@ pub fn verify_response(
             && header.skid != *expected
         {
             return Err(format!(
-                "request {rid} was addressed to approver {expected}, but this response comes \
-                 from '{}'. Only the device a request was sealed to may answer it.",
+                "request {rid} was sent to the device with key id {expected}, but this response comes \
+                 from '{}'. Only the device a request was sent to may answer it.",
                 header.skid
             ));
         }
@@ -1143,7 +1144,7 @@ pub fn verify_enrollment(
     cli_identity: &IdentityKeys,
 ) -> Result<(String, String), String> {
     let blob: EnrollmentBlob = serde_json::from_str(blob_json)
-        .map_err(|e| format!("the enrollment blob is not valid JSON: {e}"))?;
+        .map_err(|e| format!("the enrollment response is not valid JSON: {e}"))?;
     if blob.v != ENROLLMENT_BLOB_VERSION {
         let which = if blob.v < ENROLLMENT_BLOB_VERSION {
             "the approval page is older than this passlane: enroll on a page of this version \
@@ -1152,7 +1153,7 @@ pub fn verify_enrollment(
             "the approval page is newer than this passlane: update passlane"
         };
         return Err(format!(
-            "the enrollment blob has version {}, and this passlane reads version {}; {which}",
+            "the enrollment response has version {}, and this passlane reads version {}; {which}",
             blob.v, ENROLLMENT_BLOB_VERSION
         ));
     }
@@ -1202,11 +1203,11 @@ pub fn verify_enrollment(
                  match this enrollment (challenge mismatch). This terminal's link id is \
                  '{}' — the page must have shown the same id, opened from THIS run's \
                  link. Likely causes: the page tab was from an earlier 'passlane \
-                 approvals enroll' run (or the blob was pasted into a different \
+                 approvals enroll' run (or the response was pasted into a different \
                  invocation), or the enrollment used different key material than this \
                  link carried (a substituted link). Recover by starting fresh: re-run \
                  the same command (keeping any --page option), open the newly printed \
-                 link, and paste the new blob into that invocation.",
+                 link, and paste the new response into that invocation.",
                 &enrollment_nonce.chars().take(8).collect::<String>()
             )
         } else {
@@ -1236,7 +1237,7 @@ pub fn pin_approver(
         && taken.enc_pub != pin.enc_pub
     {
         return Err(format!(
-            "{}. Nothing was pinned or replaced; enroll again with another label.",
+            "{}. Nothing was enrolled or replaced; enroll again with another name.",
             TakenLabel::of(taken, &peers)
         ));
     }
@@ -1421,29 +1422,25 @@ pub fn rename_approver(dir: &std::path::Path, old: &str, new: &str) -> Result<Pe
 }
 
 /// Remove a pinned approver by label (same locked transaction as
-/// [`pin_approver`]).
-pub fn unpin_approver(dir: &std::path::Path, label: &str) -> Result<bool, String> {
+/// [`pin_approver`]) and return it: `None` when nothing has that label.
+pub fn unpin_approver(dir: &std::path::Path, label: &str) -> Result<Option<PeerPin>, String> {
     let _guard = PeersLock::take(dir)?;
     let mut peers = load_peers_pinned(dir)?;
-    let before = peers.len();
-    let removed: Vec<PeerPin> = peers.iter().filter(|p| p.label == label).cloned().collect();
+    // Labels are unique: every way to store a pin keeps them so.
+    let Some(index) = peers.iter().position(|p| p.label == label) else {
+        return Ok(None);
+    };
+    let removed = peers.remove(index);
     peers.retain(|p| p.label != label);
-    if peers.len() == before {
-        return Ok(false);
-    }
     // Forget the remembered page base alongside the pin.
-    if !removed.is_empty() {
+    if let Ok(kid) = removed.enc_kid() {
         let mut map = load_page_bases(dir);
-        let changed = removed
-            .iter()
-            .filter_map(|p| p.enc_kid().ok())
-            .any(|kid| map.remove(&kid).is_some());
-        if changed {
+        if map.remove(&kid).is_some() {
             let _ = remember_page_map(dir, &map);
         }
     }
     store_peers(dir, &peers)?;
-    Ok(true)
+    Ok(Some(removed))
 }
 
 fn remember_page_map(
@@ -2246,8 +2243,11 @@ mod tests {
             // Re-enrolling the same label replaces, not duplicates.
             pin_approver(dir, pin.clone(), None).unwrap();
             assert_eq!(load_peers_pinned(dir).unwrap().len(), 1);
-            assert!(unpin_approver(dir, "approval-page").unwrap());
-            assert!(!unpin_approver(dir, "approval-page").unwrap());
+            assert_eq!(
+                unpin_approver(dir, "approval-page").unwrap(),
+                Some(pin.clone())
+            );
+            assert_eq!(unpin_approver(dir, "approval-page").unwrap(), None);
             assert!(load_peers_pinned(dir).unwrap().is_empty());
         }
     }
@@ -2508,7 +2508,7 @@ mod tests {
             .to_base64url();
             let err = verify_response(dir, &blob, Disposition::ConsumeNow, &TestKeys, &|_| Ok(()))
                 .expect_err("a response from the wrong approver is refused");
-            assert!(err.contains("was addressed to approver"), "{err}");
+            assert!(err.contains("was sent to the device with key id"), "{err}");
             assert!(
                 err.contains(&other_kid),
                 "the refusal names who answered: {err}"

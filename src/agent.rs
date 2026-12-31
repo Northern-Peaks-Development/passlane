@@ -918,8 +918,8 @@ where
                         );
                         Err(Error::new(&format!(
                             "Entry '{}' needs owner approval (agent=ask). Approval request {} has \
-                             been emitted: scan the QR or relay the link to the approver, approve \
-                             it on the page, then give the response to 'passlane approve' (paste it at its \
+                             been emitted: scan the QR code or relay the link to the vault's owner, \
+                             approve it in the Passlane app or on the approval page, then give the response to 'passlane approve' (paste it at its \
                              prompt, or pipe it in) \
                              and re-run this command to receive the {}. The request is recorded in \
                              the approval log ({}).",

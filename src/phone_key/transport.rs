@@ -792,7 +792,7 @@ impl ResponseSource for LinkTransport {
                 ResponseError::Unavailable(nowhere_to_answer(request, &why))
             }
             approvals::EmitError::Failed(e) => ResponseError::Unavailable(format!(
-                "could not ask the holder of vault '{}': {e}",
+                "could not ask the phone that holds the key of vault '{}': {e}",
                 request.vault_name
             )),
         })?;
@@ -1445,34 +1445,28 @@ pub(crate) fn holder_pin(dir: &Path, vault: &str, holder_kid: &str) -> Result<Pe
     }
     holder.cloned().ok_or_else(|| {
         let mut message = format!(
-            "The device that holds the key for this vault (approver {holder_kid}) is no \
-                 longer pinned, so it cannot be asked for the challenge response."
+            "The phone that holds the key of this vault (key id {holder_kid}) is not paired with \
+             this computer, so it cannot be asked."
         );
-        if peers.is_empty() {
-            message.push_str(
-                " If Phone Key in that phone's app still lists this vault's key, pair \
-                     the phone again ('passlane approvals pair'): it is the holder again.",
-            );
-        } else {
-            let pinned: Vec<String> = peers
-                .iter()
-                .map(|peer| match peer.enc_kid() {
-                    Ok(kid) => format!("'{}' ({kid})", peer.label),
-                    Err(_) => format!("'{}'", peer.label),
-                })
-                .collect();
-            message.push_str(&format!(
-                " Pinned approvers: {}. If Phone Key in the holder's app still lists \
-                     this vault's key, pair that phone again ('passlane approvals pair'): it is \
-                     the holder again.",
-                pinned.join(", ")
-            ));
-        }
+        let paired: Vec<String> = crate::actions::hwkey::phones(peers)
+            .iter()
+            .map(|peer| match peer.enc_kid() {
+                Ok(kid) => format!("'{}' (key id {kid})", peer.label),
+                Err(_) => format!("'{}'", peer.label),
+            })
+            .collect();
+        message.push_str(
+            " If Phone Key in that phone's app still lists this vault's key, \
+             pair that phone again ('passlane approvals pair'): it opens the vault as before.",
+        );
         message.push_str(
             " If the phone is lost, erased or replaced, recover with the recovery \
                  sheet: 'passlane hwkey remove --secret' opens the vault without the phone and \
                  removes its key. Then pair and enroll again ('passlane hwkey add --phone').",
         );
+        if !paired.is_empty() {
+            message.push_str(&format!(" Paired phones: {}.", paired.join(", ")));
+        }
         Error::new(&message)
     })
 }
@@ -4746,8 +4740,16 @@ pub(crate) mod tests {
         assert_eq!(holder_pin(state.path(), "work", &kid).unwrap(), pin);
 
         let err = holder_pin(state.path(), "work", "0000000000000000").unwrap_err();
-        assert!(err.message.contains("no longer pinned"), "{}", err.message);
-        assert!(err.message.contains("'iPhone' ("), "{}", err.message);
+        assert!(
+            err.message.contains("is not paired with this computer"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains("Paired phones: 'iPhone' (key id "),
+            "{}",
+            err.message
+        );
         assert!(
             err.message.contains("'passlane hwkey remove --secret'"),
             "{}",
@@ -4761,12 +4763,12 @@ pub(crate) mod tests {
             "{}",
             err.message
         );
-        assert!(!err.message.contains("Pinned approvers"), "{}", err.message);
+        assert!(!err.message.contains("Paired phones"), "{}", err.message);
         // The app keeps one identity for every pairing, so the same phone
         // paired again is the holder again.
         assert!(
             err.message.contains(
-                "still lists this vault's key, pair the phone again ('passlane approvals pair')"
+                "still lists this vault's key, pair that phone again ('passlane approvals pair')"
             ),
             "{}",
             err.message

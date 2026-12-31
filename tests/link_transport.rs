@@ -557,7 +557,7 @@ fn binary_approve_releases_and_replays_exactly_once() {
     let scratch = Scratch::new();
     let rid = scratch.emit_request("GitHub", "password");
 
-    // The pinned approver is visible to the CLI.
+    // The enrolled approval page is listed, and not as a phone.
     let list = scratch.run(&["approvals", "list"]);
     assert!(
         list.status.success(),
@@ -566,7 +566,10 @@ fn binary_approve_releases_and_replays_exactly_once() {
         String::from_utf8_lossy(&list.stderr)
     );
     let stdout = String::from_utf8_lossy(&list.stdout);
-    assert!(stdout.contains("approval-page"), "{stdout}");
+    assert!(
+        stdout.starts_with("Approval page:\n  approval-page (enrolled "),
+        "{stdout}"
+    );
     assert!(stdout.contains(RP_ID), "{stdout}");
 
     // The pending request is visible before the answer.
@@ -821,7 +824,10 @@ fn binary_approve_records_denial() {
     let approve = scratch.run(&["approve", "--response", &response_file(&scratch.dir, &blob)]);
     assert!(!approve.status.success(), "a denial must exit non-zero");
     let stderr = String::from_utf8_lossy(&approve.stderr);
-    assert!(stderr.contains("denied"), "{stderr}");
+    assert!(
+        stderr.contains("Denied: revealing the password of "),
+        "{stderr}"
+    );
     assert!(stderr.contains("not from this device"), "{stderr}");
 
     // The entry was not released.
@@ -859,17 +865,27 @@ fn binary_approvals_remove_and_relist() {
     // Removing an unknown label fails with guidance.
     let missing = scratch.run(&["approvals", "remove", "no-such-label"]);
     assert!(!missing.status.success());
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        stderr.contains("No paired phone or approval page is named 'no-such-label'"),
+        "{stderr}"
+    );
 
     // Removing the pinned label works (positional arg id regression: this
-    // used to panic on an argument-id mismatch) and leaves no approvers.
+    // used to panic on an argument-id mismatch) and leaves nothing paired.
     let removed = scratch.run(&["approvals", "remove", "approval-page"]);
     assert!(
         removed.status.success(),
         "{}",
         String::from_utf8_lossy(&removed.stderr)
     );
+    let stdout = String::from_utf8_lossy(&removed.stdout);
+    assert!(
+        stdout.contains("Approval page 'approval-page' removed."),
+        "{stdout}"
+    );
     let list = scratch.run(&["approvals", "list"]);
-    assert!(String::from_utf8_lossy(&list.stdout).contains("No approvers pinned"));
+    assert!(String::from_utf8_lossy(&list.stdout).contains("No phone is paired."));
 
     // The pending request is untouched by pin bookkeeping.
     assert!(

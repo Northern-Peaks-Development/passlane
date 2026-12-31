@@ -50,38 +50,53 @@ enum Subcommand {
     },
 }
 
-/// One line of `approvals list`: the label, when it was pinned and —
-/// for the approval page only — where its passkey lives. The app has
-/// no passkey, and its line ends at the date.
-fn pinned_line(peer: &PeerPin) -> String {
-    let paired = chrono::DateTime::from_timestamp(i64::try_from(peer.paired_at).unwrap_or(0), 0)
+/// One line of `approvals list`: the name, when it was paired (or, for
+/// the approval page, enrolled) and where the page's passkey lives. The
+/// app has no passkey, and its line ends at the date.
+fn peer_line(peer: &PeerPin) -> String {
+    let since = chrono::DateTime::from_timestamp(i64::try_from(peer.paired_at).unwrap_or(0), 0)
         .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
         .unwrap_or_else(|| peer.paired_at.to_string());
-    let passkey = peer
-        .webauthn
-        .as_ref()
-        .map(|w| format!(", passkey on {}", w.rp_id))
-        .unwrap_or_default();
-    format!("  {} (paired {paired}{passkey})", peer.label)
+    match &peer.webauthn {
+        Some(w) => format!(
+            "  {} (enrolled {since}, passkey on {})",
+            peer.label, w.rp_id
+        ),
+        None => format!("  {} (paired {since})", peer.label),
+    }
 }
 
-/// The text of `approvals list`: the pinned approvers, then this
-/// computer as a paired phone lists it — the name it declares and its
-/// short key id. A computer that has no identity yet (nothing was ever
-/// paired or requested) has no key id, and no such line.
+/// The text of `approvals list`: the paired phones, the enrolled approval
+/// page under a heading of its own (it is no phone and holds no vault
+/// key), then this computer as a paired phone lists it — the name it
+/// declares and its short key id. A computer that has no identity yet
+/// (nothing was ever paired or requested) has no key id, and no such line.
 fn list_text(peers: &[PeerPin], computer_name: &str, own_key_id: Option<&str>) -> String {
-    let mut out = if peers.is_empty() {
-        "No approvers pinned. Pair the iOS app ('passlane approvals pair') or pin the approval \
-         page ('passlane approvals enroll').\n"
-            .to_string()
+    let (pages, phones): (Vec<&PeerPin>, Vec<&PeerPin>) =
+        peers.iter().partition(|peer| peer.webauthn.is_some());
+    let mut out = String::new();
+    if peers.is_empty() {
+        out.push_str(
+            "No phone is paired. Pair the Passlane app ('passlane approvals pair') or enroll the \
+             approval page ('passlane approvals enroll').\n",
+        );
+    }
+    let page_heading = if pages.len() > 1 {
+        "Approval pages:"
     } else {
-        let mut out = String::from("Pinned approvers:\n");
-        for peer in peers {
-            out.push_str(&pinned_line(peer));
+        "Approval page:"
+    };
+    for (heading, group) in [("Paired phones:", phones), (page_heading, pages)] {
+        if group.is_empty() {
+            continue;
+        }
+        out.push_str(heading);
+        out.push('\n');
+        for peer in group {
+            out.push_str(&peer_line(peer));
             out.push('\n');
         }
-        out
-    };
+    }
     if let Some(key_id) = own_key_id {
         out.push_str(&approvals::computer::this_computer_line(
             computer_name,
@@ -132,8 +147,9 @@ impl ApprovalsAction {
         let pin = pair_approver(page_explicit, label)?;
         let enc_kid = pin.enc_kid().map_err(|e| Error::new(&e.to_string()))?;
         Ok(format!(
-            "Pinned approver '{}' ({}). Approval requests will now be sealed to it; run \
-             'passlane approvals list' to see the pin.",
+            "Your phone '{}' (key id {}) is paired. It can hold the key of a vault \
+             ('passlane hwkey add --phone'), and requests to reveal an entry go to it from now \
+             on. 'passlane approvals list' shows the paired phones.",
             pin.label,
             approvals::computer::short_key_id(&enc_kid),
         ))
@@ -142,9 +158,10 @@ impl ApprovalsAction {
     fn run_enroll(page_explicit: Option<String>) -> Result<String, Error> {
         let (pin, _page, enc_kid) = enroll_approver(page_explicit.as_deref())?;
         Ok(format!(
-            "Pinned approver '{}' ({}). Approval requests will now be sealed to it; run 'passlane approvals list' to see the pin.",
+            "The approval page '{}' (key id {}) is enrolled. Requests to reveal an entry go to it \
+             from now on. 'passlane approvals list' shows it.",
             pin.label,
-            &enc_kid[..enc_kid.len().min(8)],
+            approvals::computer::short_key_id(&enc_kid),
         ))
     }
     fn run_list() -> Result<String, Error> {
@@ -173,7 +190,7 @@ impl ApprovalsAction {
         let mut out = String::from("Pending approval requests:\n");
         for record in &store {
             let state = match &record.state {
-                RequestState::Pending => "awaiting the approver".to_string(),
+                RequestState::Pending => "awaiting approval".to_string(),
                 RequestState::Granted { once, until } => {
                     if *once {
                         "granted (single use, unconsumed)".to_string()
@@ -258,14 +275,21 @@ impl ApprovalsAction {
     }
 
     fn run_remove(label: &str) -> Result<String, Error> {
-        match approvals::unpin_approver(&approvals::state_dir(), label)
-            .map_err(|e| Error::new(&e))?
-        {
-            true => Ok(format!("Removed approver '{label}'.")),
-            false => Err(Error::new(&format!(
-                "No pinned approver labeled '{label}' (see 'passlane approvals list')"
-            ))),
-        }
+        let removed = approvals::unpin_approver(&approvals::state_dir(), label)
+            .map_err(|e| Error::new(&e))?;
+        removed_text(label, removed.as_ref()).map_err(|e| Error::new(&e))
+    }
+}
+
+/// What `approvals remove` says: which kind of thing is gone, or that
+/// nothing has that name.
+fn removed_text(label: &str, removed: Option<&PeerPin>) -> Result<String, String> {
+    match removed {
+        Some(pin) if pin.webauthn.is_some() => Ok(format!("Approval page '{label}' removed.")),
+        Some(_) => Ok(format!("Phone '{label}' is no longer paired.")),
+        None => Err(format!(
+            "No paired phone or approval page is named '{label}' (see 'passlane approvals list')."
+        )),
     }
 }
 
@@ -304,7 +328,7 @@ fn nothing_left_to_approve(rid: &str, state: &RequestState) -> String {
 /// How a request's state reads in a message.
 fn state_label(state: &RequestState) -> &'static str {
     match state {
-        RequestState::Pending => "awaiting the approver",
+        RequestState::Pending => "awaiting approval",
         RequestState::Granted { .. } => "already approved",
         RequestState::Consumed => "already approved and used",
         RequestState::Denied => "denied",
@@ -353,13 +377,13 @@ pub(crate) fn enroll_approver(
     //    assertion over the enrollment challenge (SPEC §6).
     //    Read without echo, like every long paste (passlane#100).
     let blob = crate::ui::paste::read_pasted_line(
-        "Paste the enrollment blob the page produced (one line of JSON)",
+        "Paste the enrollment response the page produced (one line of JSON)",
     )
-    .ok_or_else(|| Error::new("enrollment aborted: no enrollment blob was pasted"))?;
+    .ok_or_else(|| Error::new("enrollment aborted: no enrollment response was pasted"))?;
 
     let peers =
         approvals::load_peers_pinned(&approvals::state_dir()).map_err(|e| Error::new(&e))?;
-    let label = inquire::Text::new("Label for this approver:")
+    let label = inquire::Text::new("Name for the approval page:")
         .with_default(&origin.rp_id)
         .with_validator(move |label: &str| {
             Ok(match approvals::enrollment_label(label, &peers) {
@@ -368,7 +392,7 @@ pub(crate) fn enroll_approver(
             })
         })
         .prompt()
-        .map_err(|_| Error::new("enrollment aborted: no label given"))?
+        .map_err(|_| Error::new("enrollment aborted: no name was given"))?
         .trim()
         .to_string();
 
@@ -404,8 +428,8 @@ pub(crate) fn enroll_approver(
     .unwrap_or(false);
     if !confirmed {
         return Err(Error::new(
-            "Enrollment aborted: the codes did not match, so nothing was pinned. If you \
-             suspect a substituted link or blob, compare full key fingerprints instead \
+            "Enrollment aborted: the codes did not match, so nothing was enrolled. If you \
+             suspect a substituted link or response, compare full key fingerprints instead \
              (see crates/passlane-approval/SPEC.md §5).",
         ));
     }
@@ -483,15 +507,15 @@ pub(crate) fn describe_holder(
             })
             .unwrap_or_else(|| {
                 format!(
-                    "holder {} is NOT pinned (if Phone Key in its app still lists this vault's \
-                     key, pair the phone again with 'passlane approvals pair'; if the phone is \
+                    "held by a phone that is not paired with this computer (key id {}; if Phone Key in \
+                     its app still lists this vault's key, pair the phone again with 'passlane approvals pair'; if the phone is \
                      lost, erased or replaced, recover with 'passlane --vault {vault} hwkey remove --secret', then \
                      enroll again with 'passlane --vault {vault} hwkey add --phone')",
                     phone_key.holder_kid
                 )
             }),
         Err(e) => format!(
-            "holder {} (pinned approvers unreadable: {e})",
+            "held by the phone with key id {} ({e})",
             phone_key.holder_kid
         ),
     };
@@ -547,7 +571,7 @@ mod list_tests {
         let text = list_text(&[pin("iPhone", None)], "ada on mbp", Some("0a1b2c3d"));
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 3, "{text}");
-        assert_eq!(lines[0], "Pinned approvers:");
+        assert_eq!(lines[0], "Paired phones:");
         assert!(lines[1].starts_with("  iPhone (paired "), "{text}");
         assert_eq!(lines[2], "This computer: ada on mbp (key id 0a1b2c3d)");
     }
@@ -555,21 +579,66 @@ mod list_tests {
     #[test]
     fn a_computer_without_an_identity_has_no_line_of_its_own() {
         let text = list_text(&[], "ada on mbp", None);
-        assert!(text.starts_with("No approvers pinned."), "{text}");
+        assert!(text.starts_with("No phone is paired."), "{text}");
         assert!(!text.contains("This computer"), "{text}");
         // With an identity and nothing paired, the key id is still shown.
         let text = list_text(&[], "ada on mbp", Some("0a1b2c3d"));
-        assert!(text.starts_with("No approvers pinned."), "{text}");
+        assert!(text.starts_with("No phone is paired."), "{text}");
         assert!(
             text.ends_with("\nThis computer: ada on mbp (key id 0a1b2c3d)"),
             "{text}"
         );
     }
 
+    /// The page is no phone, so it is not listed as one.
     #[test]
-    fn an_app_approver_s_line_ends_at_the_date() {
+    fn the_approval_page_has_a_heading_of_its_own() {
+        let webauthn = || {
+            Some(WebauthnPin {
+                rp_id: "a.example".to_string(),
+                origin: "https://a.example".to_string(),
+            })
+        };
+        let text = list_text(&[pin("page", webauthn()), pin("iPhone", None)], "ada", None);
         assert_eq!(
-            pinned_line(&pin("iPhone", None)),
+            text,
+            "Paired phones:\n  iPhone (paired 2026-12-07 08:17 UTC)\n\
+             Approval page:\n  page (enrolled 2026-12-07 08:17 UTC, passkey on a.example)"
+        );
+        let text = list_text(&[pin("page", webauthn())], "ada", None);
+        assert!(text.starts_with("Approval page:\n"), "{text}");
+        let text = list_text(&[pin("a", webauthn()), pin("b", webauthn())], "ada", None);
+        assert!(text.starts_with("Approval pages:\n"), "{text}");
+    }
+
+    #[test]
+    fn a_removal_says_what_was_removed() {
+        let phone = pin("iPhone", None);
+        assert_eq!(
+            removed_text("iPhone", Some(&phone)).unwrap(),
+            "Phone 'iPhone' is no longer paired."
+        );
+        let page = pin(
+            "page",
+            Some(WebauthnPin {
+                rp_id: "a.example".to_string(),
+                origin: "https://a.example".to_string(),
+            }),
+        );
+        assert_eq!(
+            removed_text("page", Some(&page)).unwrap(),
+            "Approval page 'page' removed."
+        );
+        assert_eq!(
+            removed_text("x", None).unwrap_err(),
+            "No paired phone or approval page is named 'x' (see 'passlane approvals list')."
+        );
+    }
+
+    #[test]
+    fn a_phone_s_line_ends_at_the_date() {
+        assert_eq!(
+            peer_line(&pin("iPhone", None)),
             "  iPhone (paired 2026-12-07 08:17 UTC)"
         );
     }
@@ -584,8 +653,8 @@ mod list_tests {
             }),
         );
         assert_eq!(
-            pinned_line(&page),
-            "  approve.northernpeaks.dev (paired 2026-12-07 08:17 UTC, passkey on approve.northernpeaks.dev)"
+            peer_line(&page),
+            "  approve.northernpeaks.dev (enrolled 2026-12-07 08:17 UTC, passkey on approve.northernpeaks.dev)"
         );
     }
 }
@@ -665,11 +734,11 @@ mod pending_tests {
         );
     }
 
-    /// The line about a holder that is no longer pinned gives its
+    /// The line about a holder that is no longer paired gives its
     /// recovery commands for the vault it is about, which need not be the
     /// active vault (passlane#153).
     #[test]
-    fn a_holder_that_is_not_pinned_gets_commands_for_its_own_vault() {
+    fn a_holder_that_is_not_paired_gets_commands_for_its_own_vault() {
         let phone_key = crate::vault_registry::PhoneKeyConfig {
             holder_kid: "0123456789abcdef".into(),
             vault_uid: None,
@@ -677,7 +746,8 @@ mod pending_tests {
         };
         assert_eq!(
             describe_holder("work", &phone_key, Ok(Vec::new())),
-            "holder 0123456789abcdef is NOT pinned (if Phone Key in its app still lists this vault's \
+            "held by a phone that is not paired with this computer (key id 0123456789abcdef; if Phone \
+             Key in its app still lists this vault's \
              key, pair the phone again with 'passlane approvals pair'; if the phone is lost, \
              erased or replaced, recover with 'passlane --vault work hwkey remove --secret', then enroll again with \
              'passlane --vault work hwkey add --phone'), since 2025-12-09"

@@ -80,7 +80,7 @@ pub enum Error {
     SessionTooLong(u64),
 
     /// The sender key id is not pinned.
-    #[error("unknown sender: key id {0} is not pinned")]
+    #[error("unknown sender: key id {0} belongs to no paired phone or enrolled approval page")]
     UnknownSender(String),
 
     /// The envelope is addressed to a different recipient key.

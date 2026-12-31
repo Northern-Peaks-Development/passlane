@@ -100,7 +100,7 @@ pub fn verify_assertion(
     }
     if client_data.origin != origin {
         return Err(Error::Webauthn(format!(
-            "origin '{}' does not match pinned '{}'",
+            "origin '{}' does not match the enrolled '{}'",
             client_data.origin, origin
         )));
     }
