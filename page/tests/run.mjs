@@ -273,7 +273,7 @@ if (process.argv.includes("--write-fixture")) {
   // table of docs/design/phone-first-cli-flows.md, section 2.
   const oldWords = /\b(approvers?|blobs?|pinned|requester|CLI)\b/i;
   pureTest("the pages' texts use the words the command line uses", () => {
-    for (const name of pages.filter((name) => name !== "test.html")) {
+    for (const name of pages) {
       const text = readFileSync(join(page, name), "utf8").replace(/<[^>]*>/g, " ");
       assertEq(oldWords.exec(text)?.[0], undefined, `${name}: an old word`);
     }
