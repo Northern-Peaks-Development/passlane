@@ -492,7 +492,7 @@ impl SetupEnv for TerminalSetup {
 fn holder_kid(holder: &passlane_approval::keys::PeerPin) -> Result<String, Error> {
     holder
         .enc_kid()
-        .map_err(|e| Error::new(&format!("the pinned approver's key is unusable: {e}")))
+        .map_err(|e| Error::new(&format!("the paired phone's key is unusable: {e}")))
 }
 
 /// What a vault opens with besides its master password and keyfile.

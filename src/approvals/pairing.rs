@@ -160,7 +160,7 @@ impl PairingUi for TerminalPairingUi {
         }
         eprintln!(
             "Confirmation code: {} — the app must show the same code on its pairing screen. \
-             If it differs, cancel: a substituted link would pin the wrong device.",
+             If it differs, cancel: a substituted link would pair the wrong device.",
             shown.cli_code
         );
     }
@@ -287,7 +287,7 @@ pub fn pair_app(
     let prompt = "Paste the pairing response the app produced (leave empty to cancel)";
     let Some(blob) = ui.read_response(prompt) else {
         return Err(
-            "pairing aborted: no response was given, so nothing was pinned. To approve reveals \
+            "pairing aborted: no response was given, so nothing was paired. To approve reveals \
              without the app there is the approval page ('passlane approvals enroll'); a \
              vault's key is held by the app."
                 .into(),
@@ -362,7 +362,7 @@ pub fn pair_app(
     ));
     if !confirmed {
         return Err(
-            "pairing aborted: the codes did not match, so nothing was pinned. If you suspect a \
+            "pairing aborted: the codes did not match, so nothing was paired. If you suspect a \
              substituted link or response, compare full key fingerprints instead (see \
              crates/passlane-approval/SPEC.md §5); otherwise re-run the command to pair again."
                 .into(),
@@ -913,7 +913,7 @@ pub(crate) mod tests {
 
         let err = pair_app(dir.path(), None, None, &ui).unwrap_err();
         assert!(err.contains("the codes did not match"), "{err}");
-        assert!(err.contains("nothing was pinned"), "{err}");
+        assert!(err.contains("nothing was paired"), "{err}");
         assert!(load_peers(dir.path()).unwrap().is_empty());
     }
 

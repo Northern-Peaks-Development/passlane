@@ -371,7 +371,7 @@ SIM="$PWD/target/debug/examples/sim-app"; AG="$PWD/target/debug/passlane-agent" 
 - **Answer an approval**: by default the block shows only the QR code, no link. While
   the command waits at `> Paste the approval response (empty to cancel) [input is not
   shown]:`, take the link from a second shell (same environment, no pty needed):
-  `$P approvals pending` lists the request (`<id> … awaiting the approver`), `$P approvals
+  `$P approvals pending` lists the request (`<id> … awaiting approval`), `$P approvals
   link <id>` prints its link. `$SIM answer '<link>' --state $S/sim.json` prints the
   response on its last line; send it and Enter to the waiting command. A "create the key"
   request (`vault add`, `init`, `hwkey add --phone`) needs `--scan-back`; `--timed <secs>`
@@ -434,8 +434,9 @@ SIM="$PWD/target/debug/examples/sim-app"; AG="$PWD/target/debug/passlane-agent" 
   password and the key on your phone, so it was not added, and the vault file was not changed.`), with `Your phone finds the key of a vault by where its file
   is: …` unless the paste was cancelled. A file at another path on B is asked for under another
   id, and the simulator says `this app holds no key for vault '<id>'`.
-- **The approval page is no holder** (#149). `$P approvals enroll` pins the page for reveals
-  only. With only the page pinned, `hwkey add --phone` and the phone step of `vault add`
+- **The approval page is no holder** (#149). `$P approvals enroll` enrolls the page for reveals
+  only (`The approval page '<label>' (key id …) is enrolled. …`; `approvals list` shows it under
+  `Approval page:`, phones under `Paired phones:`). With only the page enrolled, `hwkey add --phone` and the phone step of `vault add`
   print `No phone is paired yet, so pair first: …` and pair; with phones paired the question
   is `Which phone?` and the page is not listed. `--approver <the page's label>` ends, before
   the master-password prompt, with `'<label>' is the approval page, which approves reveals

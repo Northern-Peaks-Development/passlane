@@ -312,8 +312,8 @@ impl Action for ApproveAction {
                     log.log_decision(&rid, &vault, &entry, &field, AgentPolicy::Ask, false);
                     let why = reason.map(|r| format!(" Reason: {r}.")).unwrap_or_default();
                     return Err(Error::new(&format!(
-                        "The approver denied revealing the {field} of '{entry}' in vault \
-                         '{vault}' (request {}…). The entry stays withheld.{why}",
+                        "Denied: revealing the {field} of '{entry}' in vault '{vault}' \
+                         (request {}…). The entry stays withheld.{why}",
                         rid_short(&rid)
                     )));
                 }

@@ -366,7 +366,7 @@ impl HwKeyAction {
         let held = Holder::of(&holder);
         let holder_kid = holder
             .enc_kid()
-            .map_err(|e| Error::new(&format!("the pinned approver's key is unusable: {e}")))?;
+            .map_err(|e| Error::new(&format!("the paired phone's key is unusable: {e}")))?;
 
         let dir = crate::approvals::state_dir();
         let source = Arc::new(LinkTransport::new(
@@ -430,7 +430,7 @@ impl HwKeyAction {
         let held = Holder::of(&holder);
         let holder_kid = holder
             .enc_kid()
-            .map_err(|e| Error::new(&format!("the pinned approver's key is unusable: {e}")))?;
+            .map_err(|e| Error::new(&format!("the paired phone's key is unusable: {e}")))?;
         let source = crate::actions::vault::link_transport(holder);
         use_existing_phone_key(
             &config,
@@ -835,7 +835,7 @@ pub(crate) fn choose_registered_holder(
             many.iter()
                 .find(|peer| peer.label == choice)
                 .cloned()
-                .ok_or_else(|| Error::new("internal: the chosen approver disappeared"))
+                .ok_or_else(|| Error::new("internal: the chosen phone disappeared"))
         }
     }
 }
@@ -1001,7 +1001,7 @@ pub(crate) fn settle_holder(
             many.iter()
                 .find(|peer| peer.label == choice)
                 .cloned()
-                .ok_or_else(|| Error::new("internal: the chosen approver disappeared"))
+                .ok_or_else(|| Error::new("internal: the chosen phone disappeared"))
         }
     }
 }
