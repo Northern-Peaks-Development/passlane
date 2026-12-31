@@ -22,6 +22,11 @@ use passlane_agent::server::{AgentConfig, AgentServer};
 use passlane_approval::message::Scope;
 use zeroize::Zeroizing;
 
+/// How long a test waits for something that must happen before it says
+/// that it did not: far longer than a loaded machine needs. Nothing is
+/// ever this late in a run that passes.
+const GIVE_UP: Duration = Duration::from_secs(60);
+
 /// A server running on its own thread with a millisecond sweep, plus the
 /// handle to stop it.
 struct RunningAgent {
@@ -51,7 +56,7 @@ impl RunningAgent {
             server.serve().expect("serve");
         });
         // The socket must exist before clients connect.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + GIVE_UP;
         while !socket.exists() {
             assert!(Instant::now() < deadline, "server never bound the socket");
             std::thread::sleep(Duration::from_millis(5));
@@ -71,7 +76,7 @@ impl RunningAgent {
     fn stop(&self) {
         self.handle.stop();
         // serve() returns shortly after stop.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + GIVE_UP;
         while self.socket.exists() {
             assert!(
                 Instant::now() < deadline,
@@ -440,17 +445,18 @@ fn reveal_sessions_cover_entry_and_field_once_or_timed() {
 #[test]
 fn timed_sessions_expire_and_notify_subscribers() {
     let agent = RunningAgent::start();
-    let mut owner = agent.client();
-    let created = owner
+    // Subscribed before the session exists: an event sent earlier than
+    // the subscription is never seen, and the session is short-lived.
+    let mut events = agent.client().subscribe().unwrap();
+    events.set_read_timeout(GIVE_UP).unwrap();
+    let mut watcher = agent.client();
+    let created = watcher
         .create_session(
             "work",
             unlock_grant("expiring-pw"),
             Scope::Timed { seconds: 1 },
         )
         .unwrap();
-
-    let mut events = owner.subscribe().unwrap();
-    let mut watcher = agent.client();
     watcher
         .create_session(
             "other",
@@ -459,20 +465,11 @@ fn timed_sessions_expire_and_notify_subscribers() {
         )
         .unwrap();
 
-    // Wait past the expiry (sweeper runs every 20ms).
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut got_expired = false;
-    while Instant::now() < deadline {
-        if matches!(
-            events.next_event(),
-            Ok(Event::SessionExpired { id, .. }) if id == created.id
-        ) {
-            got_expired = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
+    // The first session to expire is the short one.
+    match events.next_event() {
+        Ok(Event::SessionExpired { id, .. }) => assert_eq!(id, created.id),
+        other => panic!("subscriber must see SessionExpired, got {other:?}"),
     }
-    assert!(got_expired, "subscriber must see SessionExpired");
 
     // The expired session is gone...
     assert!(
@@ -575,7 +572,11 @@ fn duration_cap_is_enforced() {
 /// it afterwards.
 #[test]
 fn an_unused_once_session_ends_at_its_deadline() {
-    let agent = RunningAgent::start_with_cap(1);
+    let agent = RunningAgent::start_with_cap(2);
+    // Subscribed before the sessions exist, so that neither expiry can
+    // come before the subscription.
+    let mut events = agent.client().subscribe().unwrap();
+    events.set_read_timeout(GIVE_UP).unwrap();
     let mut owner = agent.client();
     let seed = "ab".repeat(32);
     let once = owner
@@ -586,21 +587,25 @@ fn an_unused_once_session_ends_at_its_deadline() {
         )
         .unwrap();
     let timed = owner
-        .create_session("work", unlock_grant("pw"), Scope::Timed { seconds: 1 })
+        .create_session("work", unlock_grant("pw"), Scope::Timed { seconds: 2 })
         .unwrap();
-    assert!(once.expires_at.is_some());
+    let once_deadline = once.expires_at.expect("a deadline");
     let listed = owner.list_sessions().unwrap();
-    assert_eq!(listed.len(), 2);
+    // Both wait until their deadline. On a slow machine it can be over by
+    // now; it was not when the agent answered if it is not over here. The
+    // once session was created first, so its deadline is the earlier one.
+    if unix_now() < once_deadline {
+        assert_eq!(listed.len(), 2);
+    }
 
-    let mut events = owner.subscribe().unwrap();
     let mut expired = Vec::new();
-    let give_up = Instant::now() + Duration::from_secs(10);
     while expired.len() < 2 {
-        assert!(Instant::now() < give_up, "both sessions must expire");
-        if let Ok(Event::SessionExpired { id, .. }) = events.next_event() {
-            expired.push(id);
+        match events.next_event() {
+            Ok(Event::SessionExpired { id, .. }) => expired.push(id),
+            other => panic!("both sessions must expire, got {other:?}"),
         }
     }
+    assert!(unix_now() >= once_deadline, "not before the deadline");
     assert!(expired.contains(&once.id), "the once session expired too");
     assert!(expired.contains(&timed.id));
 
@@ -671,7 +676,7 @@ fn stale_socket_from_a_crashed_agent_is_replaced() {
     let server = AgentServer::bind(config).expect("stale socket must be replaced");
     let handle = server.handle();
     let thread = std::thread::spawn(move || server.serve().unwrap());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + GIVE_UP;
     while !socket.exists() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(5));
@@ -849,18 +854,30 @@ fn client_refuses_untrusted_sockets() {
 #[test]
 fn an_event_stream_is_not_subject_to_the_request_timeout() {
     let agent = RunningAgent::start();
-    let mut subscriber = agent.client();
-    subscriber
-        .set_request_timeout(Duration::from_millis(200))
-        .expect("short request timeout");
-    let created = subscriber
+    let created = agent
+        .client()
         .create_session("work", unlock_grant("pw"), Scope::Timed { seconds: 600 })
         .unwrap();
-    let mut events = subscriber.subscribe().unwrap();
+    // The subscription itself is a request, and has to be answered within
+    // the short timeout: a machine too slow for it gets a longer one.
+    let mut request_timeout = Duration::from_millis(200);
+    let mut events = loop {
+        let mut subscriber = agent.client();
+        subscriber
+            .set_request_timeout(request_timeout)
+            .expect("short request timeout");
+        match subscriber.subscribe() {
+            Ok(events) => break events,
+            Err(AgentError::TimedOut(_)) if request_timeout < GIVE_UP => {
+                request_timeout = (request_timeout * 2).min(GIVE_UP);
+            }
+            Err(e) => panic!("the subscription must be accepted: {e}"),
+        }
+    };
     let waiter = std::thread::spawn(move || events.next_event());
 
     // Nothing happens for far longer than the request timeout.
-    std::thread::sleep(Duration::from_millis(700));
+    std::thread::sleep(request_timeout * 7 / 2);
     agent.client().revoke_session(&created.id).unwrap();
 
     match waiter.join().unwrap() {
@@ -875,9 +892,7 @@ fn stopping_the_agent_closes_open_connections() {
     let agent = RunningAgent::start();
     let client = agent.client();
     let mut events = client.subscribe().unwrap();
-    events
-        .set_read_timeout(std::time::Duration::from_secs(5))
-        .unwrap();
+    events.set_read_timeout(GIVE_UP).unwrap();
     // Server stops: the subscriber must see EOF promptly (its socket is
     // shut down) instead of waiting forever.
     agent.stop();
@@ -951,21 +966,31 @@ fn a_response_key_is_gone_at_its_deadline() {
     let agent = RunningAgent::start();
     let mut client = agent.client();
     let rid = "ab".repeat(16);
-    let deadline = unix_now() + 2;
-    client
-        .hold_response_key(&rid, "work", &"5a".repeat(32), deadline)
-        .unwrap();
-    assert!(client.response_key(&rid).is_ok());
+    let key = "5a".repeat(32);
+    // Held and read back before the deadline. If the deadline is over
+    // when both answers are in, they say nothing: once more, with a later
+    // one. (The agent erases the key of the round before by itself.)
+    let mut lifetime = 2;
+    let deadline = loop {
+        let deadline = unix_now() + lifetime;
+        let held = client.hold_response_key(&rid, "work", &key, deadline);
+        let read = client.response_key(&rid);
+        if unix_now() < deadline {
+            held.unwrap();
+            assert_eq!(*read.unwrap(), key);
+            break deadline;
+        }
+        lifetime *= 2;
+        assert!(lifetime < 100, "the agent never answered in time");
+    };
 
-    let give_up = Instant::now() + Duration::from_secs(10);
-    while unix_now() <= deadline {
-        assert!(Instant::now() < give_up);
+    while unix_now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(no_key(client.response_key(&rid)));
     // And a deadline that has passed is not accepted at all.
     assert!(matches!(
-        client.hold_response_key(&rid, "work", &"5a".repeat(32), unix_now()),
+        client.hold_response_key(&rid, "work", &key, unix_now()),
         Err(AgentError::Server {
             code: ErrorCode::Expired,
             ..
@@ -983,7 +1008,7 @@ fn key_material_never_reaches_disk() {
     let server = AgentServer::bind(config).unwrap();
     let handle = server.handle();
     let thread = std::thread::spawn(move || server.serve().unwrap());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + GIVE_UP;
     while !socket.exists() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(5));
