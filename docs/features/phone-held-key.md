@@ -785,29 +785,28 @@ the approval flow instead of failing with a misleading wrong-password
 error. The holder-side vault id is derived from the holder and the
 vault's path — the directory resolved, the spoken file name kept — so
 equivalent spellings (`./vault.kdbx`, a symlinked directory) derive the
-same id; the same phone, a different path, is an honest refusal:
+same id. A file at a different path needs the id given with
+`--vault-id` (see the next section); without it the same phone refuses:
 
 ```
 The approval was denied: …. The vault did not open with this master password and
 the key on your phone, so it was not added, and the vault file was not changed.
-Your phone finds the key of a vault by where its file is: the file must be at the
-same path here (/Users/me/Sync/work.kdbx) as on the computer where the key was
-created.
+Your phone finds the key by an id made from the path of the vault file on the
+computer where the key was created. If the path there is not the same as here
+(/Users/me/Sync/work.kdbx), run 'passlane vault info' for the vault there and give
+the vault id it shows: 'passlane vault add work --vault-id <ID>'.
 ```
 
 With no phone paired here, a message says to pair the phone that holds
-the key and names the same condition, and the question is asked again:
+the key, and the question is asked again:
 
 ```
 No phone is paired on this computer, so the phone that holds the key of this
 vault cannot be asked. Pair that phone with 'passlane approvals pair', then add
-the vault again. Your phone finds the key of a vault by where its file is: …
+the vault again.
 ```
 
-When the file cannot be at the same path, the key is taken off the vault
-where it was created (`passlane hwkey remove`, or `--secret` with the
-recovery sheet) and a new one is created for the new path. The next
-section is the second computer from start to end.
+The next section is the second computer from start to end.
 
 ## On a second computer (passlane#230)
 
@@ -821,13 +820,15 @@ hold:
   on its own (`passlane approvals pair`, or `hwkey use --phone`, which
   pairs first when no phone is paired); a pairing is between one
   computer and one phone.
-- **The vault file has the same path on both computers.** The phone keeps
-  the key under an id made from the phone and the file's path (its
-  directory resolved, so `./work.kdbx` or a symlinked directory count as
-  the same place). A path under the home folder, such as iCloud Drive's
-  `~/Library/Mobile Documents/com~apple~CloudDocs/`, is the same only when
-  the user name is the same on both computers. `passlane vault info
-  <name>` on the first computer shows the path (`Location`).
+- **The second computer knows the vault's id.** The phone keeps the key
+  under an id made from the phone and the file's path on the computer
+  that created the key (its directory resolved, so `./work.kdbx` or a
+  symlinked directory count as the same place). A file at the same path
+  on the second computer gives the same id, and nothing has to be said.
+  At another path the id is given with `--vault-id`, see below. A path
+  under the home folder, such as iCloud Drive's `~/Library/Mobile
+  Documents/com~apple~CloudDocs/`, is the same only when the user name is
+  the same on both computers.
 - **The app allows the second computer.** A key may be used by the
   computer that created it. The first open or save from another paired
   computer asks on the phone, once, whether that computer may use the key
@@ -874,6 +875,34 @@ two ways:
   `passlane vault add <name>` (`Existing`, `Phone`) gives the same result;
   `vault remove` never deletes the file.
 
+**The file is at another path** (passlane#236). `passlane vault info` on
+the computer where the key was created shows the id:
+
+```
+$ passlane vault info work
+Name:         work
+Location:     /Users/ada/Sync/work.kdbx
+…
+Phone key:    held by 'iPhone', since 2026-12-31
+Vault id:     5b0c1c9e6f0d4a7b8e2f3a4d5c6b7a89
+```
+
+The second computer takes it in either way of registering the vault:
+
+```
+passlane hwkey use --phone --vault-id 5b0c1c9e6f0d4a7b8e2f3a4d5c6b7a89
+passlane vault add work --vault-id 5b0c1c9e6f0d4a7b8e2f3a4d5c6b7a89
+```
+
+The id is not a secret: every request to the phone carries it, and
+without the phone's approval it opens nothing. It is recorded only after
+the vault opened with it, and later opens and saves use it. With
+`--vault-id`, `vault add` does not ask `New` or `Existing`, nor for the
+second factor: only an existing vault with a key on a phone has an id. If
+no phone is paired, it ends and says how to pair one. `vault info` shows
+no id for a key recorded by a build from before ids existed; the phone
+keeps that key under the vault's name.
+
 With no phone paired, the message of the failed open names both ways:
 
 ```
@@ -892,10 +921,20 @@ When the vault did not open, nothing is recorded:
 
 ```
 The approval was denied: …. The vault did not open with that, so nothing was
-recorded, and the vault file was not changed. Your phone finds the key of a
-vault by where its file is: the file must be at the same path here
-(/Users/me/Sync/work.kdbx) as on the computer where the key was created.
+recorded, and the vault file was not changed. Your phone finds the key by an id
+made from the path of the vault file on the computer where the key was created. If
+the path there is not the same as here (/Users/me/Sync/work.kdbx), run 'passlane
+vault info' for the vault there and give the vault id it shows: 'passlane --vault
+work hwkey use --phone --vault-id <ID>'.
 ```
+
+The app shows an error and has nothing to paste when it does not hold the
+key. An empty paste then ends the command, and the same sentences follow
+after `If your phone said that it does not hold the key:`.
+
+With an id given, the end is about the id instead: `The vault id given was
+…: check that 'passlane vault info' shows the same id for the vault on the
+computer where the key was created, and that this phone holds the key.`
 
 What was checked, with two scratch home folders as the two computers and
 the simulated phone (`examples/sim-app.rs`, which asks the app's one-time
@@ -921,7 +960,9 @@ refuses):
    opens.`, and C opens it.
 6. The file copied to another path on B: `hwkey use --phone` (and `vault
    add`, `Existing`, `Phone`) ask under another id, for which the phone
-   has no key, and nothing is recorded.
+   has no key, and nothing is recorded. With the id that `vault info`
+   shows on A, `hwkey use --phone --vault-id` and `vault add --vault-id`
+   open the vault at that path, and B saves there.
 
 `a_phone_keyed_vault_opens_and_saves_on_a_second_computer_at_the_same_path`
 (`src/actions/vault.rs`) runs steps 1, 2, 4 and 6 as a unit test.

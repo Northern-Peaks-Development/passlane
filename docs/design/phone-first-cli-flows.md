@@ -1272,9 +1272,7 @@ After:
 
 ```
 No phone is paired on this computer, so the phone that holds the key of this vault cannot be asked.
-Pair that phone with 'passlane approvals pair', then add the vault again. Your phone finds the key of a
-vault by where its file is: the file must be at the same path here (/Users/ada/Sync/work.kdbx) as on
-the computer where the key was created.
+Pair that phone with 'passlane approvals pair', then add the vault again.
 That second factor cannot be used now. Choose again.
 ```
 
@@ -1287,13 +1285,26 @@ the one that holds its key, and the vault file must be at the same location it w
 phone otherwise does not recognize this vault.
 ```
 
-After (the sentence about the path is left out when the approval was cancelled):
+After (the app has nothing to paste for a key it does not hold, so there the approval ends cancelled; the
+sentences about the id then begin with `If your phone said that it does not hold the key:`):
 
 ```
 The approval was denied: …. The vault did not open with this master password and the key on your phone,
-so it was not added, and the vault file was not changed. Your phone finds the key of a vault by where
-its file is: the file must be at the same path here (/Users/ada/Sync/work.kdbx) as on the computer
-where the key was created.
+so it was not added, and the vault file was not changed. Your phone finds the key by an id made from
+the path of the vault file on the computer where the key was created. If the path there is not the same
+as here (/Users/ada/Sync/work.kdbx), run 'passlane vault info' for the vault there and give the vault
+id it shows: 'passlane vault add work --vault-id <ID>'.
+```
+
+The id (#236) is the way forward for a file at another path, such as a synced folder under the home
+folder of another user name. `vault info` shows it under the phone key, as `Vault id:`, and `hwkey use
+--phone` and `vault add` take it as `--vault-id <ID>`. `vault add --vault-id` asks neither `New` or
+`Existing` nor the second factor, since the id answers both. When the vault does not open with a given
+id, the last sentences are about the id:
+
+```
+The vault id given was 5b0c1c9e6f0d4a7b8e2f3a4d5c6b7a89: check that 'passlane vault info' shows the same
+id for the vault on the computer where the key was created, and that this phone holds the key.
 ```
 
 ## 11. Implementation issues
