@@ -237,7 +237,7 @@ fn prove_enrollment(
     recording: &EnrollingSource,
 ) -> Result<(), ProofFailure> {
     let (seed, answer) = recording.recorded.lock().unwrap().clone().ok_or_else(|| {
-        ProofFailure::Failed(Error::new("the save did not ask the holder for an answer"))
+        ProofFailure::Failed(Error::new("the save did not ask your phone for an answer"))
     })?;
     let on_disk = kdf_seed::read_kdf_seed(&config.path).map_err(|e| {
         ProofFailure::Failed(Error::new(&format!(
@@ -263,7 +263,7 @@ fn prove_enrollment(
     ) {
         Ok(_) => Ok(()),
         Err(e) => Err(ProofFailure::Failed(Error::new(&format!(
-            "the re-keyed vault did not open with the holder's answer: {}",
+            "the re-keyed vault did not open with your phone's answer: {}",
             e.message
         )))),
     }
@@ -522,7 +522,7 @@ mod tests {
             &config,
             &mut held_vault,
             &primed_recording(seed),
-            Error::new("the re-keyed vault did not open with the holder's answer: no"),
+            Error::new("the re-keyed vault did not open with your phone's answer: no"),
         );
         assert!(
             err.message
@@ -554,7 +554,7 @@ mod tests {
             &config,
             &mut vault,
             &primed_recording(seed),
-            Error::new("the re-keyed vault did not open with the holder's answer: no"),
+            Error::new("the re-keyed vault did not open with your phone's answer: no"),
         );
         assert!(
             err.message.contains("the vault is as it was"),

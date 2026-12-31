@@ -539,7 +539,7 @@ Commands:
   export       Exports the vault contents to a CSV file.
   gen          Generate a random password and copy it to the clipboard.
   approve      Verify an approval response pasted from the approval page and release the pending request it answers.
-  approvals    Manage approvers for the link transport: pair the iOS app or enroll the approval page, list pins, inspect pending requests.
+  approvals    Manage what approves requests: pair the Passlane app on your phone or enroll the approval page, list, rename and remove them, inspect pending requests.
   repl         Launch the interactive REPL session.
   completions  Generate shell completions and save to ~/.passlane/. Shows the line to add to your shell rc file.
   help         Print this message or the help of the given subcommand(s)

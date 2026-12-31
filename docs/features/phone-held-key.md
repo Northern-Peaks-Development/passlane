@@ -223,12 +223,12 @@ the point (#61 finding 4). Two paths deliver it to the command that
 needs it:
 - **Interactive terminal**: the response is pasted into the waiting
   command and consumed on the spot. One paste, one verdict: a rejected
-  paste ends the command — the message names which request the blob
+  paste ends the command — the message names which request the response
   answered (the rid travels in the response envelope header, decodable
   even on a rejection) versus which one the prompt waited for, with the
-  re-run guidance. There is no re-prompt; the recovery for a dead blob
+  re-run guidance. There is no re-prompt; the recovery for a dead response
   is a fresh request, and that comes from re-running the command.
-  The exceptions that stay live — pastes that are not dead blobs but
+  The exceptions that stay live — pastes that are not dead responses but
   the wrong *kind* of string, refused with guidance while the prompt
   keeps waiting for the response the phone app copies after approving:
   - the recovery sheet's **secret** — 40 hex characters, bare or as the
@@ -252,7 +252,7 @@ needs it:
   editor that redraws its prompt per keystroke left a partial copy of
   the paste behind for every pasted character, some of them over lines
   printed earlier. Every long-paste prompt (the approval response, the
-  pairing response of `approvals pair`, the enrollment blob of
+  pairing response of `approvals pair`, the enrollment response of
   `approvals enroll`, and `passlane approve` run without `--response`)
   therefore reads its line the way a password is read: the prompt says
   `[input is not shown]`, nothing of the paste is written to the
@@ -395,8 +395,8 @@ fresh request.
    several phones, `--approver <label>` picks one (choosing needs a
    terminal). Pairing itself is the SPEC §5 ceremony: the QR-borne
    pairing secret, the CLI-side confirmation code, then the mutual code
-   the app shows from the response — the pin is stored only when both
-   match. The phone is pinned under the name it reports, or under
+   the app shows from the response — the phone is paired only when both
+   match. The phone is paired under the name it reports, or under
    `--label <NAME>`; see [Names of paired phones](#names-of-paired-phones).
 2. The app creates the secret and shows the **recovery sheet**. The
    enrollment request is not answered until the sheet has been scanned
@@ -587,7 +587,9 @@ and the pairing codes do not cover the name.
 
 Names are unique, not empty, and one line of text. `approvals enroll`
 refuses the name of a paired phone; enrolling the page again under its
-own label replaces its pin, as before.
+own name replaces the earlier enrollment, as before. `approvals list`
+shows the page under a heading of its own, `Approval page:`, after
+`Paired phones:`.
 
 ## This computer's name and key id (passlane#162)
 
@@ -618,7 +620,7 @@ paired, and the first 8 characters of the computer's key id.
 
   ```
   $ passlane approvals list
-  Pinned approvers:
+  Paired phones:
     iPhone (paired 2026-12-28 17:52 UTC)
   This computer: ada on Ada’s MacBook Pro (key id 2383a4c0)
   ```
@@ -699,7 +701,7 @@ The new vault's file is written, opening with the master password (and
 keyfile) alone, **before** the second factor is asked about, so neither
 the phone nor a hardware key is involved until the file exists.
 Choosing the phone pairs it inline (the SPEC §5 ceremony, when no
-approver is pinned yet) and runs the enrollment ceremony — the recovery
+phone is paired yet) and runs the enrollment ceremony — the recovery
 sheet and its scan-back, then the one approval whose answer re-keys the
 vault: the re-key rides that
 single create-key approval (this machine never sees the secret), and the
@@ -934,7 +936,7 @@ after `If your phone said that it does not hold the key:`.
 
 With an id given, the end is about the id instead: `The vault id given was
 …: check that 'passlane vault info' shows the same id for the vault on the
-computer where the key was created, and that this phone holds the key.`
+computer where the key was created, and that your phone holds the key.`
 
 What was checked, with two scratch home folders as the two computers and
 the simulated phone (`examples/sim-app.rs`, which asks the app's one-time

@@ -1165,8 +1165,9 @@ and once it is answered:
 > Name for this phone: iPhone 2
 This computer: ada on Ada’s MacBook Pro (key id 2383a4c0)
 The app lists this computer under that name, with the same key id.
-Pinned approver 'iPhone 2' (7c886a02). Approval requests will now be sealed to it; run 'passlane
-approvals list' to see the pin.
+Your phone 'iPhone 2' (key id 7c886a02) is paired. It can hold the key of a vault ('passlane hwkey add
+--phone'), and requests to reveal an entry go to it from now on. 'passlane approvals list' shows the
+paired phones.
 ```
 
 The two `This computer` lines end every pairing, also the one inside `vault add`, `init`,
@@ -1176,17 +1177,23 @@ list. `approvals list` ends with the first of the two lines:
 
 ```
 $ passlane approvals list
-Pinned approvers:
+Paired phones:
   iPhone (paired 2026-12-09 08:02 UTC)
   iPhone 2 (paired 2026-12-28 17:52 UTC)
 This computer: ada on Ada’s MacBook Pro (key id 2383a4c0)
 ```
 
-A paired phone is renamed with `approvals rename`:
+An enrolled approval page is listed after the phones, under `Approval page:`, with `enrolled` in
+place of `paired`. With nothing paired or enrolled the list says `No phone is paired.` and how to
+pair one.
+
+A paired phone is renamed with `approvals rename` and removed with `approvals remove`:
 
 ```
 $ passlane approvals rename 'iPhone 2' 'Work phone'
 Phone 'iPhone 2' renamed to 'Work phone'.
+$ passlane approvals remove 'Work phone'
+Phone 'Work phone' is no longer paired.
 ```
 
 ### 10.11 A second computer: the failed open and `hwkey use --phone`
@@ -1304,7 +1311,7 @@ id, the last sentences are about the id:
 
 ```
 The vault id given was 5b0c1c9e6f0d4a7b8e2f3a4d5c6b7a89: check that 'passlane vault info' shows the same
-id for the vault on the computer where the key was created, and that this phone holds the key.
+id for the vault on the computer where the key was created, and that your phone holds the key.
 ```
 
 ## 11. Implementation issues

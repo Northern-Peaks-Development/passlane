@@ -113,15 +113,15 @@ owner-only.
 
 ## The `ask` flow
 
-The approval link transport (passlane#51) carries `ask` requests to a
-human approver over the cheapest possible channel: the CLI prints the
-request as a terminal QR plus a copyable link, the approver opens it on
+The approval link transport (passlane#51) carries `ask` requests to
+the vault's owner over the cheapest possible channel: the CLI prints the
+request as a terminal QR plus a copyable link, the owner opens it on
 the [static approval page] or in the iOS app, decides, and
-pastes the signed reply back. One-time setup — either approver:
+pastes the signed reply back. One-time setup, one of these:
 
 ```
 passlane approvals pair       # pair the iOS app (QR + mutual confirmation codes)
-passlane approvals enroll     # or pin the approval page (ECDH + passkey ceremony)
+passlane approvals enroll     # or enroll the approval page (ECDH + passkey ceremony)
 ```
 
 Reveals are all the approval page approves: its answer is a decision and
@@ -132,7 +132,7 @@ of that kind that reaches the page is answered with a message that says
 so ([phone-held-key.md](phone-held-key.md#the-approval-page-holds-no-vault-key-passlane149)).
 
 State lives under `~/.passlane` (override with `PASSLANE_APPROVALS_DIR`):
-the CLI's protocol identity (`approval_identity.json`), pinned approvers
+the CLI's protocol identity (`approval_identity.json`), the paired phones and approval page
 (`approval_peers.json`), the replay store (`.approval_nonces`) and
 pending requests (`approval_pending.json`). See
 `crates/passlane-approval/SPEC.md` for the protocol itself.
@@ -199,7 +199,7 @@ read the identity at all.
      one reveal.
 
    Otherwise the CLI appends an **approval request** to the approval log
-   and — when an approver is pinned — emits the request envelope over
+   and — when a phone is paired or the approval page enrolled — emits the request envelope over
    the link transport: the link goes to **stdout** (an agent can relay it
    in the chat the owner already uses), the QR to **stderr** (for the
    human at the terminal to scan — so only when stderr is a terminal
@@ -241,12 +241,12 @@ read the identity at all.
    request id must match a pending request — and releases it: an `Allow`
    becomes a **single-use grant** for exactly that entry and field.
 5. The agent re-runs the original command and receives the secret. The
-   grant is consumed by that one reveal; a replayed response blob is
+   grant is consumed by that one reveal; a replayed response is
    refused (`already approved` / replay), so the CLI proceeds exactly
    once. A single-use grant never funds the continuous TOTP code view —
    that asks for `show -o --once` (one code) or a session.
 
-Without a pinned approver (or with the transport unavailable) the flow
+With no phone paired and no approval page enrolled (or with the transport unavailable) the flow
 falls back to the pre-link behavior: the request is recorded in the log
 and the owner performs the reveal interactively themselves
 (`passlane show '<entry>'`), or switches the entry to `agent = allow`.

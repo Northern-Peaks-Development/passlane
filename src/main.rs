@@ -454,23 +454,23 @@ pub fn cli() -> Command {
         .subcommand(
             Command::new("approve")
                 .about("Verify an approval response pasted from the approval page and release the pending request it answers.")
-                .long_about("Verifies the response envelope against the pinned approver keys (replay-protected, request-id matched), then releases the pending request: an Allow turns into a grant the original command consumes on re-run. At a terminal the response is pasted at a prompt (one that does not echo it, on macOS and Linux). Without a terminal it is read from standard input: 'passlane approve --response -', or just 'passlane approve'. '--response @FILE' reads it from a file and removes the file. Giving the response itself as the argument still works and is deprecated.")
+                .long_about("Verifies the response envelope against the keys of your paired phone or the approval page (replay-protected, request-id matched), then releases the pending request: an Allow turns into a grant the original command consumes on re-run. At a terminal the response is pasted at a prompt (one that does not echo it, on macOS and Linux). Without a terminal it is read from standard input: 'passlane approve --response -', or just 'passlane approve'. '--response @FILE' reads it from a file and removes the file. Giving the response itself as the argument still works and is deprecated.")
                 .arg(arg!(
                     --response [RESPONSE] "Where the response is: '-' (or no value) for standard input, or @FILE for a file that is removed once read. Omit it at a terminal to paste the response at a prompt."
                 ).required(false).num_args(0..=1).default_missing_value("-"))
         )
         .subcommand(
             Command::new("approvals")
-                .about("Manage approvers for the link transport: pair the iOS app or enroll the approval page, list pins, inspect pending requests.")
+                .about("Manage what approves requests: pair the Passlane app on your phone or enroll the approval page, list, rename and remove them, inspect pending requests.")
                 .subcommand_required(true)
                 .arg_required_else_help(true)
                 .subcommand(
                     Command::new("pair")
-                        .about("Pair the iOS app as an approver (SPEC §5: QR-borne pairing secret, mutual confirmation codes).")
+                        .about("Pair the Passlane app on your phone with this computer (SPEC §5: QR-borne pairing secret, mutual confirmation codes).")
                         .long_about(
                             "Prints a pairing link and terminal QR for the passlane app. The app scans it, \
                              both sides show two confirmation codes, and its sealed pairing response is \
-                             pasted back here; the pin is stored only after the mutual code is \
+                             pasted back here; the phone is paired only after the mutual code is \
                              confirmed. The pairing secret and the request envelope ride the URL \
                              fragment, so the domain never sees either. To approve reveals without the app \
                              there is the approval page: 'passlane approvals enroll'."
@@ -483,15 +483,15 @@ pub fn cli() -> Command {
                 )
                 .subcommand(
                     Command::new("enroll")
-                        .about("Pin the static approval page as an approver (SPEC §6: ECDH key + passkey binding ceremony).")
-                        .long_about("Prints an enrollment link for the approval page. The page enrolls a WebCrypto ECDH encryption key and a WebAuthn passkey, and its passkey signs SHA-256(enrollment_nonce ‖ ECDH public key); the pasted blob is verified and both keys pinned before any approval travels.")
+                        .about("Enroll the approval page, which approves reveals and holds no vault key (SPEC §6: ECDH key + passkey binding ceremony).")
+                        .long_about("Prints an enrollment link for the approval page. The page enrolls a WebCrypto ECDH encryption key and a WebAuthn passkey, and its passkey signs SHA-256(enrollment_nonce ‖ ECDH public key); the pasted enrollment response is verified, and both keys are stored, before any approval travels.")
                         .arg(arg!(
                             --page <URL> "Approval page base URL. Defaults to $PASSLANE_APPROVAL_PAGE, then https://approve.northernpeaks.dev."
                         ))
                 )
                 .subcommand(
                     Command::new("list")
-                        .about("List pinned approvers.")
+                        .about("List the paired phones, the approval page and this computer's name and key id.")
                 )
                 .subcommand(
                     Command::new("pending")
@@ -499,7 +499,7 @@ pub fn cli() -> Command {
                 )
                 .subcommand(
                     Command::new("link")
-                        .about("Print the link of a still-pending request again, to relay it to the approver (unlock and save requests of a phone-held key included).")
+                        .about("Print the link of a still-pending request again, to relay it to your phone or the approval page (open and save requests of a phone-held key included).")
                         .arg(arg!(<RID> "Request id, or its first characters as 'approvals pending' shows them."))
                 )
                 .subcommand(
@@ -510,8 +510,8 @@ pub fn cli() -> Command {
                 )
                 .subcommand(
                     Command::new("remove")
-                        .about("Forget a pinned approver.")
-                        .arg(arg!(<LABEL> "Label of the approver to remove."))
+                        .about("Remove a paired phone or the approval page. This computer then opens a vault whose key the phone holds only with the recovery sheet, or once the phone is paired again.")
+                        .arg(arg!(<LABEL> "Name of the phone or page, as 'approvals list' shows it."))
                 )
         )
         .subcommand(
