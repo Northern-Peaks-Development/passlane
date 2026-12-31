@@ -388,9 +388,11 @@ The phone is also the **default second factor when creating a vault**: `passlane
 ceremony during setup. Registering an existing phone-protected vault (e.g. from another machine)
 records the factor, so unlocks ask the phone instead of failing with a wrong-password error.
 
-A second computer uses the same key on the same phone: pair the phone there too, and keep the vault file at the same
-path on both computers, since the phone finds the key by that path. The app asks once whether the new computer may use
-the key. A vault that is already registered on the second computer without the phone gets it with
+A second computer uses the same key on the same phone: pair the phone there too. The phone finds the key by a vault id
+made from the path of the vault file. If the file is at another path on the second computer (a synced folder under the
+home folder of another user name, for example), run `passlane vault info` on the first computer and give the vault id it
+shows on the second, with `passlane hwkey use --phone --vault-id <ID>` or `passlane vault add <NAME> --vault-id <ID>`.
+The app asks once whether the new computer may use the key. A vault that is already registered on the second computer without the phone gets it with
 `passlane hwkey use --phone` (it pairs the phone first when none is paired, then takes one approval; the vault file
 is not changed). See
 [docs/features/phone-held-key.md](docs/features/phone-held-key.md#on-a-second-computer-passlane230).

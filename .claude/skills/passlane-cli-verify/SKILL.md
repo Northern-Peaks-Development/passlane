@@ -431,9 +431,13 @@ SIM="$PWD/target/debug/examples/sim-app"; AG="$PWD/target/debug/passlane-agent" 
   `Vault '<name>' opens with your phone 'simulator' on this computer from now on. The vault file
   was not changed.` after `hwkey use --phone`; `… so nothing was recorded, and the vault file was
   not changed.` when it did not open (`vault add`: `… The vault did not open with this master
-  password and the key on your phone, so it was not added, and the vault file was not changed.`), with `Your phone finds the key of a vault by where its file
-  is: …` unless the paste was cancelled. A file at another path on B is asked for under another
-  id, and the simulator says `this app holds no key for vault '<id>'`.
+  password and the key on your phone, so it was not added, and the vault file was not changed.`), with `Your phone finds the key by an id made from the path of
+  the vault file …` (after a cancelled paste: `If your phone said that it does not hold the key:
+  Your phone finds …`, since neither the app nor the simulator gives a response then). A file at another path on B is asked for under
+  another id, and the simulator says `this app holds no key for vault '<id>'`; with the `Vault id:`
+  that `vault info` prints on A, `hwkey use --phone --vault-id <id>` and `vault add <name>
+  --vault-id <id>` (location, password, keyfile, then the approval; no `New`/`Existing` and no
+  factor question) open it there (#236).
 - **The approval page is no holder** (#149). `$P approvals enroll` pins the page for reveals
   only. With only the page pinned, `hwkey add --phone` and the phone step of `vault add`
   print `No phone is paired yet, so pair first: …` and pair; with phones paired the question

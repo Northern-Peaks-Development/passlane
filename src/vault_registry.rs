@@ -834,8 +834,21 @@ pub fn set_phone_key(vault_name: &str, phone_key: Option<PhoneKeyConfig>) -> Res
     set_phone_key_to(&store::dir_path(), vault_name, phone_key)
 }
 
-/// A protocol key id: 16 lower-case hex characters (the first 8 bytes of a
-/// SHA-256, hex-encoded, as `passlane_approval::keys::kid` produces).
+/// A `--vault-id` value: the id 'passlane vault info' shows on the
+/// computer where the vault's phone-held key was created (passlane#236).
+pub(crate) fn parse_vault_id(value: &str) -> Result<String, String> {
+    let id = value.trim().to_ascii_lowercase();
+    if is_holder_vault_uid(&id) {
+        Ok(id)
+    } else {
+        Err(
+            "a vault id is 32 characters, 0-9 and a-f, as 'passlane vault info' shows it on the \
+             computer where the key was created"
+                .to_string(),
+        )
+    }
+}
+
 /// A holder-side vault identity: 32 lower-case hex characters.
 pub(crate) fn is_holder_vault_uid(value: &str) -> bool {
     value.len() == 32

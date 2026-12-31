@@ -26,7 +26,7 @@ impl Action for InitAction {
         // its own last line under the closing summary.
         Ok(format!(
             "{}\n\n{}",
-            setup_vault(None, self.phone_label.clone())?,
+            setup_vault(None, self.phone_label.clone(), None)?,
             SET_UP_LINE
         ))
     }
