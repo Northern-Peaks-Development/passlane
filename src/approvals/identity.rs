@@ -212,7 +212,7 @@ fn read_file(path: &Path) -> Result<OnDisk, String> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => Zeroizing::new(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(OnDisk::Nothing),
-        Err(e) => return Err(e.to_string()),
+        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
     };
     if let Ok(secret) = serde_json::from_slice::<SecretKeys>(&bytes) {
         return secret.keys().map(OnDisk::Private);

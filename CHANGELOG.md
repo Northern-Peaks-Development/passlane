@@ -60,7 +60,7 @@ Your vaults and `~/.passlane` stay as they are, and nothing has to be converted.
 - Ctrl+C or Esc at a prompt ends the command with `Cancelled.` and a non-zero exit code (130 for Ctrl+C).
 - Ctrl+C works in the REPL after a password was copied to the clipboard.
 - `hwkey remove --secret` takes a secret that is pasted as two lines (macOS and Linux).
-- A vault file that cannot be read, for example while Dropbox is syncing it, is reported as that before the hardware key is asked for, after a few tries.
+- A vault file that cannot be read, for example while Dropbox is syncing it, is reported as that before the hardware key is asked for, after a few tries. A keyfile in a synced folder is tried again the same way, and the message names it.
 - A missed touch of a hardware key is reported as such.
 - Import and export errors name the file.
 
