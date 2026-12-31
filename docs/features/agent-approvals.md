@@ -117,7 +117,7 @@ The approval link transport (passlane#51) carries `ask` requests to
 the vault's owner over the cheapest possible channel: the CLI prints the
 request as a terminal QR plus a copyable link, the owner opens it on
 the [static approval page] or in the iOS app, decides, and
-pastes the signed reply back. One-time setup — either of:
+pastes the signed reply back. One-time setup, one of these:
 
 ```
 passlane approvals pair       # pair the iOS app (QR + mutual confirmation codes)

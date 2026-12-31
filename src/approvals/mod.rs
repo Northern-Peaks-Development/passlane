@@ -146,12 +146,13 @@ pub fn own_key_id(dir: &std::path::Path) -> Result<Option<String>, String> {
 
 /// The pinned approvers.
 pub fn load_peers_pinned(dir: &std::path::Path) -> Result<Vec<PeerPin>, String> {
-    load_peers(dir).map_err(|e| format!("could not load the paired phones: {e}"))
+    load_peers(dir).map_err(|e| format!("could not load the paired phones and approval page: {e}"))
 }
 
 /// Persist the pinned approvers.
 pub fn store_peers(dir: &std::path::Path, peers: &[PeerPin]) -> Result<(), String> {
-    save_peers(dir, peers).map_err(|e| format!("could not save the paired phones: {e}"))
+    save_peers(dir, peers)
+        .map_err(|e| format!("could not save the paired phones and approval page: {e}"))
 }
 
 /// The pinned approver requests are sealed to: the most recently paired.
