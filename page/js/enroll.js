@@ -181,20 +181,32 @@ function passkeyPubBytes(parsed) {
   return out;
 }
 
+/**
+ * The options a new passkey is created with. The browser and the password
+ * manager show `rp.name` and the user's `name` and `displayName` in their
+ * prompts and passkey lists; nothing checks them. What identifies a
+ * passkey to the page is its credential id, its user handle (`user.id`,
+ * random for every passkey) and the relying party id (the page's host):
+ * a passkey created under an earlier name keeps that name and still works.
+ */
+export function passkeyCreationOptions(hostname) {
+  return {
+    challenge: crypto.getRandomValues(new Uint8Array(32)),
+    rp: { id: hostname, name: "Passlane approvals" },
+    user: {
+      id: crypto.getRandomValues(new Uint8Array(16)),
+      name: "passlane-approval-page",
+      displayName: "Passlane approval page",
+    },
+    pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+    attestation: "none",
+    authenticatorSelection: { residentKey: "preferred", userVerification: "preferred" },
+  };
+}
+
 export async function createPasskey() {
   const credential = await navigator.credentials.create({
-    publicKey: {
-      challenge: crypto.getRandomValues(new Uint8Array(32)),
-      rp: { id: location.hostname, name: "Passlane approvals" },
-      user: {
-        id: crypto.getRandomValues(new Uint8Array(16)),
-        name: "passlane-approver",
-        displayName: "Passlane approver",
-      },
-      pubKeyCredParams: [{ type: "public-key", alg: -7 }],
-      attestation: "none",
-      authenticatorSelection: { residentKey: "preferred", userVerification: "preferred" },
-    },
+    publicKey: passkeyCreationOptions(location.hostname),
   });
   if (!credential) throw new Error("no credential was created");
   return credential;

@@ -279,9 +279,6 @@ if (process.argv.includes("--write-fixture")) {
     }
   });
   pureTest("the scripts' messages use the words the command line uses", () => {
-    // The name a new passkey is stored under in the browser or phone:
-    // stored data, not a text of the page.
-    const stored = ['"Passlane approver"'];
     for (const name of ["approve.js", "enroll.js", "handoff.js", "lib.js", "retired-keys.js"]) {
       const code = readFileSync(join(page, "js", name), "utf8")
         .replace(/\/\*[\s\S]*?\*\//g, "")
@@ -290,7 +287,7 @@ if (process.argv.includes("--write-fixture")) {
       // into its ${…} is code.
       const messages = [...code.matchAll(/"(?:[^"\\\n]|\\.)*"|`(?:[^`\\]|\\.)*`/g)]
         .map(([literal]) => literal.replace(/\$\{[^}]*\}/g, "…"))
-        .filter((literal) => literal.includes(" ") && !stored.includes(literal));
+        .filter((literal) => literal.includes(" "));
       if (["approve.js", "enroll.js", "lib.js"].includes(name)) {
         assertEq(messages.length > 3, true, `${name}: its messages are found`);
       }
