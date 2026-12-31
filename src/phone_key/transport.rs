@@ -319,7 +319,7 @@ where
 const PASTE_PROMPT: &str = "Paste the approval response (empty to cancel)";
 
 /// What ends a command whose paste prompt was left empty.
-const CANCELLED: &str = "The approval was cancelled: nothing was pasted.";
+pub(crate) const CANCELLED: &str = "The approval was cancelled: nothing was pasted.";
 
 /// What ends a command whose approval can no longer be given or pasted.
 fn expired_message(request: &PhoneRequest, exp: u64) -> String {

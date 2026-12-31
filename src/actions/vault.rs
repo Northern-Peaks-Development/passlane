@@ -1123,7 +1123,7 @@ fn added_before_cancel_note(name: &str, protection: &Protection) -> String {
 /// about to record (a cached answer came from whichever holder answered
 /// an earlier command), while answers the setup's own approvals produce
 /// are still deposited, for the commands that follow.
-fn link_transport(
+pub(crate) fn link_transport(
     holder: passlane_approval::keys::PeerPin,
 ) -> Arc<dyn crate::phone_key::ResponseSource> {
     Arc::new(crate::phone_key::transport::LinkTransport::new(
@@ -1220,6 +1220,25 @@ pub(crate) fn enroll_created_vault(
     }
 }
 
+/// The registry entry for a phone-held key that was enrolled on another
+/// computer: the same holder-side id that enrollment derived, from the
+/// holder and the vault's path.
+pub(crate) fn existing_phone_key(holder_kid: &str, path: &str) -> PhoneKeyConfig {
+    PhoneKeyConfig {
+        holder_kid: holder_kid.to_string(),
+        // Canonical inside the derivation, so equivalent spellings of
+        // the same location — `./vault.kdbx`, a symlinked directory —
+        // derive the same id the enrollment did: the id hashes the
+        // path's canonical bytes, and the holder keyed its secret under
+        // the enrollment's form.
+        vault_uid: Some(PhoneKeyConfig::assigned_vault_uid(holder_kid, path)),
+        // The re-key happened elsewhere, on the machine that enrolled
+        // the holder; what this machine knows is when the factor was
+        // registered here, and that is the date 'vault info' shows.
+        enrolled_at: crate::approvals::now_secs(),
+    }
+}
+
 /// Register a vault that is already phone-protected — enrolled, on
 /// another machine (passlane#85): the phone twin of the hardware-key
 /// question's verify step. The vault's holder-side identity is derived
@@ -1238,19 +1257,7 @@ pub(crate) fn register_phone_protected_vault(
     holder_kid: &str,
     source: Arc<dyn crate::phone_key::ResponseSource>,
 ) -> Result<PhoneKeyConfig, Error> {
-    let phone_key = PhoneKeyConfig {
-        holder_kid: holder_kid.to_string(),
-        // Canonical inside the derivation, so equivalent spellings of
-        // the same location — `./vault.kdbx`, a symlinked directory —
-        // derive the same id the enrollment did: the id hashes the
-        // path's canonical bytes, and the holder keyed its secret under
-        // the enrollment's form.
-        vault_uid: Some(PhoneKeyConfig::assigned_vault_uid(holder_kid, path)),
-        // The re-key happened elsewhere, on the machine that enrolled
-        // the holder; what this machine knows is when the factor was
-        // registered here, and that is the date 'vault info' shows.
-        enrolled_at: crate::approvals::now_secs(),
-    };
+    let phone_key = existing_phone_key(holder_kid, path);
     let config = VaultConfig {
         name: name.to_string(),
         path: path.to_string(),
@@ -3060,5 +3067,130 @@ mod tests {
         // The first line, the warning mark and the tip carry a style.
         assert!(styled.contains("Vault 'work' added."));
         assert!(styled.contains("  Location       /vaults/work.kdbx\n"));
+    }
+
+    /// passlane#230: one vault file, two computers. Computer A enrolls
+    /// the phone; computer B, with the vault at the same path, pairs the
+    /// same phone and registers the vault as an existing one with the
+    /// phone. Both then open and save it in turn, and each sees what the
+    /// other wrote. The phone holds one key, under the id both derive.
+    #[test]
+    fn a_phone_keyed_vault_opens_and_saves_on_a_second_computer_at_the_same_path() {
+        use passlane_core::vault::entities::Credential;
+        use passlane_core::vault::vault_trait::PasswordVault;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.kdbx");
+        let path_str = path.to_str().unwrap();
+        KeepassVault::new(path_str, "master-pw", None, None).unwrap();
+        let uid = PhoneKeyConfig::assigned_vault_uid(KID, path_str);
+        let phone = Arc::new(MockPhone::new(&SECRET));
+        // The phone answers only under the id it created the key for.
+        let holder = Arc::new(KeyedByVault {
+            vault_id: uid.clone(),
+            inner: phone.clone(),
+        });
+
+        // Computer A: the enrollment.
+        let plain = VaultConfig {
+            name: "work".to_string(),
+            path: path_str.to_string(),
+            keyfile: None,
+            hwkey: None,
+            phone_key: None,
+        };
+        let mut vault = KeepassVault::open("master-pw", path_str, None, None).unwrap();
+        let on_a = crate::actions::hwkey::enroll_and_record(
+            &plain,
+            "master-pw",
+            &mut vault,
+            KID.to_string(),
+            holder.clone(),
+            &|_| Ok(()),
+        )
+        .unwrap();
+        drop(vault);
+        let computer_a = VaultConfig {
+            phone_key: Some(on_a.clone()),
+            ..plain.clone()
+        };
+
+        // Computer B: registered with no factor, the vault refuses its
+        // key; registered again with the phone, it opens.
+        assert!(KeepassVault::open("master-pw", path_str, None, None).is_err());
+        let on_b = register_phone_protected_vault(
+            "work",
+            path_str,
+            None,
+            "master-pw",
+            KID,
+            holder.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            on_b.vault_uid, on_a.vault_uid,
+            "both computers derive one id"
+        );
+        let computer_b = VaultConfig {
+            phone_key: Some(on_b),
+            ..plain.clone()
+        };
+
+        let open_on = |config: &VaultConfig| {
+            let key = open_key(config, holder.clone()).unwrap();
+            KeepassVault::open_with_challenge_factor("master-pw", path_str, None, Some(&key))
+                .unwrap()
+        };
+        let titles = |vault: &KeepassVault| {
+            let mut titles: Vec<String> = vault
+                .grep(None)
+                .into_iter()
+                .map(|c| c.title().to_string())
+                .collect();
+            titles.sort();
+            titles
+        };
+
+        // B saves, A opens and sees it; A saves, B opens and sees both.
+        let mut on_b_vault = open_on(&computer_b);
+        on_b_vault
+            .save_one_credential(Credential::new(None, "pw-b", "from-b", "bob", None, None))
+            .unwrap();
+        drop(on_b_vault);
+        let mut on_a_vault = open_on(&computer_a);
+        assert_eq!(titles(&on_a_vault), ["from-b"]);
+        on_a_vault
+            .save_one_credential(Credential::new(None, "pw-a", "from-a", "alice", None, None))
+            .unwrap();
+        drop(on_a_vault);
+        assert_eq!(titles(&open_on(&computer_b)), ["from-a", "from-b"]);
+        // The file still needs the phone.
+        assert!(KeepassVault::open("master-pw", path_str, None, None).is_err());
+
+        // The same file at another path on B: the phone holds no key
+        // under the id derived there, and nothing is registered.
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let copy = elsewhere.join("vault.kdbx");
+        std::fs::copy(&path, &copy).unwrap();
+        let err = register_phone_protected_vault(
+            "work",
+            copy.to_str().unwrap(),
+            None,
+            "master-pw",
+            KID,
+            holder,
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("this app holds no key for vault"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains("same location it was enrolled under"),
+            "{}",
+            err.message
+        );
     }
 }

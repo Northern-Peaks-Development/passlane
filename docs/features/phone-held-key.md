@@ -797,7 +797,102 @@ never over an existing identity), or
 strip the factor there with the recovery sheet and enroll a key here
 afresh. Pairing the same phone here is enough only when the vault's file
 has the same path as on the machine where it was enrolled: the phone finds
-the key by an id made from that path.
+the key by an id made from that path. The next section is that case from
+start to end.
+
+## On a second computer (passlane#230)
+
+One vault file, synced between two computers, with a phone-held key that
+was created from the first. The second computer uses the **same key on
+the same phone**: nothing is enrolled again, the file is not written, and
+the recovery sheet stays the one from the enrollment. Three things must
+hold:
+
+- **The same phone is paired on both computers.** Each computer pairs it
+  on its own (`passlane approvals pair`); a pairing is between one
+  computer and one phone.
+- **The vault file has the same path on both computers.** The phone keeps
+  the key under an id made from the phone and the file's path (its
+  directory resolved, so `./work.kdbx` or a symlinked directory count as
+  the same place). A path under the home folder, such as iCloud Drive's
+  `~/Library/Mobile Documents/com~apple~CloudDocs/`, is the same only when
+  the user name is the same on both computers. `passlane vault info
+  <name>` on the first computer shows the path (`Location`).
+- **The app allows the second computer.** A key may be used by the
+  computer that created it. The first open or save from another paired
+  computer asks on the phone, once, whether that computer may use the key
+  of the vault; allowing it is a Face ID, and the approval itself follows
+  as usual. Not allowing it denies that request, and the question comes
+  again with the next one.
+
+The vault is registered on the second computer with the phone in one of
+two ways:
+
+- **Not registered there yet:** `passlane vault add <name>`, then
+  `Existing`, the location, the master password, the keyfile if the vault
+  has one, and `Phone` at `Second factor this vault opens with:`. One
+  approval opens the vault (`The vault opens.`), and only then is it
+  added.
+- **Already registered there without the phone** (it was added before the
+  key existed): every open ends with `Incorrect key. The password may
+  still be right: …`, and the message ends with the way forward when a
+  phone is paired on the computer:
+
+  ```
+  … If the key on your phone protects it, 'passlane --vault work hwkey use
+  --phone' records that with one approval; the vault file is not changed.
+  ```
+
+  `passlane hwkey use --phone` opens the vault once with the key on the
+  paired phone (the master password, then one approval) and only then
+  records the phone in the registry. `--approver <name>` picks the phone
+  when several are paired. `passlane vault remove <name>` followed by
+  `passlane vault add <name>` (`Existing`, `Phone`) gives the same result;
+  `vault remove` never deletes the file.
+
+With no phone paired, the message names the hardware key instead:
+`passlane hwkey use` (no `--phone`) records a connected YubiKey the same
+way, proved by one touch, with `--slot` and `--serial` as for `hwkey
+add`. `hwkey use` needs a terminal, and it refuses a vault that already
+has a second factor recorded on the computer (`Vault 'work' already opens
+with a phone-held key on this computer …`).
+
+When the vault did not open, nothing is recorded:
+
+```
+The approval was denied: …. The vault did not open with that, so nothing was
+recorded, and the vault file was not changed. Your phone finds the key of a
+vault by where its file is: the file must be at the same path here
+(/Users/me/Sync/work.kdbx) as on the computer where the key was created.
+```
+
+What was checked, with two scratch home folders as the two computers and
+the simulated phone (`examples/sim-app.rs`, which asks the app's one-time
+question for a new computer: `--allow-computer` allows it, `--deny`
+refuses):
+
+1. Computer A: `vault add work`, `New`, `Phone`: the phone is paired, the
+   key created, the recovery sheet scanned back. A open and save work.
+2. Computer B, with the vault registered password-only at the same path:
+   `list` ends with `Incorrect key …` and the hardware-key sentence; after
+   `approvals pair` with the same phone, with the phone sentence.
+3. B: `hwkey use --phone`. The phone first asks whether B may use the
+   key; with that undecided nothing is answered, and an empty paste ends
+   the command with nothing recorded. Allowed, the one approval opens the
+   vault and the registry entry gets the same holder-side id as on A.
+   `Vault 'work' opens with your phone 'simulator' on this computer from
+   now on. The vault file was not changed.`
+4. B saves (two approvals, no question this time), A opens and sees B's
+   entry, A saves, B opens and sees both.
+5. Computer C: `approvals pair`, `vault remove work`, `vault add work`,
+   `Existing`, `Phone`: the phone asks about C once, then `The vault
+   opens.`, and C opens it.
+6. The file copied to another path on B: `hwkey use --phone` (and `vault
+   add`, `Existing`, `Phone`) ask under another id, for which the phone
+   has no key, and nothing is recorded.
+
+`a_phone_keyed_vault_opens_and_saves_on_a_second_computer_at_the_same_path`
+(`src/actions/vault.rs`) runs steps 1, 2, 4 and 6 as a unit test.
 
 ## Limits, honestly
 

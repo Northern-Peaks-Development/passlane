@@ -1189,6 +1189,59 @@ $ passlane approvals rename 'iPhone 2' 'Work phone'
 Phone 'iPhone 2' renamed to 'Work phone'.
 ```
 
+### 10.11 A second computer: the failed open and `hwkey use --phone`
+
+A vault whose key was created from another computer, registered here without it (#230). The
+failed open keeps its note and adds the way forward in one sentence, naming the phone when one is
+paired here (with none, `If a hardware key protects it, connect the key and run 'passlane hwkey
+use'; …`).
+
+Before:
+
+```
+$ passlane list
+> Master password of vault 'work': ********
+Unlocking vault...
+Incorrect key. The password may still be right: a KeePass file does not say which part of its key
+was refused, and vault 'work' may need a second factor that is not recorded for it on this computer
+(a keyfile, a hardware key or a phone-held key that was set up on another computer).
+```
+
+After:
+
+```
+$ passlane list
+> Master password of vault 'work': ********
+Unlocking vault...
+Incorrect key. The password may still be right: a KeePass file does not say which part of its key
+was refused, and vault 'work' may need a second factor that is not recorded for it on this computer
+(a keyfile, a hardware key or a phone-held key that was set up on another computer). If the key on
+your phone protects it, 'passlane hwkey use --phone' records that with one approval; the vault file
+is not changed.
+```
+
+`hwkey use --phone` says nothing before the password prompt (with several phones paired it asks
+`Which phone?` first); the approval block is the open's, and the phone asks there, once, whether
+this computer may use the key. The result is one line:
+
+```
+$ passlane hwkey use --phone
+> Master password of vault 'work': ********
+Unlocking vault...
+
+Approve on your phone: open vault 'work'
+
+    (QR code)
+
+Scan the code with the Passlane app and approve, then paste the response here.
+Expires 08:03 (5 min).
+> Paste the approval response (empty to cancel) [input is not shown]:
+Received 630 characters.
+
+Vault 'work' opens with your phone 'iPhone' on this computer from now on. The vault file was not
+changed.
+```
+
 ## 11. Implementation issues
 
 Each is one PR; the order is the suggested order.

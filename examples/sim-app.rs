@@ -28,6 +28,12 @@
 //! # Refuse a request instead, or answer an agent's reveal request (an
 //! # Allow or a Deny; it carries no challenge and gets no answer bytes).
 //! cargo run --example sim-app -- answer '<approve.html#… link>' --deny --state sim.json
+//!
+//! # A computer that is new to a key: as the app does, the simulator asks
+//! # once whether that computer may use the key before it shows an open
+//! # or a save from it, and answers nothing until that is decided.
+//! # --allow-computer is "Allow"; --deny is "Don't allow" (a denied answer).
+//! cargo run --example sim-app -- answer '<approve.html#… link>' --allow-computer --state sim.json
 //! ```
 //!
 //! Every answer is sealed to the one-time response key the request
@@ -63,6 +69,7 @@ fn main() {
     // reuse window, in seconds. `None` approves once, as ever.
     let mut timed_secs = None;
     let mut deny = false;
+    let mut allow_computer = false;
     let mut rest = args.into_iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
@@ -70,6 +77,7 @@ fn main() {
             "--state" => state_path = PathBuf::from(rest.next().expect("--state needs a path")),
             "--scan-back" => scan_back = true,
             "--deny" => deny = true,
+            "--allow-computer" => allow_computer = true,
             "--timed" => {
                 timed_secs = Some(
                     rest.next()
@@ -84,20 +92,31 @@ fn main() {
     let (Some(command), Some(link)) = (command, link) else {
         eprintln!(
             "usage: sim-app pair|answer <link> [--state <file>] [--scan-back] [--timed <secs>] \
-             [--deny]\n\n\
+             [--deny] [--allow-computer]\n\n\
              pair   <pair.html#s=…&e=… link>   pair with the CLI that printed it\n\
              answer <approve.html#… link>     answer an approval request\n\
              --state <file>  state file (default .sim-app-state.json)\n\
              --scan-back     the recovery sheet was printed and read back from a copy\n\
              --timed <secs>  approve for a reusable window (once, if omitted)\n\
-             --deny          refuse the request"
+             --deny          refuse the request\n\
+             --allow-computer  allow a computer that is new to the key to use it"
         );
         std::process::exit(2);
     };
     let mut state = State::load(&state_path);
     let result = match command.as_str() {
         "pair" => pair(&link, &mut state, &state_path),
-        "answer" => answer(&link, &mut state, &state_path, scan_back, timed_secs, deny),
+        "answer" => answer(
+            &link,
+            &mut state,
+            &state_path,
+            Choices {
+                scan_back,
+                timed_secs,
+                deny,
+                allow_computer,
+            },
+        ),
         _ => unreachable!(),
     };
     if let Err(e) = result {
@@ -117,6 +136,12 @@ struct State {
     /// The paired computers: each one's encryption and signing key.
     clis: Vec<(Vec<u8>, Vec<u8>)>,
     keys: HashMap<String, Vec<u8>>,
+    /// The computers that may use each key, by vault id: each one's
+    /// encryption key (hex). The enrollment puts the enrolling computer
+    /// alone on the list; another computer is added by the one-time
+    /// question (`--allow-computer`). A key with no list (from a state
+    /// file of before the lists) has nobody on it, as in the app.
+    allowed: HashMap<String, Vec<String>>,
     /// The recovery sheet on the app's screen: the vault id and the
     /// secret printed on it, retained until `--scan-back`.
     pending: Option<(String, Vec<u8>)>,
@@ -166,6 +191,23 @@ impl State {
                     .collect()
             })
             .unwrap_or_default();
+        let allowed = doc
+            .get("allowed")
+            .and_then(|a| a.as_object())
+            .map(|map| {
+                map.iter()
+                    .map(|(vault, computers)| {
+                        let computers = computers
+                            .as_array()
+                            .expect("allowed computers are a list")
+                            .iter()
+                            .map(|c| c.as_str().expect("a computer's key is hex").to_string())
+                            .collect();
+                        (vault.clone(), computers)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let pending = doc
             .get("pending")
             .and_then(|p| p.as_object())
@@ -180,6 +222,7 @@ impl State {
             sig_secret: hex_field("sig_secret"),
             clis,
             keys,
+            allowed,
             pending,
         }
     }
@@ -212,6 +255,7 @@ impl State {
                     )
                 })
                 .collect::<serde_json::Map<String, serde_json::Value>>(),
+            "allowed": self.allowed,
             "pending": self.pending.as_ref().map(|(vault, secret)| serde_json::json!({
                 "vault": vault,
                 "secret": passlane_approval::encoding::hex_encode(secret),
@@ -386,14 +430,26 @@ fn pair(link: &str, state: &mut State, state_path: &Path) -> Result<(), String> 
 /// requests. `timed_secs` is the approval screen's scope choice
 /// (passlane#94): `None` approves once; a window grants the CLI a
 /// reusable session for exactly that long.
+/// What the person chose on the simulated phone's screens.
+struct Choices {
+    scan_back: bool,
+    timed_secs: Option<u32>,
+    deny: bool,
+    allow_computer: bool,
+}
+
 fn answer(
     link: &str,
     state: &mut State,
     state_path: &Path,
-    scan_back: bool,
-    timed_secs: Option<u32>,
-    deny: bool,
+    choices: Choices,
 ) -> Result<(), String> {
+    let Choices {
+        scan_back,
+        timed_secs,
+        deny,
+        allow_computer,
+    } = choices;
     if state.enc_secret.is_empty() {
         return Err("not paired yet: run 'sim-app pair <link>' first".into());
     }
@@ -425,6 +481,13 @@ fn answer(
         return Err("not an approval request".into());
     };
     println!("App shows — asked by:    {requester}");
+    // The computer that asked: the pin whose key the request names as
+    // its sender (the protocol checked the signature against it).
+    let asking_computer = cli_pins
+        .iter()
+        .find(|pin| pin.enc_kid().ok().as_deref() == Some(request.header().skid.as_str()))
+        .map(|pin| pin.enc_pub.clone())
+        .ok_or("the request names no paired computer")?;
     // The answer is sealed to the one-time key the request carried, and
     // to nothing else.
     let response_key = passlane_approval::encoding::hex_decode(response_key)
@@ -536,6 +599,30 @@ fn answer(
         }
         _ => {
             created_sheet = false;
+            // The one-time question for a computer that is new to the
+            // key (the app's consent step): asked for an open or a save
+            // of a key this phone has, before the request is shown.
+            let allowed = state
+                .allowed
+                .get(vault_id)
+                .is_some_and(|computers| computers.contains(&asking_computer));
+            if state.keys.contains_key(vault_id) && !allowed {
+                println!("App asks first — Let '{requester}' use the key of '{vault_name}'?");
+                if !allow_computer {
+                    return Err(format!(
+                        "'{requester}' is new to the key of '{vault_name}': the app answers \
+                         nothing until the question above is decided. Run this again with \
+                         --allow-computer (Allow) or --deny (Don't allow)."
+                    ));
+                }
+                println!("  Allowed: '{requester}' may use this key from now on.");
+                state
+                    .allowed
+                    .entry(vault_id.clone())
+                    .or_default()
+                    .push(asking_computer.clone());
+                state.save(state_path);
+            }
             Zeroizing::new(
                 state
                     .keys
@@ -567,6 +654,11 @@ fn answer(
         // requests; the sheet it came from is consumed.
         state.pending = None;
         state.keys.insert(vault_id.clone(), secret.to_vec());
+        // A new key's list is the enrolling computer alone: it inherits
+        // nobody from a key the id held before.
+        state
+            .allowed
+            .insert(vault_id.clone(), vec![asking_computer.clone()]);
         state.save(state_path);
     }
     Ok(())

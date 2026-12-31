@@ -375,7 +375,8 @@ SIM="$PWD/target/debug/examples/sim-app"; AG="$PWD/target/debug/passlane-agent" 
   link <id>` prints its link. `$SIM answer '<link>' --state $S/sim.json` prints the
   response on its last line; send it and Enter to the waiting command. A "create the key"
   request (`vault add`, `init`, `hwkey add --phone`) needs `--scan-back`; `--timed <secs>`
-  approves an open with a time limit; `--deny` refuses. The simulator also answers an
+  approves an open with a time limit; `--deny` refuses; `--allow-computer` answers the one-time
+  question for a computer that is new to the key (see "Two computers" below). The simulator also answers an
   agent's reveal request (`show '<ask entry>' < /dev/null` prints the link on stdout).
 - `--no-qr` puts the link in the block itself, which is the simpler way when the QR code
   is not what is being verified. `--link` also **copies the link to the real
@@ -411,7 +412,23 @@ SIM="$PWD/target/debug/examples/sim-app"; AG="$PWD/target/debug/passlane-agent" 
   then a command that saves (the held answer ends at the save): the next `list` prints
   `Unlocking vault via the session agent...` and its own approval block.
 - A vault whose registry entry lacks a factor the file needs (delete `phone_key` from the
-  scratch `vaults.json`) ends with `Incorrect key. The password may still be right: …`.
+  scratch `vaults.json`) ends with `Incorrect key. The password may still be right: …`, and then
+  `If the key on your phone protects it, 'passlane … hwkey use --phone' records that with one
+  approval; the vault file is not changed.` when a phone is paired (`If a hardware key protects
+  it, connect the key and run 'passlane … hwkey use'; …` when none is).
+- **Two computers** (#230): one scratch world per computer (its own `HOME`,
+  `PASSLANE_APPROVALS_DIR`, `PASSLANE_APPROVAL_LOG` and `TMPDIR`; `PASSLANE_COMPUTER_NAME` tells
+  them apart on the phone), one `--state` file for the phone, and the vault file at one path both
+  use. Enroll on A, `approvals pair` on B, then on B either `hwkey use --phone` (vault registered
+  password-only: write it into B's `vaults.json`) or `vault remove` + `vault add` (`Existing`,
+  `Phone`). The simulator asks the app's one-time question for a computer new to a key: the
+  first open or save from B prints `App asks first — Let '<computer>' use the key of '<vault>'?`
+  and answers nothing; answer that link again with `--allow-computer` (or `--deny`). Markers:
+  `Vault '<name>' opens with your phone 'simulator' on this computer from now on. The vault file
+  was not changed.` after `hwkey use --phone`; `… so nothing was recorded, and the vault file was
+  not changed.` when it did not open, with `Your phone finds the key of a vault by where its file
+  is: …` unless the paste was cancelled. A file at another path on B is asked for under another
+  id, and the simulator says `this app holds no key for vault '<id>'`.
 - **The approval page is no holder** (#149). `$P approvals enroll` pins the page for reveals
   only. With only the page pinned, `hwkey add --phone` and the phone step of `vault add`
   print `No phone is paired yet, so pair first: …` and pair; with phones paired the question
