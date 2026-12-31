@@ -31,6 +31,9 @@ pub enum VaultCommand {
         name: Option<String>,
         /// Name for the phone, when one is paired for the vault.
         label: Option<String>,
+        /// The id the phone keeps an existing vault's key under, when the
+        /// file is at another path here (passlane#236).
+        vault_id: Option<String>,
     },
     Use {
         name: String,
@@ -77,6 +80,7 @@ impl VaultAction {
                 command: VaultCommand::Add {
                     name: sub.get_one::<String>("NAME").cloned(),
                     label: sub.get_one::<String>("label").cloned(),
+                    vault_id: sub.get_one::<String>("vault-id").cloned(),
                 },
             },
             Some(("use", sub)) | Some(("switch", sub)) => VaultAction {
@@ -123,7 +127,11 @@ impl Action for VaultAction {
     fn run(&self) -> Result<String, Error> {
         match &self.command {
             VaultCommand::List => self.list(),
-            VaultCommand::Add { name, label } => setup_vault(name.clone(), label.clone()),
+            VaultCommand::Add {
+                name,
+                label,
+                vault_id,
+            } => setup_vault(name.clone(), label.clone(), vault_id.as_deref()),
             VaultCommand::Use { name } => self.use_vault(name),
             VaultCommand::Remove { name } => self.remove(name),
             VaultCommand::Rename { old_name, new_name } => self.rename(old_name, new_name),
@@ -256,7 +264,7 @@ impl VaultAction {
             None => vault_registry::current()?,
         };
         let active = vault_registry::get_active();
-        let lines = vec![
+        let mut lines = vec![
             format!("Name:         {}", config.name),
             format!("Location:     {}", config.path),
             format!(
@@ -294,8 +302,22 @@ impl VaultAction {
                 }
             ),
         ];
+        if let Some(line) = vault_id_line(&config) {
+            // Under the phone key it belongs to.
+            lines.insert(5, line);
+        }
         Ok(lines.join("\n"))
     }
+}
+
+/// The id the phone keeps the vault's key under, for `vault info`: what
+/// `--vault-id` takes on a computer where the file is at another path
+/// (passlane#236). It is no secret; every request to the phone carries
+/// it. None without a phone-held key, and for an entry from before the
+/// id was recorded.
+fn vault_id_line(config: &VaultConfig) -> Option<String> {
+    let id = config.phone_key.as_ref()?.vault_uid.as_deref()?;
+    Some(format!("Vault id:     {id}"))
 }
 
 fn vault_names(vaults: &[VaultConfig]) -> String {
@@ -328,9 +350,14 @@ fn lock_state(name: &str) -> String {
 /// Interactively add a vault: create a new one or add an existing file.
 /// Shared by 'passlane init' (first vault) and 'passlane vault add'.
 /// Returns the closing summary, the command's result on stdout.
-/// `phone_label` is the name for a phone paired on the way.
-pub fn setup_vault(name_arg: Option<String>, phone_label: Option<String>) -> Result<String, Error> {
-    let summary = run_setup(name_arg, &TerminalSetup { phone_label })?;
+/// `phone_label` is the name for a phone paired on the way, `vault_id`
+/// the `--vault-id` of an existing vault (see [`run_setup`]).
+pub fn setup_vault(
+    name_arg: Option<String>,
+    phone_label: Option<String>,
+    vault_id: Option<&str>,
+) -> Result<String, Error> {
+    let summary = run_setup(name_arg, vault_id, &TerminalSetup { phone_label })?;
     newline();
     Ok(closing_summary(&summary, style::enabled(Stream::Stdout)))
 }
@@ -377,9 +404,8 @@ pub(crate) trait SetupEnv {
     /// The phone that will hold a new vault's key, paired now if none
     /// is. An error means the phone cannot be used.
     fn phone_for_new_vault(&self, vault_name: &str) -> Result<SetupPhone, Error>;
-    /// The paired phone that holds the key of the existing vault at
-    /// `path`.
-    fn phone_of_existing_vault(&self, path: &str) -> Result<SetupPhone, Error>;
+    /// The paired phone that holds the key of the existing vault.
+    fn phone_of_existing_vault(&self) -> Result<SetupPhone, Error>;
     /// The connected hardware key and the slot to use.
     fn hardware_key(&self, vault: &str) -> Result<(ChallengeFactor, HwKeyConfig), Error>;
 
@@ -464,10 +490,10 @@ impl SetupEnv for TerminalSetup {
         })
     }
 
-    fn phone_of_existing_vault(&self, path: &str) -> Result<SetupPhone, Error> {
+    fn phone_of_existing_vault(&self) -> Result<SetupPhone, Error> {
         let peers = crate::approvals::load_peers_pinned(&crate::approvals::state_dir())
             .map_err(|e| Error::new(&e))?;
-        let holder = crate::actions::hwkey::choose_registered_holder(peers, path)?;
+        let holder = crate::actions::hwkey::choose_registered_holder(peers)?;
         let holder_kid = holder_kid(&holder)?;
         Ok(SetupPhone {
             label: holder.label.clone(),
@@ -561,8 +587,14 @@ pub(crate) struct SetupSummary {
 /// "Cancelled." that the vault is added without a second factor, and
 /// how to add one or take the vault out again. Before the file is
 /// written a cancel leaves nothing behind.
+///
+/// `vault_id` is the id the phone keeps the key under (passlane#236).
+/// Only an existing vault with a phone-held key has one, so giving it
+/// answers both questions, new or existing and which second factor, and
+/// a phone that cannot be asked ends the command.
 pub(crate) fn run_setup(
     name_arg: Option<String>,
+    vault_id: Option<&str>,
     env: &dyn SetupEnv,
 ) -> Result<SetupSummary, Error> {
     let dir = env.registry_dir();
@@ -599,7 +631,7 @@ pub(crate) fn run_setup(
             break name;
         },
     };
-    let open_existing = env.ask_open_existing();
+    let open_existing = vault_id.is_some() || env.ask_open_existing();
     let path = if open_existing {
         env.ask_existing_location()
     } else {
@@ -626,7 +658,11 @@ pub(crate) fn run_setup(
         // are verified together — opening without the factor would fail
         // with a misleading wrong-password error.
         loop {
-            match env.ask_existing_second_factor() {
+            let factor = match vault_id {
+                Some(_) => SecondFactor::Phone,
+                None => env.ask_existing_second_factor(),
+            };
+            match factor {
                 SecondFactor::None => {
                     KeepassVault::open_with_challenge_factor(
                         &password,
@@ -659,8 +695,9 @@ pub(crate) fn run_setup(
                 // so later unlocks ask the phone instead of failing with
                 // a wrong-password error.
                 SecondFactor::Phone => {
-                    let phone = match env.phone_of_existing_vault(&path) {
+                    let phone = match env.phone_of_existing_vault() {
                         Ok(phone) => phone,
+                        Err(e) if vault_id.is_some() => return Err(e),
                         Err(e) => {
                             env.note(&e.message);
                             env.note(EXISTING_FACTOR_AGAIN);
@@ -673,6 +710,7 @@ pub(crate) fn run_setup(
                         keyfile.as_deref(),
                         &password,
                         &phone.holder_kid,
+                        vault_id,
                         phone.source,
                     )?);
                     protection = Protection::Phone { label: phone.label };
@@ -1222,9 +1260,14 @@ pub(crate) fn enroll_created_vault(
 }
 
 /// The registry entry for a phone-held key that was enrolled on another
-/// computer: the same holder-side id that enrollment derived, from the
+/// computer: the holder-side id that computer shows, when it was given
+/// (passlane#236), else the same id that enrollment derived, from the
 /// holder and the vault's path.
-pub(crate) fn existing_phone_key(holder_kid: &str, path: &str) -> PhoneKeyConfig {
+pub(crate) fn existing_phone_key(
+    holder_kid: &str,
+    path: &str,
+    vault_id: Option<&str>,
+) -> PhoneKeyConfig {
     PhoneKeyConfig {
         holder_kid: holder_kid.to_string(),
         // Canonical inside the derivation, so equivalent spellings of
@@ -1232,7 +1275,10 @@ pub(crate) fn existing_phone_key(holder_kid: &str, path: &str) -> PhoneKeyConfig
         // derive the same id the enrollment did: the id hashes the
         // path's canonical bytes, and the holder keyed its secret under
         // the enrollment's form.
-        vault_uid: Some(PhoneKeyConfig::assigned_vault_uid(holder_kid, path)),
+        vault_uid: Some(vault_id.map_or_else(
+            || PhoneKeyConfig::assigned_vault_uid(holder_kid, path),
+            str::to_string,
+        )),
         // The re-key happened elsewhere, on the machine that enrolled
         // the holder; what this machine knows is when the factor was
         // registered here, and that is the date 'vault info' shows.
@@ -1242,10 +1288,10 @@ pub(crate) fn existing_phone_key(holder_kid: &str, path: &str) -> PhoneKeyConfig
 
 /// Register a vault that is already phone-protected — enrolled, on
 /// another machine (passlane#85): the phone twin of the hardware-key
-/// question's verify step. The vault's holder-side identity is derived
-/// from `holder_kid` and the vault's path, so the holder — `source`'s
-/// other end, the phone the key was created on — recognizes
-/// the vault and answers the approval its own challenge needs. Only a
+/// question's verify step. The vault's holder-side identity is
+/// `vault_id` when given, else derived from `holder_kid` and the vault's
+/// path, so the holder — `source`'s other end, the phone the key was
+/// created on — recognizes the vault and answers the approval its own challenge needs. Only a
 /// vault that opens with the password and that approval returns the
 /// factor to record; anything else is an error that registers nothing,
 /// in place of the misleading wrong-password error a bare open would
@@ -1256,9 +1302,10 @@ pub(crate) fn register_phone_protected_vault(
     keyfile: Option<&str>,
     password: &str,
     holder_kid: &str,
+    vault_id: Option<&str>,
     source: Arc<dyn crate::phone_key::ResponseSource>,
 ) -> Result<PhoneKeyConfig, Error> {
-    let phone_key = existing_phone_key(holder_kid, path);
+    let phone_key = existing_phone_key(holder_kid, path, vault_id);
     let config = VaultConfig {
         name: name.to_string(),
         path: path.to_string(),
@@ -1280,7 +1327,12 @@ pub(crate) fn register_phone_protected_vault(
             "{}. The vault did not open with this master password and the key on your phone, so \
              it was not added, and the vault file was not changed.{}",
             e.message.trim_end_matches('.'),
-            crate::actions::hwkey::path_hint_after(&e, path)
+            crate::actions::hwkey::key_hint_after(
+                &e,
+                path,
+                vault_id,
+                &format!("passlane vault add {name}")
+            )
         ))),
     }
 }
@@ -1530,7 +1582,7 @@ mod tests {
             inner: phone.clone(),
         });
         let registered =
-            register_phone_protected_vault("work", path_str, None, "master-pw", KID, holder)
+            register_phone_protected_vault("work", path_str, None, "master-pw", KID, None, holder)
                 .unwrap();
 
         assert_eq!(registered.holder_kid, KID);
@@ -1578,8 +1630,9 @@ mod tests {
             inner: phone.clone(),
         });
 
-        let err = register_phone_protected_vault("work", path_str, None, "master-pw", KID, holder)
-            .unwrap_err();
+        let err =
+            register_phone_protected_vault("work", path_str, None, "master-pw", KID, None, holder)
+                .unwrap_err();
         // An honest refusal — the holder does not know this vault under
         // the id derived here — instead of a wrong-password error.
         assert!(
@@ -1596,7 +1649,7 @@ mod tests {
         );
         assert!(
             err.message
-                .contains("Your phone finds the key of a vault by where its file is"),
+                .contains("Your phone finds the key by an id made from the path"),
             "{}",
             err.message
         );
@@ -1613,15 +1666,18 @@ mod tests {
 
         // The right id, but a phone whose key is not the vault's.
         let other = Arc::new(MockPhone::new(&[0x37; 20]));
-        let err = register_phone_protected_vault("work", path_str, None, "master-pw", KID, other)
-            .unwrap_err();
+        let err =
+            register_phone_protected_vault("work", path_str, None, "master-pw", KID, None, other)
+                .unwrap_err();
         assert_eq!(
             err.message,
             format!(
                 "Incorrect key. The vault did not open with this master password and the key on \
                  your phone, so it was not added, and the vault file was not changed. Your phone \
-                 finds the key of a vault by where its file is: the file must be at the same \
-                 path here ({path_str}) as on the computer where the key was created."
+                 finds the key by an id made from the path of the vault file on the computer \
+                 where the key was created. If the path there is not the same as here \
+                 ({path_str}), run 'passlane vault info' for the vault there and give the vault \
+                 id it shows: 'passlane vault add work --vault-id <ID>'."
             )
         );
         // The vault still needs the right phone.
@@ -1647,7 +1703,7 @@ mod tests {
             inner: phone.clone(),
         });
         let registered =
-            register_phone_protected_vault("work", &dotted, None, "master-pw", KID, holder)
+            register_phone_protected_vault("work", &dotted, None, "master-pw", KID, None, holder)
                 .unwrap();
         assert_eq!(
             registered.vault_uid.as_deref(),
@@ -1684,7 +1740,7 @@ mod tests {
             inner: phone,
         });
         let registered =
-            register_phone_protected_vault("work", plain_str, None, "master-pw", KID, holder)
+            register_phone_protected_vault("work", plain_str, None, "master-pw", KID, None, holder)
                 .unwrap();
         assert_eq!(
             registered.vault_uid, created.vault_uid,
@@ -1744,7 +1800,7 @@ mod tests {
             inner: phone,
         });
         let registered =
-            register_phone_protected_vault("work", alias_str, None, "master-pw", KID, holder)
+            register_phone_protected_vault("work", alias_str, None, "master-pw", KID, None, holder)
                 .unwrap();
         assert_eq!(
             registered.vault_uid, enrolled.vault_uid,
@@ -1978,8 +2034,7 @@ mod tests {
             self.logged(&format!("phone for {vault_name}"));
             self.phones.borrow_mut().pop_front().expect("a phone")
         }
-        fn phone_of_existing_vault(&self, path: &str) -> Result<SetupPhone, Error> {
-            assert_eq!(path, self.location);
+        fn phone_of_existing_vault(&self) -> Result<SetupPhone, Error> {
             self.logged("phone of the vault");
             self.phones.borrow_mut().pop_front().expect("a phone")
         }
@@ -2040,7 +2095,7 @@ mod tests {
         env.store = true;
         env.no_keychain = true;
 
-        let summary = run_setup(Some("work".to_string()), &env).unwrap();
+        let summary = run_setup(Some("work".to_string()), None, &env).unwrap();
 
         assert_eq!(env.log(), NEW_VAULT_STEPS.to_vec());
         assert!(summary.no_keychain && !summary.password_stored);
@@ -2052,7 +2107,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let env = Scripted::new(dir.path(), false, &[SecondFactor::None]);
 
-        let summary = run_setup(Some("work".to_string()), &env).unwrap();
+        let summary = run_setup(Some("work".to_string()), None, &env).unwrap();
 
         // The name was given, so it is not asked; the master password comes
         // before the second factor, and the file is on disk by then.
@@ -2084,7 +2139,7 @@ mod tests {
     fn the_name_is_the_first_question_when_it_was_not_given() {
         let dir = tempfile::tempdir().unwrap();
         let env = Scripted::new(dir.path(), false, &[SecondFactor::None]);
-        run_setup(None, &env).unwrap();
+        run_setup(None, None, &env).unwrap();
         assert_eq!(env.log()[..3], ["section Vault", "name", "new or existing"]);
     }
 
@@ -2092,10 +2147,10 @@ mod tests {
     fn a_name_that_is_taken_is_an_error_before_anything_is_shown() {
         let dir = tempfile::tempdir().unwrap();
         let env = Scripted::new(dir.path(), false, &[SecondFactor::None]);
-        run_setup(Some("work".to_string()), &env).unwrap();
+        run_setup(Some("work".to_string()), None, &env).unwrap();
         let again = Scripted::new(dir.path(), false, &[SecondFactor::None]);
 
-        let err = run_setup(Some("work".to_string()), &again).unwrap_err();
+        let err = run_setup(Some("work".to_string()), None, &again).unwrap_err();
         assert!(
             err.message.contains("A vault named 'work' already exists"),
             "{}",
@@ -2110,7 +2165,7 @@ mod tests {
         let env = Scripted::new(dir.path(), true, &[SecondFactor::None]);
         KeepassVault::new(&env.location, "master-pw", None, None).unwrap();
 
-        let summary = run_setup(Some("work".to_string()), &env).unwrap();
+        let summary = run_setup(Some("work".to_string()), None, &env).unwrap();
 
         assert_eq!(
             env.log(),
@@ -2138,7 +2193,7 @@ mod tests {
         let env = Scripted::new(dir.path(), true, &[SecondFactor::None]);
         KeepassVault::new(&env.location, "another-pw", None, None).unwrap();
 
-        assert!(run_setup(Some("work".to_string()), &env).is_err());
+        assert!(run_setup(Some("work".to_string()), None, &env).is_err());
         assert!(env.recorded().is_empty());
         assert!(!env.log().contains(&"note The vault opens.".to_string()));
     }
@@ -2150,7 +2205,7 @@ mod tests {
         env.active = true;
         env.store = true;
 
-        let summary = run_setup(Some("work".to_string()), &env).unwrap();
+        let summary = run_setup(Some("work".to_string()), None, &env).unwrap();
 
         assert!(summary.active && summary.password_stored);
         // The vault is the active one now: the plain command reaches it.
@@ -2175,7 +2230,7 @@ mod tests {
         let env = Scripted::new(dir.path(), false, &[SecondFactor::Phone])
             .with_phone(Ok(setup_phone(&phone)));
 
-        let summary = run_setup(Some("work".to_string()), &env).unwrap();
+        let summary = run_setup(Some("work".to_string()), None, &env).unwrap();
 
         let log = env.log();
         let factor = log
@@ -2223,7 +2278,7 @@ mod tests {
         )
         .with_phone(Err(Error::new("pairing was cancelled")));
 
-        let summary = run_setup(Some("work".to_string()), &env).unwrap();
+        let summary = run_setup(Some("work".to_string()), None, &env).unwrap();
 
         let log = env.log();
         let asked_once = |entry: &str| log.iter().filter(|l| *l == entry).count() == 1;
@@ -2263,7 +2318,7 @@ mod tests {
         .with_phone(Err(Error::new("pairing was cancelled")))
         .with_phone(Ok(setup_phone(&phone)));
 
-        let summary = run_setup(Some("work".to_string()), &env).unwrap();
+        let summary = run_setup(Some("work".to_string()), None, &env).unwrap();
 
         assert!(matches!(summary.protection, Protection::Phone { .. }));
         assert!(
@@ -2283,7 +2338,7 @@ mod tests {
         .with_hardware_key(Err(Error::new("No hardware key detected")))
         .with_hardware_key(Ok(stand_in_hardware_key()));
 
-        let summary = run_setup(Some("work".to_string()), &env).unwrap();
+        let summary = run_setup(Some("work".to_string()), None, &env).unwrap();
 
         assert_eq!(
             env.log()[6..12],
@@ -2334,7 +2389,7 @@ mod tests {
         .with_phone(Ok(setup_phone(&phone)));
         phone_enrolled_vault(&env.location, "enrolled-elsewhere", &phone);
 
-        let summary = run_setup(Some("work".to_string()), &env).unwrap();
+        let summary = run_setup(Some("work".to_string()), None, &env).unwrap();
 
         assert_eq!(
             env.log()[6..12],
@@ -2361,7 +2416,7 @@ mod tests {
         KeepassVault::new_with_challenge_factor(&env.location, "master-pw", None, Some(&factor))
             .unwrap();
 
-        let summary = run_setup(Some("work".to_string()), &env).unwrap();
+        let summary = run_setup(Some("work".to_string()), None, &env).unwrap();
 
         assert_eq!(summary.protection, Protection::HardwareKey { slot: 2 });
         assert!(env.recorded()[0].hwkey.is_some());
@@ -2369,7 +2424,7 @@ mod tests {
 
     /// The stop a cancelled setup ends with.
     fn cancelled(env: &Scripted) -> crate::ui::cancel::Stop {
-        match crate::ui::cancel::catch(|| run_setup(Some("work".to_string()), env)) {
+        match crate::ui::cancel::catch(|| run_setup(Some("work".to_string()), None, env)) {
             Err(stop) => stop,
             Ok(_) => panic!("the setup was cancelled, it did not return"),
         }
@@ -2504,8 +2559,8 @@ mod tests {
             fn phone_for_new_vault(&self, vault_name: &str) -> Result<SetupPhone, Error> {
                 self.0.phone_for_new_vault(vault_name)
             }
-            fn phone_of_existing_vault(&self, path: &str) -> Result<SetupPhone, Error> {
-                self.0.phone_of_existing_vault(path)
+            fn phone_of_existing_vault(&self) -> Result<SetupPhone, Error> {
+                self.0.phone_of_existing_vault()
             }
             fn hardware_key(&self, vault: &str) -> Result<(ChallengeFactor, HwKeyConfig), Error> {
                 self.0.hardware_key(vault)
@@ -2518,7 +2573,7 @@ mod tests {
             }
         }
 
-        let _ = crate::ui::cancel::catch(|| run_setup(Some("work".to_string()), &peek));
+        let _ = crate::ui::cancel::catch(|| run_setup(Some("work".to_string()), None, &peek));
 
         assert_eq!(
             peek.1.get(),
@@ -2546,7 +2601,7 @@ mod tests {
             source: replacing,
         }));
 
-        let err = run_setup(Some("work".to_string()), &env).unwrap_err();
+        let err = run_setup(Some("work".to_string()), None, &env).unwrap_err();
 
         assert!(
             err.message.contains("Nothing was registered"),
@@ -2578,7 +2633,7 @@ mod tests {
             source: replacing,
         }));
 
-        let err = run_setup(Some("work".to_string()), &env).unwrap_err();
+        let err = run_setup(Some("work".to_string()), None, &env).unwrap_err();
 
         assert!(
             err.message
@@ -2640,8 +2695,8 @@ mod tests {
         fn phone_for_new_vault(&self, vault_name: &str) -> Result<SetupPhone, Error> {
             self.env.phone_for_new_vault(vault_name)
         }
-        fn phone_of_existing_vault(&self, path: &str) -> Result<SetupPhone, Error> {
-            self.env.phone_of_existing_vault(path)
+        fn phone_of_existing_vault(&self) -> Result<SetupPhone, Error> {
+            self.env.phone_of_existing_vault()
         }
         fn hardware_key(&self, vault: &str) -> Result<(ChallengeFactor, HwKeyConfig), Error> {
             // The sync client lands its file while the key is looked up.
@@ -2672,11 +2727,12 @@ mod tests {
             replacement,
         };
 
-        let stop =
-            match crate::ui::cancel::catch(|| run_setup(Some("work".to_string()), &replacing)) {
-                Err(stop) => stop,
-                Ok(_) => panic!("the setup was cancelled, it did not return"),
-            };
+        let stop = match crate::ui::cancel::catch(|| {
+            run_setup(Some("work".to_string()), None, &replacing)
+        }) {
+            Err(stop) => stop,
+            Ok(_) => panic!("the setup was cancelled, it did not return"),
+        };
 
         assert_eq!(stop.exit_code(), 130);
         let message = stop.message();
@@ -2765,7 +2821,7 @@ mod tests {
             replacement,
         };
 
-        let err = run_setup(Some("work".to_string()), &replacing).unwrap_err();
+        let err = run_setup(Some("work".to_string()), None, &replacing).unwrap_err();
 
         assert!(
             err.message.contains("changed after this command wrote it"),
@@ -2841,7 +2897,7 @@ mod tests {
             env: &env,
             replacement,
         };
-        let err = run_setup(Some("work".to_string()), &replacing).unwrap_err();
+        let err = run_setup(Some("work".to_string()), None, &replacing).unwrap_err();
 
         assert!(
             err.message.contains("changed after this command wrote it"),
@@ -2886,7 +2942,7 @@ mod tests {
         )
         .with_phone(Ok(setup_phone(&phone)));
 
-        let summary = run_setup(Some("work".to_string()), &env).unwrap();
+        let summary = run_setup(Some("work".to_string()), None, &env).unwrap();
 
         let log = env.log();
         assert_eq!(log[6], "second factor (file written: true)");
@@ -3130,6 +3186,7 @@ mod tests {
             None,
             "master-pw",
             KID,
+            None,
             holder.clone(),
         )
         .unwrap();
@@ -3185,7 +3242,8 @@ mod tests {
             None,
             "master-pw",
             KID,
-            holder,
+            None,
+            holder.clone(),
         )
         .unwrap_err();
         assert!(
@@ -3195,9 +3253,88 @@ mod tests {
         );
         assert!(
             err.message
-                .contains("Your phone finds the key of a vault by where its file is"),
+                .contains("Your phone finds the key by an id made from the path"),
             "{}",
             err.message
         );
+
+        // passlane#236: with the id computer A shows, the vault is
+        // registered at that other path, and opens and saves there.
+        let shown = vault_id_line(&computer_a).unwrap();
+        assert_eq!(shown, format!("Vault id:     {uid}"));
+        assert_eq!(vault_id_line(&plain), None);
+        let moved = register_phone_protected_vault(
+            "work",
+            copy.to_str().unwrap(),
+            None,
+            "master-pw",
+            KID,
+            Some(&uid),
+            holder.clone(),
+        )
+        .unwrap();
+        assert_eq!(moved.vault_uid, on_a.vault_uid);
+        let moved = VaultConfig {
+            path: copy.to_str().unwrap().to_string(),
+            phone_key: Some(moved),
+            ..plain.clone()
+        };
+        let key = open_key(&moved, holder.clone()).unwrap();
+        let mut vault =
+            KeepassVault::open_with_challenge_factor("master-pw", &moved.path, None, Some(&key))
+                .unwrap();
+        vault
+            .save_one_credential(Credential::new(None, "pw-c", "from-c", "carol", None, None))
+            .unwrap();
+        assert_eq!(titles(&vault), ["from-a", "from-b", "from-c"]);
+    }
+
+    /// passlane#236: `vault add --vault-id` is an existing vault with the
+    /// key on the phone, so neither question is asked, and the given id is
+    /// what is recorded.
+    #[test]
+    fn a_given_vault_id_answers_the_existing_and_factor_questions() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "0123456789abcdef0123456789abcdef";
+        let phone = Arc::new(MockPhone::new(&SECRET));
+        let env = Scripted::new(dir.path(), false, &[]).with_phone(Ok(SetupPhone {
+            source: Arc::new(KeyedByVault {
+                vault_id: id.to_string(),
+                inner: phone.clone(),
+            }),
+            ..setup_phone(&phone)
+        }));
+        phone_enrolled_vault(&env.location, id, &phone);
+
+        run_setup(Some("work".to_string()), Some(id), &env).unwrap();
+
+        assert_eq!(
+            env.log()[..7],
+            [
+                "section Vault",
+                "existing location",
+                "section Protection",
+                "master password",
+                "keyfile",
+                "phone of the vault",
+                "note The vault opens.",
+            ]
+        );
+        let recorded = env.recorded();
+        let phone_key = recorded[0].phone_key.as_ref().unwrap();
+        assert_eq!(phone_key.vault_uid.as_deref(), Some(id));
+    }
+
+    #[test]
+    fn a_given_vault_id_with_no_phone_to_ask_ends_the_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Scripted::new(dir.path(), false, &[])
+            .with_phone(Err(Error::new("No phone is paired on this computer")));
+        let id = "0123456789abcdef0123456789abcdef";
+        let err = run_setup(Some("work".to_string()), Some(id), &env)
+            .err()
+            .unwrap();
+        assert_eq!(err.message, "No phone is paired on this computer");
+        assert!(env.recorded().is_empty());
     }
 }

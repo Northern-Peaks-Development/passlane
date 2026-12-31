@@ -43,6 +43,16 @@ fn phone_label_arg() -> Arg {
     .value_parser(approvals::valid_label)
 }
 
+/// `--vault-id` of the commands that record a phone-held key created on
+/// another computer (passlane#236).
+fn vault_id_arg() -> Arg {
+    Arg::new("vault-id")
+        .long("vault-id")
+        .value_name("ID")
+        .help("The vault's id on your phone, for a vault file that is at another path here than on the computer where the key was created. 'passlane vault info' shows it there.")
+        .value_parser(vault_registry::parse_vault_id)
+}
+
 /// `--name` of the commands that can pair a phone: what this computer
 /// calls itself there. The variable is read in `approvals::computer`, not
 /// by clap, so that an empty value counts as not set.
@@ -110,6 +120,12 @@ pub fn cli() -> Command {
                         .arg(arg!([NAME] "Name for the vault, e.g. personal, work, family."))
                         .arg(phone_label_arg())
                         .arg(computer_name_arg())
+                        .arg(vault_id_arg().long_help(
+                            "The vault's id on your phone, for an existing vault file that is at another path here than on \
+                             the computer where its phone-held key was created. 'passlane vault info' shows the id there. \
+                             With it the vault is added as an existing one that opens with the key on your phone, and \
+                             those two questions are not asked."
+                        ))
                 )
                 .subcommand(
                     Command::new("use")
@@ -371,9 +387,10 @@ pub fn cli() -> Command {
                              open fails with 'Incorrect key'. The factor is proved by opening the vault with it once \
                              (one approval on your phone, or a touch of the hardware key) and only then recorded; \
                              nothing in the vault file is changed. With --phone, this command pairs the \
-                             phone first when none is paired on this computer, and the vault file must be at the \
-                             same path here as on the computer where the key was created: the phone finds the key by \
-                             that path."
+                             phone first when none is paired on this computer. The phone finds the key by an id made \
+                             from the path of the vault file. When the file is at another path here than on the \
+                             computer where the key was created, give that id with --vault-id: 'passlane vault info' \
+                             shows it there."
                         )
                         .arg(
                             arg!(
@@ -392,6 +409,11 @@ pub fn cli() -> Command {
                         .arg(arg!(
                             --approver <LABEL> "Name of the paired phone that holds the key. Defaults to the only paired phone; with several, you are asked."
                         ).conflicts_with_all(["slot", "serial"]).requires("phone"))
+                        .arg(
+                            vault_id_arg()
+                                .conflicts_with_all(["slot", "serial"])
+                                .requires("phone"),
+                        )
                         .arg(
                             phone_label_arg()
                                 .conflicts_with_all(["slot", "serial", "approver"])

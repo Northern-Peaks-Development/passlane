@@ -29,6 +29,9 @@ pub struct PhoneOptions {
     pub approver: Option<String>,
     /// Name for the phone, when it is paired by this command.
     pub label: Option<String>,
+    /// `hwkey use` only: the id the phone keeps the key under, when the
+    /// vault file is at another path here (passlane#236).
+    pub vault_id: Option<String>,
 }
 
 impl PhoneOptions {
@@ -38,6 +41,12 @@ impl PhoneOptions {
             page: matches.get_one::<String>("page").cloned(),
             approver: matches.get_one::<String>("approver").cloned(),
             label: matches.get_one::<String>("label").cloned(),
+            // `hwkey add` has no such option: it creates the id.
+            vault_id: matches
+                .try_get_one::<String>("vault-id")
+                .ok()
+                .flatten()
+                .cloned(),
         })
     }
 }
@@ -418,7 +427,6 @@ impl HwKeyAction {
             .map_err(|e| Error::new(&e))?;
         let holder = settle_existing_holder(
             holder_choice(options.approver.as_deref(), peers, true)?,
-            &config,
             options.label.as_deref(),
             &|| {
                 crate::actions::approvals::pair_approver(
@@ -435,6 +443,7 @@ impl HwKeyAction {
         use_existing_phone_key(
             &config,
             &holder_kid,
+            options.vault_id.as_deref(),
             source,
             &|phone_factor| {
                 unlock_keepass_opening(|password, path, keyfile| {
@@ -783,45 +792,67 @@ fn record_factor_to(
     }
 }
 
-/// Where the phone looks for a vault's key, for a message about an
-/// existing key that could not be used: the key is found by an id made
-/// from the path of the vault's file.
-pub(crate) fn key_is_found_by_path(path: &str) -> String {
+/// How the phone finds a vault's key, for a message about an existing key
+/// that could not be used: by an id made from the path of the vault's
+/// file on the computer where the key was created. A file at another path
+/// here needs that id given (passlane#236); `command` is the one that
+/// takes it.
+pub(crate) fn key_is_found_by_path(path: &str, command: &str) -> String {
     format!(
-        "Your phone finds the key of a vault by where its file is: the file must be at the same \
-         path here ({path}) as on the computer where the key was created."
+        "Your phone finds the key by an id made from the path of the vault file on the computer \
+         where the key was created. If the path there is not the same as here ({path}), run \
+         'passlane vault info' for the vault there and give the vault id it shows: '{command} \
+         --vault-id <ID>'."
     )
 }
 
-/// [`key_is_found_by_path`] as the end of the message of a failed open:
-/// the likely cause of a refusal, but it says nothing to someone who
-/// cancelled.
-pub(crate) fn path_hint_after(error: &Error, path: &str) -> String {
+/// What to check when the vault did not open under a given `--vault-id`.
+fn given_id_hint(vault_id: &str) -> String {
+    format!(
+        "The vault id given was {vault_id}: check that 'passlane vault info' shows the same id \
+         for the vault on the computer where the key was created, and that your phone holds the \
+         key."
+    )
+}
+
+/// [`key_is_found_by_path`], or [`given_id_hint`] when an id was given, as
+/// the end of the message of a failed open. The app gives nothing to
+/// paste for a key it does not hold, so a person at the wrong id ends
+/// with a cancelled paste: the hint is said there too, as the answer to
+/// what the phone may have shown.
+pub(crate) fn key_hint_after(
+    error: &Error,
+    path: &str,
+    vault_id: Option<&str>,
+    command: &str,
+) -> String {
+    let hint = match vault_id {
+        Some(vault_id) => given_id_hint(vault_id),
+        None => key_is_found_by_path(path, command),
+    };
     if error
         .message
         .starts_with(crate::phone_key::transport::CANCELLED)
     {
-        String::new()
+        format!(" If your phone said that it does not hold the key: {hint}")
     } else {
-        format!(" {}", key_is_found_by_path(path))
+        format!(" {hint}")
     }
 }
 
-/// The paired phone that holds the key of a vault whose file, at `path`,
-/// already needs it (passlane#85): the only one paired, else the person's
+/// The paired phone that holds the key of a vault whose file already
+/// needs it (passlane#85): the only one paired, else the person's
 /// choice. Unlike [`choose_holder`] nothing is paired here: with no phone
-/// paired, the error says how to pair it and where the file must be.
+/// paired, the error says how to pair it.
 pub(crate) fn choose_registered_holder(
     peers: Vec<passlane_approval::keys::PeerPin>,
-    path: &str,
 ) -> Result<passlane_approval::keys::PeerPin, Error> {
     match phones(peers).as_slice() {
-        [] => Err(Error::new(&format!(
+        [] => Err(Error::new(
             "No phone is paired on this computer, so the phone that holds the key of this vault \
              cannot be asked. Pair that phone with 'passlane approvals pair', then add the vault \
-             again. {}",
-            key_is_found_by_path(path)
-        ))),
+             again.",
+        )),
         [one] => {
             eprintln!("{}", Holder::of(one).using_line());
             Ok(one.clone())
@@ -1006,13 +1037,12 @@ pub(crate) fn settle_holder(
     }
 }
 
-/// The phone that holds the key `config`'s file already has, for `hwkey
+/// The phone that holds the key a vault's file already has, for `hwkey
 /// use --phone`: the known one, the person's choice, or the one `pair`
 /// pairs now (passlane#232). Nothing is said when the phone is known: the
 /// approval block follows the password prompt.
 fn settle_existing_holder(
     choice: HolderChoice,
-    config: &VaultConfig,
     label: Option<&str>,
     pair: &dyn Fn() -> Result<passlane_approval::keys::PeerPin, Error>,
 ) -> Result<passlane_approval::keys::PeerPin, Error> {
@@ -1027,7 +1057,7 @@ fn settle_existing_holder(
             if let Some(note) = unused_label_note(label, &many) {
                 eprintln!("{note}");
             }
-            choose_registered_holder(many, &config.path)
+            choose_registered_holder(many)
         }
         HolderChoice::Pair => {
             eprintln!("{PAIR_THE_HOLDER_FIRST}");
@@ -1064,19 +1094,19 @@ fn factor_recorded_statement(vault: &str, factor: &str) -> String {
 
 /// The failure of `hwkey use`: the vault did not open with the factor,
 /// so nothing was recorded.
-fn not_recorded(error: Error, where_it_is: &str) -> Error {
+fn not_recorded(error: Error, hint: &str) -> Error {
     Error::new(&format!(
         "{}. The vault did not open with that, so nothing was recorded, and the vault file was \
-         not changed.{where_it_is}",
+         not changed.{hint}",
         error.message.trim_end_matches('.')
     ))
 }
 
 /// Record the phone-held key a vault's file already has (`hwkey use
-/// --phone`, passlane#230). The key's holder-side id is derived from
-/// `holder_kid` and the vault's path, as at the enrollment on the other
-/// computer, so the phone finds the key when the file is at the same
-/// path here. `open` opens the vault with the factor (one approval);
+/// --phone`, passlane#230). The key's holder-side id is `vault_id`, the
+/// one the other computer shows, or else derived from `holder_kid` and
+/// the vault's path as at the enrollment there, so the phone finds the
+/// key when the file is at the same path here. `open` opens the vault with the factor (one approval);
 /// `record` writes the registry, and is called only after that open
 /// succeeded. Nothing writes the vault file.
 ///
@@ -1088,11 +1118,12 @@ fn not_recorded(error: Error, where_it_is: &str) -> Error {
 pub(crate) fn use_existing_phone_key(
     config: &VaultConfig,
     holder_kid: &str,
+    vault_id: Option<&str>,
     source: Arc<dyn ResponseSource>,
     open: &dyn Fn(&dyn Fn() -> Result<ChallengeFactor, Error>) -> Result<(), Error>,
     record: &dyn Fn(PhoneKeyConfig) -> Result<(), Error>,
 ) -> Result<PhoneKeyConfig, Error> {
-    let phone_key = crate::actions::vault::existing_phone_key(holder_kid, &config.path);
+    let phone_key = crate::actions::vault::existing_phone_key(holder_kid, &config.path, vault_id);
     let candidate = VaultConfig {
         phone_key: Some(phone_key.clone()),
         ..config.clone()
@@ -1100,8 +1131,9 @@ pub(crate) fn use_existing_phone_key(
     let source: Arc<dyn ResponseSource> = Arc::new(OneOpenAnswer::new(source));
     let factor = || crate::phone_key::open_key(&candidate, source.clone());
     open(&factor).map_err(|e| {
-        let where_it_is = path_hint_after(&e, &config.path);
-        not_recorded(e, &where_it_is)
+        let command = format!("passlane --vault {} hwkey use --phone", config.name);
+        let hint = key_hint_after(&e, &config.path, vault_id, &command);
+        not_recorded(e, &hint)
     })?;
     record(phone_key.clone())?;
     Ok(phone_key)
@@ -2035,11 +2067,9 @@ mod tests {
     #[test]
     fn a_registered_vault_s_holder_is_a_phone() {
         // Adding an existing vault: the page is not the holder asked for.
-        let one =
-            choose_registered_holder(vec![page_pin("approval-page"), pin("iPhone")], "/v.kdbx")
-                .unwrap();
+        let one = choose_registered_holder(vec![page_pin("approval-page"), pin("iPhone")]).unwrap();
         assert_eq!(one.label, "iPhone");
-        let err = choose_registered_holder(vec![page_pin("approval-page")], "/v.kdbx")
+        let err = choose_registered_holder(vec![page_pin("approval-page")])
             .unwrap_err()
             .message;
         assert!(
@@ -2205,7 +2235,7 @@ mod tests {
 
     #[test]
     fn a_registered_vault_uses_the_only_paired_phone() {
-        let holder = choose_registered_holder(vec![pin("my-iphone")], "/v.kdbx").unwrap();
+        let holder = choose_registered_holder(vec![pin("my-iphone")]).unwrap();
         assert_eq!(holder.label, "my-iphone");
         // Its kid is usable: the registry entry is built from it.
         assert!(holder.enc_kid().is_ok());
@@ -2214,14 +2244,10 @@ mod tests {
     #[test]
     fn a_registered_vault_with_no_phone_paired_is_told_to_pair_it() {
         assert_eq!(
-            choose_registered_holder(vec![], "/sync/work.kdbx")
-                .unwrap_err()
-                .message,
+            choose_registered_holder(vec![]).unwrap_err().message,
             "No phone is paired on this computer, so the phone that holds the key of this vault \
              cannot be asked. Pair that phone with 'passlane approvals pair', then add the vault \
-             again. Your phone finds the key of a vault by where its file is: the file must be \
-             at the same path here (/sync/work.kdbx) as on the computer where the key was \
-             created."
+             again."
         );
     }
 
@@ -2229,13 +2255,10 @@ mod tests {
     /// the approval page being none, and only then.
     #[test]
     fn using_an_existing_phone_key_pairs_only_when_no_phone_is_paired() {
-        let dir = tempfile::tempdir().unwrap();
-        let (config, _) = plain_vault(dir.path());
         for peers in [vec![], vec![page_pin("approval-page")]] {
             let pairings = std::cell::Cell::new(0);
             let holder = settle_existing_holder(
                 holder_choice(None, peers, true).unwrap(),
-                &config,
                 Some("Work"),
                 &|| {
                     pairings.set(pairings.get() + 1);
@@ -2254,11 +2277,11 @@ mod tests {
             (Some("iPhone"), vec![pin("other"), pin("iPhone")]),
         ] {
             let choice = holder_choice(approver, peers, true).unwrap();
-            let holder = settle_existing_holder(choice, &config, None, &not_paired).unwrap();
+            let holder = settle_existing_holder(choice, None, &not_paired).unwrap();
             assert_eq!(holder.label, "iPhone");
         }
         // A pairing that fails ends the command with its own message.
-        let failed = settle_existing_holder(HolderChoice::Pair, &config, None, &|| {
+        let failed = settle_existing_holder(HolderChoice::Pair, None, &|| {
             Err(Error::new("pairing aborted"))
         });
         assert_eq!(failed.unwrap_err().message, "pairing aborted");
@@ -2285,6 +2308,8 @@ mod tests {
             "desk",
             "--page",
             "https://x.example",
+            "--vault-id",
+            " 0123456789ABCDEF0123456789abcdef",
         ]);
         assert_eq!(
             given.unwrap(),
@@ -2292,10 +2317,13 @@ mod tests {
                 page: Some("https://x.example".to_string()),
                 approver: None,
                 label: Some("Work".to_string()),
+                vault_id: Some("0123456789abcdef0123456789abcdef".to_string()),
             })
         );
         for refused in [
-            &["--label", "Work"][..],
+            &["--vault-id", "0123456789abcdef0123456789abcdef"][..],
+            &["--phone", "--vault-id", "work"],
+            &["--label", "Work"],
             &["--name", "desk"],
             &["--page", "https://x.example"],
             &["--phone", "--approver", "a", "--label", "b"],
@@ -2390,6 +2418,7 @@ mod tests {
         let used = use_existing_phone_key(
             &config,
             KID,
+            None,
             holder.clone(),
             &open_trying(&config, &["master-pw"]),
             &|entry| {
@@ -2429,6 +2458,52 @@ mod tests {
         assert!(open_with(&config)(&key).is_ok());
     }
 
+    /// passlane#236: the file at another path on the second computer. The
+    /// id the first computer shows finds the key, and is what is recorded,
+    /// so later opens and saves ask under it.
+    #[test]
+    fn a_given_vault_id_finds_the_key_of_a_file_at_another_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (on_a, holder) = enrolled_elsewhere(dir.path());
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let on_b = VaultConfig {
+            path: elsewhere.join("vault.kdbx").to_str().unwrap().to_string(),
+            ..on_a.clone()
+        };
+        std::fs::copy(&on_a.path, &on_b.path).unwrap();
+        let recorded = std::cell::RefCell::new(Vec::new());
+
+        let used = use_existing_phone_key(
+            &on_b,
+            KID,
+            Some(&holder.vault_id),
+            holder.clone(),
+            &open_trying(&on_b, &["master-pw"]),
+            &|entry| {
+                recorded.borrow_mut().push(entry);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(*recorded.borrow(), [used.clone()]);
+        assert_eq!(used.vault_uid.as_deref(), Some(holder.vault_id.as_str()));
+        let registered = VaultConfig {
+            phone_key: Some(used),
+            ..on_b.clone()
+        };
+        let key = open_key(&registered, holder).unwrap();
+        let mut vault =
+            KeepassVault::open_with_challenge_factor("master-pw", &on_b.path, None, Some(&key))
+                .unwrap();
+        vault
+            .save_one_credential(passlane_core::vault::entities::Credential::new(
+                None, "pw", "from-b", "bob", None, None,
+            ))
+            .unwrap();
+    }
+
     /// A stale stored password tried first does not use up the open: the
     /// typed one after it opens the vault with the same one approval.
     #[test]
@@ -2441,6 +2516,7 @@ mod tests {
         use_existing_phone_key(
             &config,
             KID,
+            None,
             holder.clone(),
             &open_trying(&config, &["stale-pw", "master-pw"]),
             &|_| {
@@ -2480,6 +2556,7 @@ mod tests {
         let err = use_existing_phone_key(
             &moved,
             KID,
+            None,
             holder.clone(),
             &open_trying(&moved, &["master-pw"]),
             &record,
@@ -2493,12 +2570,38 @@ mod tests {
         assert!(
             err.message.contains(
                 "nothing was recorded, and the vault file was not changed. Your phone finds the \
-                 key of a vault by where its file is"
+                 key by an id made from the path"
             ),
             "{}",
             err.message
         );
         assert!(err.message.contains(&moved.path), "{}", err.message);
+        assert!(
+            err.message
+                .ends_with("'passlane --vault work hwkey use --phone --vault-id <ID>'."),
+            "{}",
+            err.message
+        );
+
+        // An id the phone does not know is not recorded either, and the
+        // message is about the id, not the path.
+        let wrong = "ab".repeat(16);
+        let err = use_existing_phone_key(
+            &moved,
+            KID,
+            Some(&wrong),
+            holder.clone(),
+            &open_trying(&moved, &["master-pw"]),
+            &record,
+        )
+        .unwrap_err();
+        assert!(
+            err.message
+                .contains(&format!("The vault id given was {wrong}")),
+            "{}",
+            err.message
+        );
+        assert!(!err.message.contains(&moved.path), "{}", err.message);
 
         // A vault with no phone-held key at all refuses the key.
         let plain_dir = tempfile::tempdir().unwrap();
@@ -2507,6 +2610,7 @@ mod tests {
         let err = use_existing_phone_key(
             &plain,
             KID,
+            None,
             phone,
             &open_trying(&plain, &["master-pw"]),
             &record,
@@ -2517,6 +2621,33 @@ mod tests {
             "{}",
             err.message
         );
+    }
+
+    /// The app has nothing to paste for a key it does not hold, so the
+    /// person cancels: the way forward is said there too (passlane#236).
+    #[test]
+    fn a_cancelled_approval_still_names_the_vault_id() {
+        let cancelled = Error::new(crate::phone_key::transport::CANCELLED);
+        let without = key_hint_after(&cancelled, "/b/work.kdbx", None, "passlane vault add work");
+        assert!(
+            without.starts_with(
+                " If your phone said that it does not hold the key: Your phone finds the key by"
+            ),
+            "{without}"
+        );
+        assert!(
+            without.ends_with("'passlane vault add work --vault-id <ID>'."),
+            "{without}"
+        );
+        let given = key_hint_after(&cancelled, "/b/work.kdbx", Some("ab"), "unused");
+        assert!(
+            given.starts_with(
+                " If your phone said that it does not hold the key: The vault id given was ab:"
+            ),
+            "{given}"
+        );
+        let refused = key_hint_after(&Error::new("Incorrect key"), "/b", None, "x");
+        assert!(refused.starts_with(" Your phone finds"), "{refused}");
     }
 
     #[test]
